@@ -1,0 +1,1162 @@
+import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import type {
+  Course,
+  CreateDocumentInput,
+  CreateExcerptInput,
+  CreateFlashcardInput,
+  DocumentItem,
+  ExcerptItem,
+} from "../lib/api";
+import { errorMessage, formatRelativeTime } from "../lib/format";
+import {
+  collectCachedDocThumbnails,
+  getCachedDocThumbnail,
+  isPdfDocument,
+  requestDocCovers,
+  subscribeDocCovers,
+} from "../lib/pdfThumb";
+import { ClipImage, clipFileNameFromPath, clipMarkdownSrc } from "./ClipImage";
+import { FlashcardDraftModal } from "./FlashcardDraftModal";
+import { draftFlashcardFromExcerpt } from "../lib/flashcardDrafts";
+// The reader (pdf.js ≈ 500 kB) is only needed once a document is opened.
+const DocumentReader = lazy(() =>
+  import("./DocumentReader").then((module) => ({ default: module.DocumentReader })),
+);
+import {
+  BookOpenIcon,
+  ChevronDownIcon,
+  LayersIcon,
+  LoaderIcon,
+  PlusIcon,
+  SearchIcon,
+  TrashIcon,
+} from "./Icons";
+
+interface NativeInkBridge {
+  isAvailable?: () => boolean;
+  openInk?: (docId: string, title: string, pageNumber: number) => void;
+  openInkWithPdf?: (docId: string, title: string, pageNumber: number, pdfPath: string) => void;
+  pickAndImportFile?: (courseId: string) => void;
+  getPdfThumbnail?: (filePath: string) => string;
+}
+
+function getNativeBridge(): NativeInkBridge | undefined {
+  return (window as unknown as { NoteForgeNative?: NativeInkBridge }).NoteForgeNative;
+}
+
+function openNativeInkIfAvailable(doc: DocumentItem, pageNumber = 1): boolean {
+  const bridge = getNativeBridge();
+  const isPdf = doc.fileType === "pdf" || /\.pdf$/i.test(doc.filePath);
+  if (isPdf && bridge?.openInkWithPdf) {
+    bridge.openInkWithPdf(doc.id, doc.title, pageNumber, doc.filePath);
+    return true;
+  }
+  if (!isPdf && bridge?.openInk) {
+    bridge.openInk(doc.id, doc.title, pageNumber);
+    return true;
+  }
+  return false;
+}
+
+export interface ReaderRequest {
+  docId: string;
+  page?: number | null;
+  nonce: number;
+}
+
+interface DocumentPanelProps {
+  courses: Course[];
+  selectedCourseId: string | null;
+  documents: DocumentItem[];
+  loading: boolean;
+  platform?: string;
+  splitMode?: boolean;
+  onOpenCourses?: () => void;
+  onCreateDocument: (input: CreateDocumentInput) => Promise<boolean>;
+  onImportFile?: (courseId: string, file: File) => Promise<boolean>;
+  onCreateScratchpad?: (courseId: string, title: string) => Promise<boolean>;
+  onDeleteDocument: (doc: DocumentItem) => Promise<boolean>;
+  onCreateExcerpt: (input: CreateExcerptInput) => Promise<boolean>;
+  onOcrImage: (imagePath: string) => Promise<string | null>;
+  onExcerptToNote: (
+    courseId: string,
+    title: string,
+    contentMd: string,
+    documentId: string,
+  ) => Promise<boolean>;
+  onLoadExcerpts: (documentId: string) => Promise<ExcerptItem[]>;
+  onDeleteExcerpt: (id: string) => Promise<boolean>;
+  /** SG-07: excerpt → flashcard (source_type = excerpt, linked via excerpt_id). */
+  onCreateFlashcard?: (input: CreateFlashcardInput) => Promise<boolean>;
+  /** 仅云端模式：文档元数据已同步但本机还没有 PDF，点击后从云端按需下载。 */
+  onDownloadDocument?: (doc: DocumentItem) => Promise<boolean>;
+  /** Workspace search hit inside a document: open the reader at the requested page. */
+  readerRequest?: ReaderRequest | null;
+  /** Fullscreen reader opened/closed — lets App restore the course sidebar to its prior state. */
+  onReaderOpenChange?: (open: boolean) => void;
+  /** Reader persisted notes / excerpts — lets App refresh note counts and lists. */
+  onDataChanged?: () => void;
+  /** Toast bridge so reader-side saves give the same feedback as panel-side ones. */
+  onToast?: (kind: "success" | "error" | "info", message: string) => void;
+  /** Fired after the reader queues a page for an external MCP harness. */
+  onHarnessChanged?: () => void;
+}
+
+export function DocumentPanel({
+  courses,
+  selectedCourseId,
+  documents,
+  loading,
+  platform,
+  splitMode = false,
+  onOpenCourses,
+  onCreateDocument,
+  onImportFile,
+  onCreateScratchpad,
+  onDeleteDocument,
+  onCreateExcerpt: _onCreateExcerpt,
+  onOcrImage: _onOcrImage,
+  onExcerptToNote,
+  onLoadExcerpts,
+  onDeleteExcerpt,
+  onCreateFlashcard,
+  onDownloadDocument,
+  readerRequest = null,
+  onReaderOpenChange,
+  onDataChanged,
+  onToast,
+  onHarnessChanged,
+}: DocumentPanelProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingOpenScratchRef = useRef(false);
+  const [fabOpen, setFabOpen] = useState(false);
+  const [importingFile, setImportingFile] = useState(false);
+  const [activeReaderDoc, setActiveReaderDoc] = useState<DocumentItem | null>(null);
+  const [readerInitialPage, setReaderInitialPage] = useState<number | undefined>(undefined);
+  const [readerInstanceKey, setReaderInstanceKey] = useState(0);
+  const handledReaderNonceRef = useRef(0);
+  const readerWasOpenRef = useRef(false);
+
+  // Split mode keeps the reader inline so the sidebar stays visible; only a
+  // fullscreen reader hides the shelf and needs the sidebar state restored.
+  useEffect(() => {
+    const open = Boolean(activeReaderDoc) && !splitMode;
+    if (open === readerWasOpenRef.current) return;
+    readerWasOpenRef.current = open;
+    onReaderOpenChange?.(open);
+  }, [activeReaderDoc, splitMode, onReaderOpenChange]);
+
+  const openReader = (doc: DocumentItem, initialPage?: number) => {
+    setReaderInitialPage(initialPage);
+    setReaderInstanceKey((key) => key + 1);
+    setActiveReaderDoc(doc);
+  };
+
+  // 仅云端模式（文字同步）下，同步来的文档只有元数据；本机磁盘上还没有 PDF 时，
+  // 点击卡片先按需下载，成功后再打开。
+  const isCloudOnlyDoc = (doc: DocumentItem) =>
+    doc.localAvailable === false && !doc.filePath.startsWith("scratch://");
+
+  const openDoc = (doc: DocumentItem, initialPage?: number) => {
+    const isPdf = doc.fileType === "pdf" || /\.pdf$/i.test(doc.filePath);
+    const isScratch = doc.filePath.startsWith("scratch://");
+    if ((isScratch || isPdf) && openNativeInkIfAvailable(doc, initialPage ?? 1)) return;
+    openReader(doc, initialPage);
+  };
+
+  const handleOpenDoc = async (doc: DocumentItem, initialPage?: number) => {
+    if (!isCloudOnlyDoc(doc)) {
+      openDoc(doc, initialPage);
+      return;
+    }
+    if (!onDownloadDocument || downloadingId) return;
+    setDownloadingId(doc.id);
+    try {
+      const ok = await onDownloadDocument(doc);
+      if (ok) openDoc(doc, initialPage);
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  // Workspace search → "其他命中" lands in the documents tab before this
+  // course's documents finish loading, so wait until the target doc is present.
+  useEffect(() => {
+    const req = readerRequest;
+    if (!req || handledReaderNonceRef.current === req.nonce) return;
+    const doc = documents.find((item) => item.id === req.docId);
+    if (!doc) return;
+    handledReaderNonceRef.current = req.nonce;
+    void handleOpenDoc(doc, req.page ?? undefined);
+  }, [readerRequest, documents]);
+  const [formOpen, setFormOpen] = useState(false);
+  const [courseId, setCourseId] = useState(selectedCourseId ?? courses[0]?.id ?? "");
+  const [title, setTitle] = useState("");
+  const [filePath, setFilePath] = useState("");
+  const [fileType, setFileType] = useState("other");
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [scratchOpen, setScratchOpen] = useState(false);
+  const [scratchTitle, setScratchTitle] = useState("");
+  const [creatingScratch, setCreatingScratch] = useState(false);
+  const [excerptDoc, setExcerptDoc] = useState<DocumentItem | null>(null);
+  const [excerptItems, setExcerptItems] = useState<ExcerptItem[]>([]);
+  const [excerptLoading, setExcerptLoading] = useState(false);
+  const [excerptConfirmId, setExcerptConfirmId] = useState<string | null>(null);
+  const [excerptDeletingId, setExcerptDeletingId] = useState<string | null>(null);
+  const [flashcardExcerpt, setFlashcardExcerpt] = useState<ExcerptItem | null>(null);
+
+  const handleDeleteExcerptItem = async (id: string) => {
+    setExcerptDeletingId(id);
+    const ok = await onDeleteExcerpt(id);
+    setExcerptDeletingId(null);
+    if (ok) {
+      setExcerptItems((prev) => prev.filter((item) => item.id !== id));
+      setExcerptConfirmId(null);
+    }
+  };
+
+  const openExcerptsFor = async (doc: DocumentItem) => {
+    setExcerptDoc(doc);
+    setExcerptConfirmId(null);
+    setExcerptLoading(true);
+    try {
+      const list = await onLoadExcerpts(doc.id);
+      setExcerptItems(list);
+    } finally {
+      setExcerptLoading(false);
+    }
+  };
+  // Seed from the synchronous cover mirror (memory + localStorage) so a warm
+  // shelf paints with its covers on the very first frame, no skeleton flash.
+  const [pdfThumbs, setPdfThumbs] = useState<Record<string, string>>(() =>
+    collectCachedDocThumbnails(documents)
+  );
+
+  // PDF cover thumbnails: tablets get them from the Android native bridge; on
+  // desktop covers are mirrored in localStorage / cached on disk and missing
+  // ones are rendered in the background over on-demand byte ranges
+  // (lib/pdfThumb.ts), so huge textbooks never block the UI.
+  useEffect(() => {
+    const bridge = getNativeBridge();
+    if (documents.length === 0) return;
+    if (bridge?.getPdfThumbnail) {
+      let cancelled = false;
+      const timer = window.setTimeout(() => {
+        const next: Record<string, string> = {};
+        for (const doc of documents) {
+          const isPdf = isPdfDocument(doc);
+          if (!isPdf || pdfThumbs[doc.id]) continue;
+          try {
+            const url = bridge.getPdfThumbnail?.(doc.filePath) ?? "";
+            if (url) next[doc.id] = url;
+          } catch {
+            // ignore individual thumbnail failures
+          }
+        }
+        if (!cancelled && Object.keys(next).length > 0) {
+          setPdfThumbs((prev) => ({ ...prev, ...next }));
+        }
+      }, 60);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
+    }
+    if (platform === "android" || platform === "ios") return;
+
+    const pdfDocs = documents.filter(isPdfDocument);
+    if (pdfDocs.length === 0) return;
+    const cached: Record<string, string> = {};
+    for (const doc of pdfDocs) {
+      const hit = getCachedDocThumbnail(doc);
+      if (hit) cached[doc.id] = hit;
+    }
+    if (Object.keys(cached).length > 0) {
+      setPdfThumbs((prev) => ({ ...prev, ...cached }));
+    }
+    const unsubscribe = subscribeDocCovers((covers) => {
+      setPdfThumbs((prev) => {
+        let changed = false;
+        for (const [documentId, url] of Object.entries(covers)) {
+          if (prev[documentId] !== url) {
+            changed = true;
+            break;
+          }
+        }
+        return changed ? { ...prev, ...covers } : prev;
+      });
+    });
+    requestDocCovers(pdfDocs);
+    return unsubscribe;
+  }, [documents, platform]);
+
+  // Listen for native Android SAF large-file imports (no 32MB WebView IPC cap).
+  useEffect(() => {
+    const win = window as unknown as {
+      __onNativeFileImported?: (rawJson: string) => void;
+    };
+    win.__onNativeFileImported = (rawJson: string) => {
+      void (async () => {
+        try {
+          const data = JSON.parse(rawJson) as {
+            error?: string;
+            courseId?: string;
+            title?: string;
+            filePath?: string;
+            fileType?: string;
+          };
+          if (data.error) {
+            setFormError(`导入失败：${data.error}`);
+            return;
+          }
+          if (data.courseId && data.title && data.filePath) {
+            setImportingFile(true);
+            await onCreateDocument({
+              courseId: data.courseId,
+              title: data.title,
+              filePath: data.filePath,
+              fileType: data.fileType ?? "pdf",
+            });
+          }
+        } catch (err) {
+          setFormError(`导入回调解析失败：${errorMessage(err)}`);
+        } finally {
+          setImportingFile(false);
+        }
+      })();
+    };
+    return () => {
+      delete win.__onNativeFileImported;
+    };
+  }, [onCreateDocument]);
+
+  // Auto-open a newly created scratchpad straight into fullscreen handwriting.
+  useEffect(() => {
+    if (loading || documents.length === 0 || !pendingOpenScratchRef.current) return;
+    pendingOpenScratchRef.current = false;
+    const latestScratch = [...documents]
+      .filter((d) => d.filePath.startsWith("scratch://"))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    if (latestScratch) {
+      if (!openNativeInkIfAvailable(latestScratch, 1)) {
+        openReader(latestScratch);
+      }
+    }
+  }, [loading, documents]);
+
+  useEffect(() => {
+    if (selectedCourseId) {
+      setCourseId(selectedCourseId);
+    } else if (!courses.some((c) => c.id === courseId)) {
+      setCourseId(courses[0]?.id ?? "");
+    }
+  }, [selectedCourseId, courses, courseId]);
+
+  const courseName = (id: string) =>
+    courses.find((c) => c.id === id)?.name ?? "未知课程";
+
+  const handleSubmitDoc = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!courseId) {
+      setFormError("请先创建并选择一门课程");
+      return;
+    }
+    if (!title.trim()) {
+      setFormError("请填写文档或图片标题");
+      return;
+    }
+    if (!filePath.trim()) {
+      setFormError("请填写本地文件路径");
+      return;
+    }
+    setFormError(null);
+    setSubmitting(true);
+    try {
+      const ok = await onCreateDocument({
+        courseId,
+        title: title.trim(),
+        filePath: filePath.trim(),
+        fileType,
+      });
+      if (ok) {
+        setTitle("");
+        setFilePath("");
+        setFormOpen(false);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDelete = async (doc: DocumentItem) => {
+    setDeletingId(doc.id);
+    try {
+      const ok = await onDeleteDocument(doc);
+      if (ok) {
+        setConfirmingId(null);
+        if (activeReaderDoc?.id === doc.id) setActiveReaderDoc(null);
+      }
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !onImportFile || !courseId) return;
+    setImportingFile(true);
+    try {
+      await onImportFile(courseId, file);
+    } finally {
+      setImportingFile(false);
+    }
+  };
+
+  const defaultScratchpadTitle = () => {
+    const now = new Date();
+    const date = now.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+    const time = now.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+    return `手写演算本 ${date} ${time}`;
+  };
+
+  const openScratchpadDialog = () => {
+    if (!onCreateScratchpad || !courseId) return;
+    setScratchTitle(defaultScratchpadTitle());
+    setFabOpen(false);
+    setScratchOpen(true);
+  };
+
+  const handleNewScratchpad = async () => {
+    if (!onCreateScratchpad || !courseId || creatingScratch) return;
+    setCreatingScratch(true);
+    try {
+      pendingOpenScratchRef.current = true;
+      const ok = await onCreateScratchpad(
+        courseId,
+        scratchTitle.trim() || defaultScratchpadTitle(),
+      );
+      if (ok) setScratchOpen(false);
+      else pendingOpenScratchRef.current = false;
+    } finally {
+      setCreatingScratch(false);
+    }
+  };
+
+  const triggerImportPicker = async () => {
+    const bridge = getNativeBridge();
+    if (bridge?.pickAndImportFile && courseId) {
+      bridge.pickAndImportFile(courseId);
+      return;
+    }
+    if (courseId && platform !== "android" && platform !== "ios") {
+      setImportingFile(true);
+      try {
+        const { api } = await import("../lib/api");
+        const doc = await api.pickAndImportDocument(courseId);
+        if (doc) {
+          window.dispatchEvent(new CustomEvent("noteforge:refresh-docs"));
+        }
+      } catch (err) {
+        setFormError(`导入大文件失败：${errorMessage(err)}`);
+      } finally {
+        setImportingFile(false);
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  if (activeReaderDoc) {
+    return (
+      <Suspense
+        fallback={
+          <div className="card flex min-h-[240px] items-center justify-center gap-2 p-6 text-xs text-ink-400">
+            <LoaderIcon className="h-4 w-4 animate-spin" />
+            正在打开阅读器…
+          </div>
+        }
+      >
+        <DocumentReader
+          key={`${activeReaderDoc.id}:${readerInstanceKey}`}
+          document={activeReaderDoc}
+          embedded={splitMode}
+          initialPage={readerInitialPage}
+          onClose={() => setActiveReaderDoc(null)}
+          onDataChanged={onDataChanged}
+          onToast={onToast}
+          onHarnessChanged={onHarnessChanged}
+        />
+      </Suspense>
+    );
+  }
+
+  return (
+    <section className="card p-4 sm:p-5" aria-labelledby="documents-heading">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-amber-400/20 text-amber-700">
+            <BookOpenIcon className="h-4 w-4" />
+          </span>
+          <div className="min-w-0">
+            <h2 id="documents-heading" className="font-display text-lg font-bold leading-tight text-ink-900">
+              电子书、文档阅读与手写批注
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-400">
+              支持导入 PDF / EPUB / Markdown / 图片，内置阅读器与手写演算画布（共 {documents.length} 份）
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.epub,.md,.txt,.png,.jpg,.jpeg,.webp"
+            onChange={(e) => void handleFileChange(e)}
+            className="hidden"
+          />
+          {onImportFile && (
+            <button
+              type="button"
+              disabled={courses.length === 0 || importingFile}
+              onClick={() => void triggerImportPicker()}
+              className="btn-primary shrink-0 !px-3 !py-2 text-xs"
+            >
+              {importingFile ? <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> : <PlusIcon className="h-3.5 w-3.5" />}
+              导入电子书 / PDF
+            </button>
+          )}
+          {onCreateScratchpad && (
+            <button
+              type="button"
+              disabled={courses.length === 0 || importingFile || creatingScratch}
+              onClick={openScratchpadDialog}
+              className="rounded-xl border border-amber-500/35 bg-amber-400/15 px-3 py-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-400/25 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              新建手写本
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setFormOpen((open) => !open)}
+            disabled={courses.length === 0}
+            className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-2 text-xs font-semibold text-ink-600 transition hover:bg-ink-900/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {formOpen ? "收起" : "输入本地路径"}
+          </button>
+        </div>
+      </div>
+
+      {!selectedCourseId && courses.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-400/10 px-3 py-2 text-meta text-amber-800">
+          <span className="font-medium">
+            当前处于「全部课程」视图，导入资料或新建手写本将归属到：
+          </span>
+          <select
+            value={courseId}
+            onChange={(e) => setCourseId(e.target.value)}
+            aria-label="选择归属课程"
+            className="rounded-lg border border-amber-500/35 bg-paper-50 px-2.5 py-1 text-xs font-semibold text-ink-800"
+          >
+            {courses.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {formOpen && (
+        <form
+          onSubmit={(e) => void handleSubmitDoc(e)}
+          className="mt-4 animate-fade-up space-y-3 rounded-2xl border border-ink-900/10 bg-paper-50/65 p-3.5"
+        >
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-meta font-semibold text-ink-500">所属课程</label>
+              <div className="relative">
+                <select
+                  value={courseId}
+                  onChange={(e) => setCourseId(e.target.value)}
+                  className="field w-full appearance-none pr-8 text-xs"
+                >
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDownIcon className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-400" />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-meta font-semibold text-ink-500">资料类型</label>
+              <div className="relative">
+                <select
+                  value={fileType}
+                  onChange={(e) => setFileType(e.target.value)}
+                  className="field w-full appearance-none pr-8 text-xs"
+                >
+                  <option value="other">板书/拍照图片/其他</option>
+                  <option value="pdf">PDF 讲义</option>
+                  <option value="epub">EPUB 电子书</option>
+                  <option value="markdown">Markdown 文档</option>
+                </select>
+                <ChevronDownIcon className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-400" />
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-meta font-semibold text-ink-500">标题</label>
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="例如：第 4 讲 线性变换板书拍照"
+              className="field w-full text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-meta font-semibold text-ink-500">本地文件路径</label>
+            <input
+              type="text"
+              value={filePath}
+              onChange={(e) => setFilePath(e.target.value)}
+              placeholder={
+                platform === "android"
+                  ? "例如：/storage/emulated/0/Download/linear-algebra-board.png"
+                  : platform === "ios"
+                    ? "例如：文件 App 里的本机路径（如 /var/mobile/.../板书.png）"
+                    : platform === "windows"
+                      ? "例如：D:\\study\\linear-algebra-board.png"
+                      : "例如：~/Documents/linear-algebra-board.png"
+              }
+              className="field w-full font-mono text-xs"
+            />
+            <p className="mt-1 text-meta text-ink-400">
+              只登记文件在本机的位置，不会复制或改动原文件。
+            </p>
+          </div>
+
+          {formError && <p className="text-xs font-medium text-vermilion-600">{formError}</p>}
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setFormOpen(false)}
+              className="btn-ghost !px-3 !py-1.5 text-xs"
+            >
+              取消
+            </button>
+            <button type="submit" disabled={submitting} className="btn-primary !px-3.5 !py-1.5 text-xs">
+              {submitting && <LoaderIcon className="h-3.5 w-3.5 animate-spin" />}
+              保存资料
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="mt-4">
+        {loading ? (
+          <div className="rounded-2xl border border-ink-900/10 bg-paper-50/50 px-4 py-8 text-center text-xs text-ink-400">
+            正在加载资料…
+          </div>
+        ) : courses.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-ink-900/[0.16] bg-paper-50/40 px-4 py-8 text-center">
+            <span className="mx-auto grid h-11 w-11 place-items-center rounded-2xl bg-amber-400/20 text-amber-700">
+              <LayersIcon className="h-5 w-5" />
+            </span>
+            <p className="mt-3 text-sm font-semibold text-ink-800">请先创建一门课程</p>
+            <p className="mx-auto mt-1 max-w-md text-body leading-relaxed text-ink-400">
+              导入 PDF、电子书或新建手写本前，需要先在课程栏创建课程空间。
+            </p>
+            {onOpenCourses && (
+              <button
+                type="button"
+                onClick={onOpenCourses}
+                className="btn-primary mx-auto mt-4 !px-4 !py-2 text-xs"
+              >
+                <PlusIcon className="h-3.5 w-3.5" />
+                打开课程栏创建课程
+              </button>
+            )}
+          </div>
+        ) : documents.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-ink-900/[0.16] bg-paper-50/40 px-4 py-8 text-center">
+            <span className="mx-auto grid h-11 w-11 place-items-center rounded-2xl bg-amber-400/20 text-amber-700">
+              <LayersIcon className="h-5 w-5" />
+            </span>
+            <p className="mt-3 text-sm font-semibold text-ink-800">暂无登记文档或板书图片</p>
+            <p className="mx-auto mt-1 max-w-md text-body leading-relaxed text-ink-400">
+              点击上方按钮导入 PDF、EPUB、Markdown、TXT、图片，或新建空白手写本开始批注。
+            </p>
+          </div>
+        ) : (
+          <div
+            className={
+              splitMode
+                ? "grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-2"
+                : "grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4"
+            }
+          >
+            {documents.map((doc) => {
+              const isScratch = doc.filePath.startsWith("scratch://");
+              const cloudOnly = isCloudOnlyDoc(doc);
+              const downloading = downloadingId === doc.id;
+              const confirming = confirmingId === doc.id;
+              const deleting = deletingId === doc.id;
+              const ext = doc.filePath.split(".").pop()?.toUpperCase() ?? "";
+              const isPdfCard = doc.fileType === "pdf" || ext === "PDF";
+              // 平板（原生桥 NoteForgeNative 可用）上 PDF 卡片默认点击仍进流畅的原生手写页，
+              // 角落小按钮可直达 WebView 全功能阅读器（页内查找、书签、划词高亮、分屏笔记、暗色模式）。
+              const showReaderEntry = isPdfCard && Boolean(getNativeBridge()) && !cloudOnly;
+              const typeBadge = isScratch
+                ? "手写本"
+                : doc.fileType === "pdf" || ext === "PDF"
+                  ? "PDF"
+                  : doc.fileType === "epub" || ext === "EPUB"
+                    ? "EPUB"
+                    : doc.fileType === "markdown" || ext === "MD"
+                      ? "MD"
+                      : ext === "TXT"
+                        ? "TXT"
+                        : "资料";
+              // Read the synchronous mirror at render time as well, so a panel that
+              // mounted before its documents arrived still paints covers on frame one.
+              const coverSrc = isScratch ? "" : pdfThumbs[doc.id] || getCachedDocThumbnail(doc) || "";
+
+              return (
+                <article key={doc.id} className="group flex flex-col">
+                  <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenDoc(doc)}
+                    className={`relative aspect-[3/4] w-full overflow-hidden rounded-2xl border border-ink-900/10 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-ink-900/25 hover:shadow-card active:scale-[0.98] ${
+                      isScratch ? "bg-paper-50" : "bg-paper-50"
+                    }`}
+                    style={
+                      isScratch
+                        ? {
+                            backgroundImage:
+                              "linear-gradient(to right, var(--canvas-dot) 1px, transparent 1px), linear-gradient(to bottom, var(--canvas-dot) 1px, transparent 1px)",
+                            backgroundSize: "16px 16px",
+                          }
+                        : undefined
+                    }
+                  >
+                    <span
+                      className={`absolute left-2.5 top-2.5 rounded-md px-1.5 py-0.5 text-meta font-bold tracking-wide ${
+                        isScratch
+                          ? "bg-amber-400/25 text-amber-800"
+                          : typeBadge === "PDF"
+                            ? "bg-vermilion-500/15 text-vermilion-600"
+                            : "bg-ink-900/[0.06] text-ink-600"
+                      }`}
+                    >
+                      {typeBadge}
+                    </span>
+
+                    {cloudOnly && (
+                      <span
+                        data-testid={`cloud-only-${doc.id}`}
+                        className="absolute right-2.5 top-2.5 rounded-md bg-ink-900/80 px-1.5 py-0.5 text-meta font-bold tracking-wide text-paper-50"
+                      >
+                        仅云端
+                      </span>
+                    )}
+
+                    {isScratch ? (
+                      <div className="grid h-full place-items-center">
+                        <span className="grid h-10 w-10 place-items-center rounded-2xl bg-amber-400/20 text-amber-700">
+                          <BookOpenIcon className="h-5 w-5" />
+                        </span>
+                      </div>
+                    ) : coverSrc ? (
+                      <img
+                        src={coverSrc}
+                        alt={doc.title}
+                        className="h-full w-full object-cover object-top"
+                      />
+                    ) : (
+                      <div className="flex h-full flex-col justify-between p-4 pt-10">
+                        <div className="space-y-2">
+                          <div className="h-2 w-4/5 rounded-full bg-ink-900/[0.08]" />
+                          <div className="h-1.5 w-full rounded-full bg-ink-900/[0.05]" />
+                          <div className="h-1.5 w-5/6 rounded-full bg-ink-900/[0.05]" />
+                          <div className="h-1.5 w-3/5 rounded-full bg-ink-900/[0.05]" />
+                        </div>
+                        <p className="line-clamp-2 text-meta leading-snug text-ink-400">
+                          {courseName(doc.courseId)}
+                        </p>
+                      </div>
+                    )}
+
+                    {cloudOnly && (
+                      <span className="absolute inset-x-0 bottom-0 flex items-center justify-center bg-ink-900/75 px-2 py-1.5 text-meta font-semibold text-paper-50">
+                        {downloading ? "正在从云端下载…" : "点击从云端下载"}
+                      </span>
+                    )}
+                  </button>
+
+                  {showReaderEntry && (
+                    <button
+                      type="button"
+                      data-testid={`open-reader-${doc.id}`}
+                      aria-label={`用查找/划词模式打开 ${doc.title}`}
+                      title="查找/划词模式：用全功能阅读器打开（页内查找、书签、划词高亮、分屏笔记与暗色模式）"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        openReader(doc);
+                      }}
+                      className="absolute bottom-2 right-2 z-10 inline-flex max-w-[calc(100%-1rem)] items-center gap-1 rounded-lg border border-ink-900/10 bg-paper-50/95 px-2 py-1 text-meta font-semibold text-ocean-700 shadow-sm backdrop-blur transition hover:border-ocean-500/40 hover:bg-ocean-500/10 active:scale-95"
+                    >
+                      <SearchIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">查找/划词模式</span>
+                    </button>
+                  )}
+                  </div>
+
+                  <div className="mt-2 flex items-start justify-between gap-1 px-0.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenDoc(doc)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <h3 className="line-clamp-2 text-xs font-semibold leading-snug text-ink-900">
+                        {doc.title}
+                      </h3>
+                      <p className="mt-0.5 text-meta text-ink-400">
+                        {formatRelativeTime(doc.updatedAt)}
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`查看摘录 ${doc.title}`}
+                      title="查看摘录并转存为笔记"
+                      onClick={() => void openExcerptsFor(doc)}
+                      className="inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg px-2 py-1 text-meta font-semibold text-ocean-700 transition hover:bg-ocean-500/10"
+                    >
+                      摘录
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`删除资料 ${doc.title}`}
+                      disabled={deleting}
+                      onClick={() => setConfirmingId(confirming ? null : doc.id)}
+                      className="inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg p-2 text-ink-400 transition hover:bg-vermilion-500/10 hover:text-vermilion-600"
+                    >
+                      <TrashIcon className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  {confirming && (
+                    <div className="mt-1.5 flex items-center justify-between gap-1 rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.08] px-2 py-1.5 text-meta">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingId(null)}
+                        className="font-medium text-ink-600"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deleting}
+                        onClick={() => void handleDelete(doc)}
+                        className="rounded-md bg-vermilion-600 px-2 py-0.5 font-semibold text-white"
+                      >
+                        {deleting ? "删除中…" : "确认删除"}
+                      </button>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* TouchNotes-style bottom-right floating action button (hidden in splitMode so it never floats over notes) */}
+      {!splitMode && (
+      <div className="fixed bottom-6 right-5 z-30 flex flex-col items-end gap-2">
+        {fabOpen && (
+          <div className="flex flex-col gap-2 rounded-2xl border border-ink-900/10 bg-paper-50 p-2 shadow-lift">
+            {onCreateScratchpad && (
+              <button
+                type="button"
+                disabled={courses.length === 0 || importingFile || creatingScratch}
+                onClick={openScratchpadDialog}
+                className="flex items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-xs font-semibold text-ink-800 hover:bg-amber-400/15 disabled:opacity-40"
+              >
+                <BookOpenIcon className="h-4 w-4 text-amber-600" />
+                新建手写本
+              </button>
+            )}
+            {onImportFile && (
+              <button
+                type="button"
+                disabled={courses.length === 0 || importingFile}
+                onClick={() => {
+                  setFabOpen(false);
+                  void triggerImportPicker();
+                }}
+                className="flex items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-xs font-semibold text-ink-800 hover:bg-ink-900/[0.05] disabled:opacity-40"
+              >
+                <PlusIcon className="h-4 w-4 text-ocean-600" />
+                导入 PDF / 文档
+              </button>
+            )}
+          </div>
+        )}
+        <button
+          type="button"
+          aria-label="新建手写本或导入文档"
+          onClick={() => setFabOpen((v) => !v)}
+          className="grid h-14 w-14 place-items-center rounded-full bg-[#f26f4e] text-white shadow-lift transition hover:bg-[#e55f3d] active:scale-95"
+        >
+          <span
+            className={`text-2xl font-light leading-none transition-transform ${
+              fabOpen ? "rotate-45" : ""
+            }`}
+          >
+            +
+          </span>
+        </button>
+      </div>
+      )}
+
+      {excerptDoc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`摘录：${excerptDoc.title}`}
+          className="fixed inset-0 z-40 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-xs"
+          onClick={() => {
+            setExcerptDoc(null);
+            setFlashcardExcerpt(null);
+          }}
+        >
+          <div
+            className="max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="truncate font-display text-base font-bold text-ink-900">
+                  {excerptDoc.title} · 摘录
+                </h3>
+                <p className="text-meta text-ink-400">共 {excerptItems.length} 条摘录</p>
+              </div>
+              <button
+                type="button"
+                data-testid="excerpt-dialog-close"
+                onClick={() => setExcerptDoc(null)}
+                className="btn-ghost shrink-0 whitespace-nowrap !px-2.5 !py-1 text-xs"
+              >
+                关闭
+              </button>
+            </div>
+            {excerptLoading ? (
+              <p className="py-6 text-center text-xs text-ink-400">正在加载摘录…</p>
+            ) : excerptItems.length === 0 ? (
+              <p className="py-6 text-center text-body text-ink-400">
+                该资料暂无摘录。打开文档切到「划词」模式即可保存摘录。
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {excerptItems.map((exc) => (
+                  <li
+                    key={exc.id}
+                    className="rounded-xl border border-ink-900/10 bg-paper-50 p-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-meta text-ink-400">
+                        第 {exc.pageNumber} 页 · {formatRelativeTime(exc.updatedAt)}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-3">
+                      {onCreateFlashcard &&
+                        (exc.contentText.trim() ||
+                          (exc.excerptType === "image_crop" && exc.imagePath)) && (
+                          <button
+                            type="button"
+                            data-testid={`excerpt-to-flashcard-${exc.id}`}
+                            onClick={() => setFlashcardExcerpt(exc)}
+                            className="font-semibold text-violet-700 hover:underline"
+                          >
+                            生成闪卡
+                          </button>
+                        )}
+                      {(exc.contentText.trim() ||
+                        (exc.excerptType === "image_crop" && exc.imagePath)) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const parts: string[] = [];
+                            if (exc.excerptType === "image_crop" && exc.imagePath) {
+                              const clipName = clipFileNameFromPath(exc.imagePath);
+                              if (clipName) {
+                                parts.push(
+                                  `![第 ${exc.pageNumber} 页截图](${clipMarkdownSrc(clipName)})`,
+                                );
+                              }
+                            }
+                            if (exc.contentText.trim()) parts.push(exc.contentText.trim());
+                            void onExcerptToNote(
+                              excerptDoc.courseId,
+                              `${excerptDoc.title} · P${exc.pageNumber} 摘录`,
+                              parts.join("\n\n"),
+                              excerptDoc.id,
+                            );
+                            setExcerptDoc(null);
+                          }}
+                          className="font-semibold text-ocean-600 hover:underline"
+                        >
+                          转为笔记
+                        </button>
+                      )}
+                      {excerptConfirmId === exc.id ? (
+                        <span className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={excerptDeletingId === exc.id}
+                            onClick={() => void handleDeleteExcerptItem(exc.id)}
+                            className="font-semibold text-red-600 hover:underline disabled:opacity-50"
+                          >
+                            {excerptDeletingId === exc.id ? "删除中…" : "确认删除"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={excerptDeletingId === exc.id}
+                            onClick={() => setExcerptConfirmId(null)}
+                            className="text-ink-400 hover:text-ink-600 disabled:opacity-50"
+                          >
+                            取消
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setExcerptConfirmId(exc.id)}
+                          className="text-ink-400 hover:text-red-600"
+                        >
+                          删除
+                        </button>
+                      )}
+                      </div>
+                    </div>
+                    {exc.excerptType === "image_crop" && exc.imagePath && (
+                      <div className="mt-2">
+                        <ClipImage
+                          fileName={clipFileNameFromPath(exc.imagePath)}
+                          alt={`第 ${exc.pageNumber} 页截图`}
+                          className="max-h-56 max-w-full rounded-lg border border-ink-900/10 bg-paper-50 object-contain"
+                        />
+                      </div>
+                    )}
+                    {exc.contentText && (
+                      <p className="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink-700">
+                        {exc.contentText}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {flashcardExcerpt && excerptDoc && onCreateFlashcard && (() => {
+        const exc = flashcardExcerpt;
+        const draft = draftFlashcardFromExcerpt({
+          title: excerptDoc.title,
+          pageNumber: exc.pageNumber,
+          contentText: exc.contentText,
+        });
+        return (
+          <FlashcardDraftModal
+            sourceLabel={`摘录 · ${excerptDoc.title} · 第 ${exc.pageNumber} 页`}
+            initialFront={draft.frontMd}
+            initialBack={draft.backMd}
+            onSave={(frontMd, backMd) =>
+              onCreateFlashcard({
+                courseId: excerptDoc.courseId,
+                excerptId: exc.id,
+                frontMd,
+                backMd,
+                sourceType: "excerpt",
+              })
+            }
+            onClose={() => setFlashcardExcerpt(null)}
+          />
+        );
+      })()}
+
+      {scratchOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="新建手写本"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (!creatingScratch) setScratchOpen(false);
+          }}
+        >
+          <form
+            className="w-full max-w-sm rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleNewScratchpad();
+            }}
+          >
+            <h3 className="font-display text-base font-bold text-ink-900">新建手写本</h3>
+            <p className="mt-1 text-meta leading-relaxed text-ink-400">
+              归属课程：{courseName(courseId)}
+            </p>
+            <label className="mb-1 mt-3 block text-meta font-semibold text-ink-500" htmlFor="nf-scratch-title">
+              手写本名称
+            </label>
+            <input
+              id="nf-scratch-title"
+              type="text"
+              autoFocus
+              value={scratchTitle}
+              onChange={(e) => setScratchTitle(e.target.value)}
+              placeholder="例如：线代第 4 章演算"
+              className="field w-full text-xs"
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={creatingScratch}
+                onClick={() => setScratchOpen(false)}
+                className="btn-ghost !px-3 !py-1.5 text-xs"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={creatingScratch || !scratchTitle.trim()}
+                className="btn-primary !px-3.5 !py-1.5 text-xs"
+              >
+                {creatingScratch && <LoaderIcon className="h-3.5 w-3.5 animate-spin" />}
+                {creatingScratch ? "创建中…" : "创建并打开"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </section>
+  );
+}
+
+// Keep unused errorMessage import referenced if needed cleanly
+export { errorMessage };

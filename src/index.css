@@ -1,0 +1,396 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+    /* Type scale (px) — mirrored by tailwind.config.js fontSize tokens.
+       meta  12px: labels / timestamps / helper meta — the smallest text allowed
+       label 13px: dense buttons, toasts, emphasised inline numbers
+       body  14px: reading copy (descriptions, empty states, paragraphs)
+       lead  15px: preview headings / flashcard fronts
+       card-title 17px: card titles */
+    --text-meta: 12px;
+    --text-label: 13px;
+    --text-body: 14px;
+    --text-lead: 15px;
+    --text-card-title: 17px;
+
+    /* Theme palette (space-separated RGB triples, consumed by tailwind.config.js
+       through rgb(var(--c-*) / <alpha-value>)). Light = warm paper + navy ink. */
+    --c-paper-50: 251 249 244;
+    --c-paper-100: 244 240 232;
+    --c-paper-200: 233 226 213;
+    --c-paper-300: 216 205 187;
+    --c-paper-400: 185 169 143;
+    --c-ink-50: 241 244 248;
+    --c-ink-100: 223 230 239;
+    --c-ink-200: 194 207 223;
+    --c-ink-300: 148 169 195;
+    --c-ink-400: 95 124 159;
+    --c-ink-500: 61 93 130;
+    --c-ink-600: 44 71 106;
+    --c-ink-700: 34 56 86;
+    --c-ink-800: 27 45 71;
+    --c-ink-900: 20 34 56;
+    --c-ink-950: 12 22 38;
+    --c-amber-50: 255 251 235;
+    --c-amber-400: 242 179 76;
+    --c-amber-500: 231 154 43;
+    --c-amber-600: 201 125 22;
+    --c-amber-700: 180 83 9;
+    --c-amber-800: 146 64 14;
+    --c-amber-900: 120 53 15;
+    --c-vermilion-500: 200 85 61;
+    --c-vermilion-600: 168 66 45;
+    --c-emerald-500: 16 185 129;
+    --c-emerald-600: 5 150 105;
+    --c-emerald-700: 4 120 87;
+    --c-emerald-800: 6 95 70;
+    --c-emerald-900: 6 78 59;
+    --c-violet-500: 139 92 246;
+    --c-violet-600: 124 58 237;
+    --c-violet-700: 109 40 217;
+    --c-violet-800: 91 33 182;
+    --c-sky-500: 14 165 233;
+    --c-sky-600: 2 132 199;
+    --c-sky-700: 3 105 161;
+    --c-red-600: 220 38 38;
+    --canvas-dot: rgba(20, 34, 56, 0.055);
+    --canvas-glow: rgba(61, 93, 130, 0.12);
+    --scrollbar-thumb: rgba(20, 34, 56, 0.22);
+  }
+
+  /* Dark theme (SG-09): the paper and ink scales swap roles — paper becomes the
+     dark surface, ink becomes the light text. Every `bg-paper-*` + `text-ink-*`
+     pairing keeps its contrast automatically. Accent scales are lifted so text
+     accents stay readable on dark surfaces; solid accent buttons keep their
+     original fill so white labels remain legible. */
+  html.dark {
+    color-scheme: dark;
+    --c-paper-50: 27 36 54;
+    --c-paper-100: 20 28 43;
+    --c-paper-200: 35 46 66;
+    --c-paper-300: 51 65 90;
+    --c-paper-400: 75 92 120;
+    --c-ink-50: 31 42 61;
+    --c-ink-100: 42 55 80;
+    --c-ink-200: 58 74 102;
+    --c-ink-300: 91 110 140;
+    --c-ink-400: 132 150 176;
+    --c-ink-500: 169 184 205;
+    --c-ink-600: 197 208 224;
+    --c-ink-700: 216 224 236;
+    --c-ink-800: 232 238 246;
+    --c-ink-900: 242 246 251;
+    --c-ink-950: 251 253 255;
+    --c-amber-50: 46 38 24;
+    --c-amber-400: 242 179 76;
+    --c-amber-500: 231 154 43;
+    --c-amber-600: 240 168 62;
+    --c-amber-700: 246 190 100;
+    --c-amber-800: 250 210 140;
+    --c-amber-900: 253 230 180;
+    --c-vermilion-500: 200 85 61;
+    --c-vermilion-600: 240 138 114;
+    --c-emerald-500: 16 185 129;
+    --c-emerald-600: 5 150 105;
+    --c-emerald-700: 110 231 183;
+    --c-emerald-800: 167 243 208;
+    --c-emerald-900: 209 250 229;
+    --c-violet-500: 139 92 246;
+    --c-violet-600: 167 139 250;
+    --c-violet-700: 196 181 253;
+    --c-violet-800: 221 214 254;
+    --c-sky-500: 14 165 233;
+    --c-sky-600: 56 189 248;
+    --c-sky-700: 125 211 252;
+    --c-red-600: 248 113 113;
+    --canvas-dot: rgba(232, 238, 246, 0.05);
+    --canvas-glow: rgba(95, 124, 159, 0.16);
+    --scrollbar-thumb: rgba(232, 238, 246, 0.2);
+  }
+
+  html {
+    -webkit-tap-highlight-color: transparent;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply bg-paper-100 font-sans text-ink-900 antialiased;
+    min-height: 100dvh;
+    overscroll-behavior-y: none;
+  }
+
+  ::selection {
+    background: rgba(242, 179, 76, 0.45);
+    color: rgb(var(--c-ink-950));
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  /* 16px on phones prevents mobile WebView auto-zoom when focusing inputs. */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+
+  @media (min-width: 640px) {
+    input,
+    textarea,
+    select {
+      font-size: 14px;
+    }
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    border-radius: 9999px;
+    background: var(--scrollbar-thumb);
+  }
+}
+
+@layer components {
+  .paper-canvas {
+    background-color: rgb(var(--c-paper-100));
+    background-image:
+      radial-gradient(circle at 12% 8%, rgba(242, 179, 76, 0.12), transparent 34%),
+      radial-gradient(circle at 88% 2%, var(--canvas-glow), transparent 30%),
+      radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+    background-size: auto, auto, 22px 22px;
+  }
+
+  .card {
+    @apply rounded-2xl border border-ink-900/10 bg-paper-50/90 shadow-card;
+  }
+
+  .field {
+    @apply w-full rounded-xl border border-ink-900/[0.14] bg-paper-50/90 px-3.5 py-2.5 text-ink-900 outline-none transition duration-150 placeholder:text-ink-300 focus:border-ink-500 focus:ring-4 focus:ring-ink-500/10 disabled:cursor-not-allowed disabled:bg-paper-200/60 disabled:text-ink-400;
+  }
+
+  .btn-primary {
+    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-ink-800 px-4 py-2.5 text-sm font-semibold text-paper-50 shadow-sm transition duration-150 hover:bg-ink-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-ink-500/25;
+  }
+
+  .btn-secondary {
+    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-ink-900/[0.14] bg-paper-50/80 px-4 py-2.5 text-sm font-semibold text-ink-700 transition duration-150 hover:border-ink-900/25 hover:bg-paper-50 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-ink-500/15;
+  }
+
+  .btn-ghost {
+    @apply inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold text-ink-500 transition duration-150 hover:bg-ink-900/[0.06] hover:text-ink-800 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-ink-500/15;
+  }
+
+  .icon-btn {
+    @apply inline-grid h-11 w-11 shrink-0 place-items-center rounded-xl text-ink-400 transition duration-150 hover:bg-ink-900/[0.06] hover:text-ink-800 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-ink-500/15;
+  }
+
+  @media (min-width: 640px) and (hover: hover) and (pointer: fine) {
+    .btn-primary,
+    .btn-secondary,
+    .btn-ghost {
+      min-height: 0;
+    }
+
+    .icon-btn {
+      width: 2.25rem;
+      height: 2.25rem;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .kbd-hint {
+      display: none !important;
+    }
+
+    button:not(.nf-compact-btn) {
+      min-height: 44px;
+      min-width: 44px;
+    }
+
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    select {
+      min-height: 44px;
+    }
+
+    input[type="checkbox"]:not([readonly]),
+    input[type="radio"]:not([readonly]) {
+      width: 20px;
+      height: 20px;
+    }
+
+    label:has(> input[type="checkbox"]:not([readonly]), > input[type="radio"]:not([readonly])) {
+      min-height: 44px;
+    }
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-meta font-semibold leading-none;
+  }
+}
+
+@layer utilities {
+  .safe-bottom {
+    padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+}
+
+/* pdf.js v6 TextLayer overlay matching official pdf_viewer.css rules */
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  -moz-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  text-align: initial;
+  user-select: text;
+  -webkit-user-select: text;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 0;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, var(--scale-factor, 1)) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.textLayer :is(span, br) {
+  color: transparent !important;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  -moz-user-select: text;
+  user-select: text;
+  pointer-events: auto;
+}
+
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.textLayer .markedContent {
+  display: contents;
+}
+
+.textLayer span[role="img"] {
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+/* OCR overlay for scanned / image-only PDF pages: invisible selectable words
+   positioned over the rendered page image with normalized OCR word boxes. */
+.ocrTextLayer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  z-index: 2;
+  pointer-events: none;
+  container-type: size;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.ocrTextLayer[data-selectable="true"] {
+  pointer-events: auto;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.ocrTextLayer .ocr-word {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  color: transparent !important;
+  white-space: pre;
+  line-height: 1;
+  overflow: visible;
+  cursor: text;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.ocrTextLayer[data-selectable="false"],
+.ocrTextLayer[data-selectable="false"] * {
+  pointer-events: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+.ocrTextLayer ::selection {
+  background: rgba(245, 158, 11, 0.32);
+  color: transparent;
+}
+.ocrTextLayer ::-moz-selection {
+  background: rgba(245, 158, 11, 0.32);
+  color: transparent;
+}
+
+/* Handwriting mode must fully disable the text layer; descendants otherwise
+   override pointer-events/user-select from the container and still steal drags. */
+.textLayer[data-selectable="false"],
+.textLayer[data-selectable="false"] * {
+  pointer-events: none !important;
+  -webkit-user-select: none !important;
+  -moz-user-select: none !important;
+  user-select: none !important;
+}
+
+.textLayer br::selection {
+  background: transparent;
+}
+
+.textLayer br::-moz-selection {
+  background: transparent;
+}
+
+.textLayer ::selection {
+  background: rgba(245, 158, 11, 0.32);
+  color: transparent !important;
+}
+
+.textLayer ::-moz-selection {
+  background: rgba(245, 158, 11, 0.32);
+  color: transparent !important;
+}
+
+/* In-page PDF find hits (NF-062) painted through the CSS Custom Highlight API
+   so the pdf.js text layer stays untouched and selectable. */
+::highlight(nf-find-hit) {
+  background-color: rgba(251, 191, 36, 0.38);
+  color: transparent;
+}
+
+::highlight(nf-find-current) {
+  background-color: rgba(245, 158, 11, 0.72);
+  color: transparent;
+}

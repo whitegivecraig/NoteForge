@@ -1,0 +1,41 @@
+# Dependencies & build output
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/**/build/
+src-tauri/gen/android/build/
+src-tauri/gen/android/.idea/
+src-tauri/gen/android/.kotlin/
+src-tauri/gen/android/app/.cxx/
+src-tauri/gen/android/app/src/main/jniLibs/**/*.so
+
+# Logs / local files / temp scratch
+*.log
+*.tmp
+*.miora
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.keystore
+*.jks
+.env
+.env.*
+
+# Local agent / QA / personal verification artifacts
+.box-agent/
+.box-agent-scratch/
+.probe-tauri/
+.runtime/
+.screenshots/
+.sync-data/
+.workbuddy/
+.workbuddy-ai/
+docs/ux-review-*/
+docs/verify-*/
+docs/screenshots/

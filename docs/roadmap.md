@@ -1,0 +1,303 @@
+# NoteForge / 知枢 版本路线图
+
+> 基线：v0.1.0（2026-12-21）
+> 版本原则：只修问题和做体验打磨时只升补丁位；真正有新能力落地才升次版本号。任何版本都不直接跳大版本。
+> 质量红线：每个版本发布前必须通过 `npx tsc -p tsconfig.json --noEmit`、`npm run build`、`cargo test`、`npm run qa` 与真机冒烟（Windows + Android 平板）。
+
+## 版本总览
+
+| 版本 | 主题 | 目标 | 预计周期 | 状态 |
+|---|---|---|---|---|
+| v0.1.1 | 稳定收口 | 遗留 P1/P2 清零，建立质量基线 | 约 1 周 | 自动化完成，待真机冒烟 |
+| v0.2.0 | 数据主权 | 版本历史、回收站、完整导入导出 | 2–3 周 | 自动化完成，待真机冒烟（笔记版本历史 / 回收站 / 开放格式导入导出） |
+| v0.3.0 | 同步引擎 2.0 | 增量同步、冲突可见、附件同步 | 3–4 周 | 自动化完成，待真实 WebDAV / 真机联调（字段级合并、附件分块续传、墓碑 GC 留待 v0.3.1） |
+| v0.3.1 | 同步加固 + PC 阅读器止血 | 弱网 / 续传 / 错误白话 / 冲突字段对照 / 扫描版 PDF OCR 划词 | 1–2 周 | 已发布（自动化通过；字段级自动合并、上传分块、墓碑 GC、真实 WebDAV 联调转 v0.3.2） |
+| v0.3.2 | 字段级自动合并 + 同步日志 GC | schema v5 基线快照 / 三路字段合并 / 冲突收窄 / `sync_changes` 压缩 | 1–2 周 | 已发布（自动化通过；上传分块、正文行级三路合并、真实 WebDAV 回归、传输抽象转 v0.3.3） |
+| v0.3.3 | 正文行级合并与行内 diff | 正文按行三路合并 / 冲突行内高亮 / v4→v5 自动化升级回归 | 1–2 周 | 已发布（自动化通过；上传分块、真实 WebDAV 回归、传输抽象转 v0.3.4） |
+| v0.3.4 | 同步传输收尾 | 附件上传分块/断点续传、同步传输抽象层、断网恢复回归 | 1–2 周 | 已发布（自动化通过；真实外部 WebDAV 实机联调待办） |
+| v0.3.5 | 真实 HTTP 联调回归 | 修复 Nextcloud PROPFIND 命名空间；本地 HTTP WebDAV + 真实 curl 分块失败续传全链路回归 | 1 周 | 已发布（自动化通过；真实外部 WebDAV 账号与真机联调待办） |
+| v0.3.6 | 真机联调与稳定性收口 | Android 真机冷启动 / v2→v5 实机升级 / 主链路走查；Android 版本同步修复 | 1 周 | 已发布（Android 真机冒烟通过；真实外部 WebDAV 与断网重连转 v0.3.7） |
+| v0.3.7 | Android 真机回归与缺陷修复 | 非 WebDAV 功能真机复测；回收站彻底删除清理附件/手写文件；原生手写手指模式提示；移动端 AI 文案 | 1 周 | 已发布（真机复测通过；真实外部 WebDAV 与断网重联转 v0.3.8） |
+| v0.3.8 | 局域网直连同步 + 实机回归 | PC 内置局域网同步服务；同一 Wi-Fi 下平板自动双向同步（含 PDF 附件与手写）；真实 WebDAV / 断网等实机演练 | 1 周 | 已发布（局域网直连实机联调通过；外部 WebDAV / 断网 / 完整恢复实机项转后续） |
+| v0.3.9 | 评审响应与体验治理 | 局域网配对码安全 / 设置四分组 / 今日反馈条 / 字号 token / 整卡可点 + AI 未配置态 / 台账三列 + CI | 1 周 | 版本号与记录已就绪（0.3.9）；待自动化复跑、打包与真机冒烟 |
+| v0.3.10 | Windows 实机冒烟 P3 修复 | 单实例检查前置 / 备份大小 GB / WebDAV 不可达快速失败 | 1 天 | 已发布（0.3.10 msi/nsis 产出并实机复测；Android 真机复跑待办） |
+| v0.3.11 | 体验补丁（学生视角评审顺手项） | 闪卡列表徽标降噪 / 课程删除按钮悬停显示 + 学生视角缺口清单 | 1 天 | 已产出（见 `docs/student-gaps-2026-12-23.md`） |
+| v0.4.0 | 学习闭环补缺（学生视角） | 每日目标与复习计划 / 学习统计 / PDF 搜索·目录·书签 / 全库检索 / 本地使用计数 | 2–3 周 | 已发布（0.4.0，SG-01/02/03/04/13 第一批；续项见 v0.4.x） |
+| v0.4.1 | 体验补丁（v0.4.0 体验复测响应） | AI 标题 / 转闪卡预览 / 摘录进回收站 / 任务项文字可点 / 零闪卡空态 / 弹窗关闭折行 / PDF 查找清洗与页内高亮（NF-056 ~ NF-062） | 1 天 | 已发布（0.4.1，7 条真机复测关单；NF-054 待产品决策） |
+| v0.4.2 | 体验补丁（书架封面卡顿与缺失反馈） | 大 PDF 按需读字节 + 封面磁盘缓存 + 后台单队列 + 3:4 画布 letterbox + 空白首页向后看 4 页（NF-063 / NF-064） | 1 天 | 已发布（0.4.2，真机复测关单；账号与 E2EE 顺延 v0.4.3） |
+| v0.4.3 | 体验补丁（书架封面每次进入重载） | 封面 localStorage 同步镜像 + 批量磁盘读取（1 次 IPC）+ 进入首帧直出封面（NF-065） | 1 天 | 已发布（0.4.3，真机复测关单；账号与 E2EE 顺延 v0.4.4） |
+| v0.4.4 | 体验补丁（全流程走查发现） | AI 回答 Markdown/LaTeX 渲染（`##` / 列表 / `\[…\]` / `\(…\)`）/ PDF 页内查找缓存与进度 / 自动同步默认关闭（NF-066 ~ NF-068） | 1 天 | 已发布（0.4.4，真机复测关单；账号与 E2EE 顺延 v0.4.5） |
+| v0.4.5 | 学生补缺（截图 / 手写笔记检索） | 截图保存即本地 OCR 写回笔记与摘录、诊断页一键为历史截图补文字（NF-069） | 1 天 | 已发布（0.4.5，真机复测关单；账号与 E2EE 顺延 v0.4.7） |
+| v0.4.6 | 学生补缺第二批（SG-05 ~ SG-09） | 错题错因与只看未掌握 / 摘录·笔记转闪卡 / DDL 清单 / 每日复习提醒 / 暗色模式 | 1 天 | Windows 真机验收 18/18 通过（MSI / NSIS 已产出；Android 平板暗色与提醒条待测；账号与 E2EE 顺延 v0.4.8） |
+| v0.4.7 | 加固存档（备份补全 + 校验 / 瘦身 + 轮转） | 完整备份纳入 `clips/` 截图与 `noteforge_ink/` 手写、单项校验、未变附件硬链接复用、保留最近 N 份 + 清理旧备份 | 1 天 | 已发布（0.4.7，Windows 真机验收 8/8 通过，MSI / NSIS 已产出；Android 未实测；账号与 E2EE 顺延 v0.4.8） |
+| v0.4.8 | 云同步省流量（仅文字同步 + 单本附件按需传输） | WebDAV 同步新增「同步 PDF / 图片附件」开关（关闭 = 仅同步文字）、设置 → 同步单本附件「传云」/「下载」列表、书架「仅云端」徽章与点击下载（适配坚果云免费版 1 GB/月上传额度） | 1 天 | 已发布（0.4.8，Windows 真机验收通过，MSI / NSIS 已产出；真实云端单本传云 / 下载未真机实测，由单测与 smoke 覆盖；Android 未实测；账号与 E2EE 顺延 v0.4.9） |
+| v0.4.9 | 账号与端到端加密 | 设备管理、E2EE、应用锁（原 v0.4.1 内容顺延） | 3–4 周 | 未开始 |
+| v0.5.0 | 多端采集闭环 | 移动端、浏览器剪藏、桌面快速记 | 4–6 周 | 未开始 |
+| v0.6.0 | 分享与协作雏形 | 只读分享、评论、协同预研 | 4–6 周 | 未开始 |
+
+## v0.1.1 稳定收口（补丁版，只修不增）
+
+- [x] 关闭 known-issues 台账待办：NF-009（并入 NF-019）/ NF-019 / NF-022 / NF-023 / NF-024 / NF-025 / NF-026 / NF-027（NF-005 窄屏单列堆叠保留为 P2 跟踪）
+- [x] NF-017：固化 `qa/` 夹具与 `npm run qa` 冒烟断言（`qa/smoke.mjs`，9 项断言通过）
+- [x] 单实例锁：双开时第二个进程提示并退出，避免两个进程写同一个 SQLite 库（`.noteforge.instance.lock` 文件咨询锁）
+- [x] 凭据存储：桌面端接入系统凭据库（Windows Credential Manager / macOS Keychain），其余平台 AES-256-GCM 加密文件，保留旧 XOR 兼容读取；空 salt 不静默重生
+- [ ] `import_document_bytes_raw` 实机验证 + 回归测试（`percent_decode` 单测已加；真实 Tauri 窗口内导入待在真机冒烟中确认）
+- [x] 数据库迁移前自动快照，迁移失败可回退（`VACUUM INTO` → `backups/noteforge-backup-premigrate-*`，集成测试覆盖）
+- [x] 前端构建拆包（pdfjs / KaTeX / JSZip / React 独立 chunk + 阅读器懒加载），消除 500 kB chunk 警告（主包 1.29 MB → 159 kB）
+- [x] 发版机制：`package.json` / `Cargo.toml` / `tauri.conf.json` 版本号统一（`npm run version:set -- x.y.z`）+ `CHANGELOG.md` + `docs/release-checklist.md`；版本号已升至 0.1.1
+- [ ] 出口：已登记 P0/P1 清零；五项校验全绿（自动化已全绿；真机冒烟待完成）
+
+## v0.2.0 数据主权（次版本，自动化完成 / 待真机冒烟）
+
+- [x] 笔记版本历史：创建与每次编辑前自动快照（连续相同内容去重，每篇最多保留 30 版），列表 + 行级文本 diff，二次确认后一键恢复；恢复前先把当前内容存为新快照，恢复本身也可撤销。
+- [ ] 批注 / 闪卡版本历史：本轮未做，留待 v0.2.x 或后续版本按需补充。
+- [x] 回收站：软删除的课程、笔记、文档、闪卡统一视图（随课程级联删除的子项归并在课程条目下），支持单项恢复、彻底删除（含外键清理与 FTS 重建）与清空；保留期 7 / 30 / 90 天或永不自动清理（默认 30 天，打开回收站时顺带清理过期项）。
+- [x] 导出 Obsidian 兼容 Markdown 目录（前端 JSZip 打包）：`Noteforge/<课程>/<标题>.md`，含 YAML frontmatter、保留 `[[双链]]`，可读取的附件尽力打入 `Noteforge/附件/`（单次上限约 150 MB，失败/超限跳过并在结果中提示）。
+- [x] 导出闪卡 Anki CSV：`#separator:Comma` / `#html:true` / `#columns:Front,Back,Tags`，自动 CSV 转义与换行转 `<br>`，可直接经 Anki「导入文件」。
+- [ ] 单篇 / 整库 PDF 导出：未固化；临时可用系统打印为 PDF 代替。
+- [ ] Anki `.apkg` 二进制导入/导出：未做（需要额外 Rust 依赖或前端解包）；当前请使用 Anki 文本 CSV/TSV 作为通用中转格式，导入 `.apkg` 会给出明确提示。
+- [x] 导入：Markdown 多文件 / 整个文件夹批量导入（解析 frontmatter 标题与标签、回退首个 H1 与文件名）；Anki CSV / TSV（自动识别 `#separator`，支持引号、转义引号与多行单元格，`<br>` 还原为换行）；写入前展示预览（新增 / 重复 / 无效计数与明细），同名笔记、同正反面闪卡在预览与写入时双重去重。
+- [x] 出口 round-trip：新增集成测试覆盖笔记版本历史（去重快照 + 恢复留痕）、回收站（恢复 / 彻底删除 / 级联清理 / 保留期过期清理）、Obsidian 导出内容、Markdown 导入预览与去重、Anki CSV 导出 → 导入 → 再导入全部跳过、TSV 多行引号字段及 `.apkg` 拒绝提示。
+- [ ] 真机冒烟：安装包冷启动、实际磁盘上的旧库 v2 → v3 自动迁移前快照、Obsidian 实际 vault 打开 zip、Anki 实际导入 CSV、大附件导出耗时。
+
+## v0.3.0 同步引擎 2.0（次版本，自动化完成 / 待真实 WebDAV 与真机联调）
+
+- [x] 数据层：schema v4 新增 `sync_changes`（seq 自增、device_id、entity_type、op ∈ upsert/purge、HLC、created_at）、`sync_conflicts`、`sync_peer_cursors`、`sync_attachments`；每设备独立 `device_id`（随机 32 位十六进制）+ 本地递增 `seq` + HLC（毫秒时间戳取 max(墙钟, hlc_floor) + 本地计数器 + device_id，接收远端后抬高 floor，不依赖本机时钟回拨）；按设备游标只应用 `seq > last_seq` 的增量；同步协议单独编版本（`protocol: 2`，高于本机协议直接拒绝并提示升级）；迁移时回填存量数据、写入/更新/硬删触发器自动记变更（导入/恢复备份期间用 `sync_suppress` 抑制），硬删除触发器先清理该实体的旧 pending 再记 purge。
+- [ ] 墓碑与定期 GC：软删除墓碑随整行 LWW 传播并长期保留；尚无定时物理清理与长期离线设备保护策略，留待 v0.3.1。
+- [~] 合并策略：并发修改检测基于 HLC（本地最新变更 HLC 晚于该 peer 上次同步游标 HLC 且与远端内容不同 → 记冲突），课程 / 笔记 / 闪卡按字段列出冲突字段（标题、正文、类型、标签、课程名等）；冲突写入 `sync_conflicts` 保留本机 / 远端两份完整快照，当前接管行仍按 `updated_at` 整行 LWW 选出胜者，不静默丢失；冲突中心支持「采用本机 / 采用远端 / 双方都保留」（笔记会生成「冲突副本 · 原标题」新笔记）。**未做**：字段级自动合并、正文三路合并与并排差异高亮，留待 v0.3.1。
+- [x] 附件：`documents.file_hash` 写入 SHA-256，`sync_attachments` 作为本地内容清单；同步前刷新本地库内文档哈希，按 `/noteforge/blobs/<sha256>` 直传（先 HEAD 去重，内容寻址天然去重），与文字变更流分开；接收端缺失附件按哈希下载并校验 SHA-256，不匹配即删除；旧版 `/noteforge/library/<文件名>` 仍作为兼容回退。
+- [ ] 附件分块与断点续传：当前整文件 PUT/GET，受 WebDAV 单次超时限制；大文件分块、断点续传与失败清单留待 v0.3.1。
+- [x] 传输：WebDAV 作为第一传输改为 `/noteforge/sync-v2/<device_id>.json` 每设备一条变更流：PROPFIND 列出其他设备流 → 逐台按游标增量导入 → 本机流导出为临时文件 PUT `.tmp.json` 再 MOVE 原子改名（不支持 MOVE 时回退直接 PUT）；同时接收其他设备导入的中继数据（沿用原 HLC、本地已有同 HLC 不重复记，避免设备间回声），第三台设备可只连任一在线设备完成冷启动。
+- [ ] 传输抽象层：当前 WebDAV 逻辑直接写在 `commands/sync.rs`，尚未抽出 storage trait 以接对象存储 / 自建服务。
+- [x] 体验：数据工具弹窗新增「同步中心 2.0」面板：本机设备 ID、待同步变更/日志总数、最近同步时间、已同步设备列表（含拉取游标与时间）、冲突中心（双方版本摘要 + 三种处理）、全量校验（SQLite integrity_check + FTS5 integrity-check + 附件 SHA-256 缺失/损坏统计）、一键重建全文索引；WebDAV 同步结果提示冲突数与合并设备数并自动刷新主界面。
+- [x] 兼容：远端存在旧版 `sync-bundle.json` 时首次 v2 同步自动一次性导入（含旧 `/library` 附件回退下载），随后 `sync_legacy_imported=1` 不再重复；旧版整包导出/导入命令保留可用；老客户端只读旧文件不会报错但收不到 v2 新变更（安全降级，不破坏本地数据）。
+- [x] 备份恢复与同步协调：恢复备份时保留本机 `sync_device_id` / HLC 状态；恢复后为所有现存实体记新变更、为消失的实体记 purge，使其他设备收敛到恢复后的状态。
+- [x] 出口（自动化）：新增 5 个集成测试覆盖变更日志/HLC 与抑制、双端并发改同一笔记（冲突记录 + 冲突副本 + 采用远端）、软删墓碑传播、硬删 purge 传播、第三设备经中继冷启动且不回声、SHA-256 附件校验与损坏检测、状态视图、10,000 条笔记同步与游标幂等重放（全量 27 个集成测试通过）；**未做**：真实 WebDAV 服务器端到端联调、真实断网重连、v4 迁移真实旧库（自动化覆盖 v1→最新与内存迁移）。
+
+## v0.3.1 同步加固与 PC 阅读器止血（补丁版，已发布）
+
+- [x] 弱网超时：附件上传 / 下载按文件大小动态放宽 `curl --max-time`（60 秒基础 + 约每 128 KiB 1 秒，上限 900 秒）；控制请求保持 60 秒。
+- [x] 单 peer 失败隔离：从设备流拉取、解析到合并的失败都降级为本轮告警，不阻断其他设备同步与本机变更流上传；旧版同步包损坏不再阻塞 v2。
+- [x] 附件续传边界（下载侧）：附件下载写入 `.part`，`curl -C -` 断点续传，SHA-256 校验通过后原子替换；网络失败保留断点，校验失败丢弃损坏文件；上传失败（5xx / 网络错误）立即重试一次并入告警清单。
+- [~] 字段级合并：冲突中心已做字段级并排差异对照（只显示不同字段；本机 / 远端两列），冲突字段仍由用户选择采用整份本机 / 远端 / 双方保留；**未做**字段级自动合并与正文三路合并（缺少基线快照），转 v0.3.2。
+- [ ] 墓碑 GC 时机：长期离线设备保护与物理清理策略转 v0.3.2。
+- [x] 同步错误信息白话化：网络 / 认证 / 权限 / 空间不足 / 协议版本 / HTTP 状态统一为中文可操作提示。
+- [x] 索引损坏一键重建引导：全量校验报告直接提示重建；全文索引异常时高亮「一键重建全文索引」按钮并在重建后刷新状态；附件缺失 / 损坏给出补齐与重新同步建议。
+- [~] 扩充多端一致性回归：新增弱网超时计算、错误白话化、peer 标签 / `.part` 路径、`curl -C -` 断点续传本地 HTTP 回归测试；真实 WebDAV 服务与真实断网重连仍转 v0.3.2。
+- [x] 本轮同时包含 PC 阅读器止血：划词默认模式 / 选区快照、截图记笔记、PDF 缩略图、扫描版 PDF 离线 OCR 透明文字层、侧边笔记编辑 / 预览切换与图片直显。
+
+## v0.3.2 字段级自动合并与同步日志 GC（补丁版，已发布）
+
+- [x] schema v5 新增 `sync_peer_bases`（peer / entity 维度基线快照）；导入成功后写入合并后的本机快照，硬删除时清理。
+- [x] 字段级自动合并（三路）：只有一方改动的字段自动采用；双方改成相同值直接收敛；双方改成不同值才进冲突中心。覆盖课程（名称 / 学期 / 颜色 / 状态 / 考试日期）、笔记（标题 / 正文 / 类型 / 标签）、闪卡（正面 / 背面 / 标签）。
+- [x] 冲突收窄与快照保真：`sync_conflicts.fields` 只记录真正冲突字段；本机 / 远端冲突快照都包含自动合并后的非冲突字段，冲突中心的并排差异表仍然只列冲突字段；`采用本机 / 采用远端 / 双方保留` 不再丢掉对方的干净字段改动。
+- [x] 合并结果回写设备流：合并后与导入结果不同的行会写入一条新的本地 `sync_changes` 并回传，其他设备不会停留在旧字段；`auto_merged_fields` 返回并在 WebDAV 同步完成提示里展示。
+- [x] 墓碑与变更日志 GC：新增 `compact_sync_changes`，设备流上传成功后只保留每个实体的最新变更（含 purge 墓碑），`AUTOINCREMENT` 不复用旧 `seq`；长期离线设备重连仍能收到 purge 并清掉旧行；软删除物理清理沿用回收站保留期策略。
+- [~] 正文三路合并：已做到字段级（整段正文二选一或保留双方）；同一 `contentMd` 字段内的行级自动合并与逐行 diff 高亮转 v0.3.3。
+- [ ] 附件上传分块 / 断点续传转 v0.3.3（当前上传仍为整文件 PUT + 失败重试一次 + 下轮告警重试）。
+- [ ] 真实 WebDAV 服务端到端、真实断网重连、旧库 v4 → v5 实机升级回归与同步传输抽象层转 v0.3.3。
+- [x] 回归测试：新增 `sync_v2_field_level_auto_merge_and_narrow_conflict`、`sync_v2_change_log_compaction_keeps_latest_and_tombstones`；迁移/备份测试更新到 schema v5。
+
+## v0.3.3 正文行级三路合并与行内 diff（补丁版，已发布）
+
+- [x] 正文行级三路合并（笔记 `contentMd`）：基于 peer 基线做行级 LCS 对齐，双方改不同行自动合并、仅重叠改动片段进冲突；单次 LCS 上限 600 万单元格，超限回退整字段冲突；冲突快照与回传结果包含已自动合并的干净行。
+- [x] 冲突中心正文行内 diff 高亮：冲突字段中的 `contentMd` 按行左右对照，本机改动行 / 远端改动行分别高亮，相同行普通显示；前端 60 万单元格上限超限回退整段并排。
+- [x] 回归测试：`sync_v2_note_line_level_three_way_merge_and_partial_conflict`；旧库 v4 → v5 自动化升级回归 `sync_v2_v4_database_upgrades_to_v5_with_snapshot_and_data`（验证升级前自动快照、v5 表创建与存量数据保持）。
+- [ ] 附件上传分块 / 断点续传（需兼容 WebDAV 服务端分块能力探测与回退）转 v0.3.4。
+- [ ] 真实 WebDAV 服务（坚果云 / Nextcloud）端到端、真实断网重连、安装包实机升级回归转 v0.3.4。
+- [ ] 同步传输抽象层（将 WebDAV 从 `commands/sync.rs` 抽为 storage trait，为对象存储 / 自建服务留口）转 v0.3.4。
+
+## v0.3.4 同步传输收尾（补丁版，已发布）
+
+- [x] 附件上传分块 / 断点续传：> 4 MiB 附件在 Nextcloud / ownCloud（`status.php` 探测）走分块上传 v2，PROPFIND 跳过已完成分块，MOVE `.file` + `OC-Total-Length` 原子提交；失败保留分块下次续传；不支持时自动回退整文件 PUT + 重试；坚果云等普通 WebDAV 继续整文件 PUT。
+- [x] 同步传输抽象层：`WebDavStorage` trait + `CurlWebDavStorage` 实现，`webdav_sync_with_storage` 与全部 WebDAV 调用解耦，内存替身可驱动整轮同步。
+- [x] 断网恢复回归：内存存储替身模拟 PUT 全部断网（两轮重试失败后返回错误），恢复后重试成功上传设备流；MOVE 不支持时回退直传 PUT 成功。
+- [x] 修复 `origin_of` 绝对 URL 拼接多斜杠缺陷（`https:///host`）。
+- [ ] 真实外部 WebDAV 服务（坚果云 / Nextcloud）端到端、真实拔网/切网重连、真实安装包旧库 v4 → v5 手动升级仍待在具备账号与设备的环境实测；留作发布后真机冒烟项。
+
+## v0.3.5 真实 HTTP 联调回归（补丁版，已发布）
+
+- [x] 修复 `extract_hrefs` 不兼容 Nextcloud / SabreDAV 带命名空间 `<d:href>` 的缺陷（此前远端设备流列表为空、分块续传识别不到已完成分块）。
+- [x] 测试内本地 HTTP WebDAV 服务端（MKCOL / PROPFIND / GET Range / HEAD / PUT / MOVE / DELETE / status.php / 分块 `.file` 组装）+ 真实 `curl` 驱动 `CurlWebDavStorage` 跑通整轮同步。
+- [x] 真实 curl 分块失败续传回归：4 MiB+ 附件分块 1 与整文件回退均失败 → 首轮告警且保留分块 → 次轮跳过已完成分块、补传缺失分块、MOVE `.file` 原子提交、远端 blob 与源文件逐字节一致。
+- [ ] 真实外部 WebDAV 账号（坚果云 / Nextcloud）端到端、真实物理断网/切网重连、安装包真机冷启动与旧库手动升级转 v0.3.6。
+
+## v0.3.6 真机联调与稳定性收口（补丁版，已发布）
+
+- [x] Android 真机（PA2473，Android 16，arm64-v8a）安装 v0.3.6 debug APK，冷启动正常，无崩溃。
+- [x] 旧库实机升级：v2 数据库首次启动自动迁移到 v5，生成 `noteforge-backup-premigrate-v2-to-v5-*` 快照；迁移后 schema v5、5 条迁移记录、完整性 ok，存量课程 / 笔记 / 文档 / 手写文件保留，56 条 `sync_changes` 回填。
+- [x] 主链路真机走查：笔记列表、文档架缩略图、451 页 PDF 阅读（第 13 页 / 194% 缩放）、手写工具栏、闪卡、AI 助教空态、备份与迁移弹窗 / 同步中心状态。
+- [x] 修复 Android 版本号长期停在 0.1.0：`scripts/sync-version.mjs` 同时写 `gen/android/app/tauri.properties`（versionName 0.3.6 / versionCode 3006）。
+- [ ] 真实外部 WebDAV（坚果云 / Nextcloud）端到端与桌面安装包升级回归转 v0.3.8。
+- [x] Android 真机上完成非 WebDAV 功能复测（转 v0.3.7）。
+
+## v0.3.7 Android 真机回归与缺陷修复（补丁版，已发布）
+
+- [x] 真机复测：笔记新建/编辑/版本历史恢复/删除、闪卡新建/复习评分/删除、AI 空态与移动端配置提示、分屏、备份迁移弹窗、复制诊断信息、完整备份生成、全量校验、一键重建全文索引、导出 Markdown、导出 Obsidian zip、无闪卡导出 Anki 提示、存储与读写自检 7 项、原生手写本绘制/撤销重做/翻页/重开恢复。
+- [x] 修复回收站彻底删除 / 清空 / 过期清理时残留库内附件与 Android 原生手写 JSON 文件的问题；严格只清理 `<data_dir>/library` 与 `noteforge_ink/<docId>_*.json`，并加集成测试。
+- [x] 修复 Android 原生手写本纯手指书写无提示：首次进入且单指模式为「拖拽画布」时弹一次性提示，设置项标题直白化。
+- [x] 修复移动端 AI 助教空态 / 引导仍提示「一键填入本地 Ollama」的文案不一致。
+- [ ] 真实外部 WebDAV、真实断网/切网重连、真实 AI 模型请求、恢复完整备份实机演练、旧包数据迁移引导转 v0.3.8。
+
+## v0.3.8 局域网直连同步与实机恢复演练（补丁版，已发布）
+
+- [x] PC 桌面端内置局域网 HTTP 同步服务（`0.0.0.0:8765`，可由 `NOTEFORGE_LAN_PORT` 覆盖）：`/health`、`/noteforge/sync-bundle.json`（GET 实时导出 / PUT 双向合并并回写 LWW）、`/noteforge/library/<文件名>` 与 `/noteforge/ink/*`（HEAD/GET/PUT，64KB 流式、临时文件原子落盘、路径穿越校验）；仅在数据库确有行变更时触发 `nf-lan-imported` 事件，避免空转刷新。
+- [x] Android 原生同步桥修正：`syncNativeAll` 先拉取 PC 实时同步包，再同时按本地与远端文档名同步 `library/` 附件（缺什么传/拉什么，PC 同名不同大小以 PC 为准，`.part` 校验完整性后原子替换），随后同步手写 JSON，最后上传本地同步包；所有请求补 Basic Auth 与 HTTP 状态码校验，连接类错误给出中文引导。
+- [x] 前端共享同步模块 `webdavSync.ts`：统一 Android 原生桥与桌面端 WebDAV 的同步入口，模块级单飞互斥；应用前台每 15 秒自动双向同步（可在「备份与迁移」关闭），保存的同步地址为空时静默待命，成功后刷新课程/笔记/闪卡/文档并显示状态与时间；桌面端监听平板推送事件刷新界面并提示合并条数。
+- [x] 「备份与迁移」面板新增「局域网直连同步（同一 Wi-Fi，双向自动）」卡片：桌面显示本机可填给平板的同步地址或端口占用错误；平板显示操作指引；提供自动同步开关与最近同步状态。
+- [x] Rust 集成测试 `lan_sync_hub_serves_and_merges_bundles_and_library_files`：覆盖 `/health`、实时同步包导出、附件 HEAD/GET/PUT、平板同步包合并、文档路径重映射到 PC `library/`、重复推送不重复触发事件与路径穿越拒绝；另加 `sync_export_handles_null_excerpt_content_text` 覆盖历史图片摘录 `content_text` 为 NULL 的导出。全套 Rust 测试（34 项）、前端构建、QA 冒烟（13/13）通过。
+- [x] 同步包合并报告新增 `changed_rows` 字段（统计本次实际写入行数，排除 FTS 重建与内部抑制开关），用于判断是否需要触发界面刷新与提示；导入结束时仅在 `sync_suppress` 非 `0` 时重置，避免无谓写库。
+- [x] 实机联调验收：Windows 新包启动后确认 8765 监听与防火墙放行；平板连接同一 Wi-Fi 安装新 APK 后完成首轮自动同步（7 门课程 / 1 篇笔记 / 21 份 PDF 约 2.7GB / 7 份手写 JSON 双向对齐），状态显示「已是最新」。
+- [ ] 实机补测：断开电脑端后的错误提示、恢复后的自动续同步、平板新建数据反向写入电脑的实机路径（同步包 PUT 已由 Rust 集成测试与桌面端联调覆盖）。
+- [ ] 真实外部 WebDAV（坚果云 / Nextcloud）端到端（分块上传、下载续传、多设备合并）。
+- [ ] 真实物理断网/切网重连演练。
+- [x] Windows 桌面安装包冷启动、重复启动单实例与凭据重启检查（2026-12-23 实机冒烟通过：release 0.3.9 冷启动、设置四组、诊断自检 7/7、完整备份 → 改库 → 恢复无数据丢失、单实例弹窗、WebDAV 密码进 Windows 凭据管理器且重启可读回；见 `docs/smoke-windows-0.3.9-20261223.md`；4 条 P3 观察项已登记 NF-041~NF-044）。
+- [ ] Android 端补测 AI 真实请求、恢复完整备份；评估旧包 `com.noteforge.app` 到新包 `com.noteforge.zhishu` 的数据迁移引导。
+- [ ] 评估并修复 Android 硬件返回键在 WebView 弹窗中直接退出应用的体验问题。
+
+## v0.3.9 评审响应与体验治理（补丁版，待发布验收）
+
+- [x] 局域网同步安全（P0-1）：默认关闭 + 开启前风险确认 + 一次性 6 位配对码（`X-NoteForge-Pairing` / Basic 密码）+ 按 IP 连错 5 次锁 60 秒（429 + `Retry-After`）+ 停止服务释放端口；Rust 单测 / 集成测试、qa 3b-1~3b-4、Android 真机配对与 429 复测通过。
+- [x] 设置中心重构（P0-2）：顶栏入口与弹窗标题统一为「设置」，拆为 同步 / 备份与导出 / 数据与回收站 / 诊断 四组（`SettingsModal.tsx`，桌面左侧导航、平板顶部横向 tab）；qa 3a-1/3a-2、5b。
+- [x] 首页「今日」反馈条（P1-2）：到期 / 已复习 / 连续天数 / 最弱课程 + 一键沉浸复习；新增只读命令 `list_review_days`；qa 1b-1~1b-3 与 Rust 集成测试。
+- [x] 字号 token 化（P1-3）：`--text-meta / label / body / lead / card-title`，236 处任意字号替换、源码 `text-[Npx]` 归零；PC 与平板界面文字 ≥12px；qa 4/4b。
+- [x] 笔记整卡可点 + AI 助教未配置态（P2-1 / P1-1）：整卡点击进入编辑且交互子元素不误触；AI 未配置时输入禁用、两个配置 CTA、3 条示例问答、快捷标签去 `==`；qa 5a/5b/5c。
+- [x] 台账治理与 CI（PM-1 / PM-2）：`known-issues.md` 加 Owner / 目标版本 / 关闭时间三列并补齐 40 条；新增 `.github/workflows/ci.yml`；`qa/smoke.mjs` 扩至 28 条（补触控尺寸 / 弹窗 Esc / 无横向溢出）。
+- [x] 版本号与发布记录：`package.json` / `Cargo.toml` / `tauri.conf.json` / `package-lock.json` / Android `tauri.properties` 统一为 `0.3.9`（versionCode 3009）；`CHANGELOG.md` 顶部写入 v0.3.9 条目。
+- [ ] 发布验收：自动化复跑（tsc / build / `cargo test --locked` / qa 28 / licenses）+ 桌面安装包 `npm run tauri build` 与 Android 真机包冷启动、升级安装、单实例、凭据重启、备份恢复与平板新 UI 走查（见 `docs/release-checklist.md`）。
+- [ ] Android 新包补测：整包同步后平板「同步中心」待同步变更归零 / 最近同步时间（`mark_sync_feed_uploaded`）；旧包不支持 `list_review_days` 时回退 `lastReview` 的兼容性确认。
+- [ ] 真实 Ollama / 兼容网关「保存 → 测试连通性 → 提问」实机联调；`qa/smoke.mjs` 尚未自动化的 PDF 页锚点仍按 NF-028 的 35 项手工回归执行。
+- [ ] 未做项转 v0.4.0：NF-033 闪卡薄弱标签 Top3、NF-036 闪卡列表徽标精简、NF-037 局域网二维码 / 自检、NF-040 学习侧投入与本地使用度量。
+
+## v0.3.10 Windows 实机冒烟 P3 修复（补丁版，2026-12-23）
+
+- [x] 单实例检查前置（NF-042 / NF-044）：锁检查从 `setup` 钩子提前到 `run()`，先于 Tauri 创建任何窗口；第二实例不再闪空白窗口，第一实例带 WebView2 远程调试参数时也不再 panic（实机复测全程只出现 `#32770` 提示框，退出码 0，第一实例存活）。
+- [x] 备份列表大小按 MB / GB（NF-041）：`formatBytes()` 补 GB 档，备份列表改用 `formatBytes`，2.79 GB 完整备份显示「2.79 GB」，旧 `.db` 仍 612 KB。
+- [x] WebDAV 不可达快速失败（NF-043）：首个 `MKCOL` 兼作连通性探测，约 2 秒返回带服务器地址的可读错误；`humanize_curl_error` 补「连接失败」分支；自动同步失败后 60 秒退避，状态条稳定显示错误 +「1 分钟后重试」。
+- [x] 校验：`npx tsc --noEmit`、`npm run build`、`npm run qa`（28/28）、`cargo test --locked`（单测 20 + 集成 36）、`npm run check:licenses`；`npm run tauri build` 产出 `NoteForge_0.3.10_x64_en-US.msi` / `NoteForge_0.3.10_x64-setup.exe` 并复测单实例。
+- [ ] 发布验收：Android 真机包复跑（`versionCode 3010`）与平板新 UI / 整包同步游标回写补测。
+
+## v0.3.11 体验补丁与学生视角评审（补丁版，2026-12-23）
+
+- [x] 闪卡列表徽标降噪（第 5 轮评审 P2-2 遗留）：卡片头部只留「课程 chip + 到期色标」，类型 / 状态并入一行灰色元信息；到期 chip 改为语义化文案（待首次复习 / 今天到期 / 已逾期 N 天 / N 天后到期），hover 显示到期时间。
+- [x] 课程删除按钮桌面端改为悬停或键盘聚焦才显示（触屏与平板仍常显），不再每张课程卡常驻一个红色删除图标。
+- [x] 校验：`npx tsc -p tsconfig.json --noEmit`、`npm run build`、`npm run qa`（28/28）；`npm run tauri build` 产出 `NoteForge_0.3.11_x64_en-US.msi` / `NoteForge_0.3.11_x64-setup.exe`，实机核对卡片头部新徽标（`shots/r6-06-flashcard-header.png`）与课程卡删除图标不再常显。
+- [x] 学生视角功能差距评审落档：`docs/student-gaps-2026-12-23.md`（SG-01 ~ SG-14，含现状证据、最小方案、工作量与建议落版）。
+
+## v0.4.0 学习闭环补缺（学生视角，次版本）
+
+> 详细论证与证据见 `docs/student-gaps-2026-12-23.md`。延续第 5 轮评审 PM-3：v0.4 起把 60% 配额给学习闭环。
+
+- [x] SG-01 每日目标与复习计划（2026-12-23 第一批）：`computeStudyStats` 增 `dailyGoal/todayPlan/todayRemaining/todayProgress/daysToClear/nextExam/onTrack`；今日条第二行显示「今日计划 N 张 · 已完成 M 张 + 进度条 + 积压按每天 G 张约 D 天清完」，右侧最近考试倒排 chip（考前清不完转朱红）与「每天 30 张 · 改」内联改目标（`localStorage: noteforge:daily-goal`，5–200，默认 30）。
+- [x] SG-02 学习统计视图（2026-12-23 第一批，最小版）：新命令 `review_day_stats(limit_days)` 按天聚合 `card_review_logs`（复习量 + 良好数），今日条第三行「近 4 周」28 格热力图 + 「28 天复习 N 张 · 良好率 X%」。折线/平均难度面板待补。
+- [x] SG-03 页内查找 + 书签（2026-12-23 第一批）：`DocumentReader` 顶栏加「查找」「书签」；查找对 PDF 用 pdf.js `getTextContent` 逐页扫描（上限 600 页 / 200 处，文本与 Markdown 文档直接搜 `textPages`），结果列表「第 N 页 + 摘要」点击跳页，上一处/下一处循环；书签存 `localStorage: noteforge:bookmarks:<docId>`（页码列表，可加/删/跳页），面板显示当前页是否已加书签。原条目（PDF 页内搜索 + 目录面板 + 书签）：复用已有文本层逐页检索并跳页；书签落 `app_settings` 或新表；目录面板 EPUB 复用、PDF 先给书签 + 页码跳转。
+- [x] SG-04 全库检索（2026-12-23 第一批）：新命令 `search_workspace(query, course_id, limit)` 并联 LIKE 覆盖闪卡 / 摘录 / 文档标题 / 批注，按 `updated_at` 倒序并支持课程过滤；`NotePanel` 在笔记命中下方渲染「其他命中」分组（类型 chip + 课程 + 页码 + 摘要），点击 `handleOpenExtraHit` 清空搜索、切工作区并选中课程。
+- [x] SG-13 本地使用计数（2026-12-23 第一批）：`localStorage` 记复习 / 检索 / 新建笔记 / 新建闪卡 / 导入文档 / 新建摘录 / 导出备份的次数，设置 → 诊断里「本地使用计数」卡片展示，可两步确认清空；不上传、不参与同步。
+- [x] SG-13 本地功能使用计数（第 5 轮 PM-4）：纯本地、可清空，诊断页可见，为后续取舍提供依据。（已在 v0.4.0 第一批落地）
+- [ ] 出口：打开软件能看到「今天做多少、离考试几天、这周学了多少」，并能从 PDF 里直接搜到那句话。
+
+## v0.4.1 体验补丁（补丁版，2026-12-24，响应 `docs/ux-review-2026-12-24/REVIEW.md`）
+
+> 真机复测证据见 `docs/verify-0.4.1-2026-12-24/VERIFY.md`；台账见 `docs/known-issues.md`。NF-054（PM 场景术语绑定）仍待产品决策，未改动。
+
+- [x] NF-056 AI「存为笔记」标题：`aiAnswerNoteTitle()` 取首个 Markdown 标题整行或首句纯文本，去掉 `##` / 列表 / 加粗 / `$`，超长句在逗号处或外显省略号截断。
+- [x] NF-058 AI「转为闪卡」先编辑：弹窗（`role="dialog"`）可改正反面；默认正面 = 提问，背面 = `distillAiFlashcardAnswer()` 提炼的要点小节或首段正文，可一键「恢复完整回答（N 字）」。
+- [x] NF-057 摘录进回收站：`recycle.rs` 列表 / 恢复 / 彻底删除 / 过期清理 / 清空接入 `excerpt`（标题取正文首行或「（图片摘录）」，副标题「课程 · 第 N 页」）；前端徽标与文案同步，删除 toast 提示可恢复。
+- [x] NF-059 任务项文字可勾选：非背诵模式下 checklist 行整体为 `<label data-testid="note-checklist-row">`，点文字 / 方框都切换且不进入编辑；不再要求先「展开全文」。
+- [x] NF-060 零闪卡空态与直达新建：0 张显示「还没有闪卡」并直接展开新建表单；「有卡但不到期」保留「当前范围没有到期卡片」+「查看全部闪卡」。
+- [x] NF-061 摘录弹窗「关闭」加 `shrink-0 whitespace-nowrap`，长标题 `truncate` 不再把按钮挤成两行。
+- [x] NF-062 PDF 查找：`src/lib/pdfText.ts` 清洗私有区字形 / 控制字符 / U+A3AC→「，」并折叠空白；CSS Custom Highlight API 在 pdf.js 文本层做跨 span 页内高亮（当前命中深琥珀）并平滑滚动到位（远距离跳页即时落页、2.2 秒内多次复核居中，用户操作即交还控制），重渲后自动重画，收起即清除。
+- [x] 校验：`npx tsc --noEmit`、`npm run qa`（`qa/pure.mjs` 10/10 + `qa/smoke.mjs` 32/32）、`cargo test --locked`（22 单测 + 38 集成）、`npm run check:licenses`；`npm run tauri build` 产出 `NoteForge_0.4.1_x64_en-US.msi` / `NoteForge_0.4.1_x64-setup.exe`；真机 release 0.4.1 逐条复测 NF-056 ~ NF-062 通过并回滚基线数据。
+
+## v0.4.2 体验补丁（补丁版，2026-12-24，响应用户反馈「软件卡卡的，而且封面有的没有加载出来」）
+
+> 真机复测证据见 `docs/verify-0.4.2-2026-12-24/VERIFY.md`；台账见 `docs/known-issues.md`（NF-063 / NF-064）。
+
+- [x] NF-063 书架封面加载卡顿：Rust 新增 `read_file_range` 与命令 `document_file_size` / `read_document_range` / `read_document_cover` / `write_document_cover`（`<app_data_dir>/covers/<docId>-v3-<updatedAt>.jpg`，删除文档时清理）；前端 `pdfThumb.ts` 改 pdf.js `PDFDataRangeTransport` 按需拉 256 KB 区间，内存 LRU 64 条 + 模块级后台单队列；`App` 启动预热。冷缓存 21 张 26 s→10.2 s 全部出图，长任务 13 个 3491 ms→5 个 756 ms；热缓存 124 ms 21/21、0 长任务。
+- [x] NF-064 部分封面不显示 / 空白：去掉每轮 12 张上限与 `thumbTriedRef`（中断不再丢封面）；封面固定 240×320（3:4）画布、页面按比例置入，横向 / 小尺寸页不再被 `object-cover` 裁白；首页墨迹 < 3% 时向后最多看 4 页取墨迹最多的一页。
+- [x] 校验：`npx tsc --noEmit`、`npm run qa`（pure 10/10 + smoke 32/32）、`cargo test --locked`（24 单测 + 38 集成 + 1 ignored）；`npm run tauri build` 产出 `NoteForge_0.4.2_x64_en-US.msi` / `NoteForge_0.4.2_x64-setup.exe`；真机 release 0.4.2 冷 / 热缓存复测通过并回滚基线数据、清理 `covers` 缓存。
+
+## v0.4.3 体验补丁（补丁版，2026-12-24，响应用户反馈「每次进去都要重新加载缩略图封面」）
+
+> 真机复测证据见 `docs/verify-0.4.3-2026-12-24/VERIFY.md`；台账见 `docs/known-issues.md`（NF-065）。
+
+- [x] NF-065 进入书架不再重读封面：`pdfThumb.ts` 增加 localStorage 同步镜像 `noteforge:covers:v3`（按 `docId:updatedAt` 校验，上限 80 条 / 1.5M 字符），`getCachedDocThumbnail` / 新增 `collectCachedDocThumbnails` 同步取图；`DocumentPanel` 挂载 `useState` 初始值与渲染时都直接读镜像（首帧即有封面，无骨架闪烁）；Rust 新增批量命令 `read_document_covers(document_ids, updated_ats)`（一次 IPC 读回整架封面并回填镜像），`App` 启动预热改走该批读。热缓存进入书架 ≤ 16 ms 21/21、0 长任务、rAF ≤ 14 ms；清空 localStorage 镜像仅靠磁盘缓存仍 ≤ 16 ms 21/21。
+- [x] 校验：`npx tsc --noEmit`、`npm run qa`（pure 10/10 + smoke 32/32）、`cargo test --locked`（24 单测 + 38 集成 + 1 ignored）；`npm run tauri build` 产出 `NoteForge_0.4.3_x64_en-US.msi` / `NoteForge_0.4.3_x64-setup.exe`；真机 release 0.4.3 复测（热缓存启动 / 重载 / 清镜像 / 冷缓存）通过；测试前后数据库逐表比对 0 差异（无测试写入），`covers` 缓存与封面镜像保留。
+
+## v0.4.4 体验补丁（补丁版，2026-12-24，响应真实用户全流程走查）
+
+> 走查报告见 `docs/ux-review-2026-12-24-r2/REVIEW.md`（v0.4.3 release 按学生 / 项目经理视角走完整主流程）；真机复测证据见 `docs/verify-0.4.4-2026-12-24/VERIFY.md`；台账见 `docs/known-issues.md`（NF-066 ~ NF-068）。
+
+- [x] NF-066 AI 助教回答渲染 Markdown 与 LaTeX：`AiPanel` 的助手消息与流式输出改用与笔记一致的 `MarkdownBody`（`##` 标题、`-` / `1.` 列表、表格、分隔线、代码块、`**加粗**`），`NotePanel` 的 `MarkdownBody` 新增可选 `className` 供非卡片场景复用字号；`MathRichText.tsx` 的 `RichText` 新增 `\[…\]`（块级居中）与 `\(…\)`（行内）两种 LaTeX 定界符（LLM 常用写法），KaTeX 渲染。真机：同题重问，回答里 8 个标题 / 4 条列表 / 20 处 KaTeX（12 处块级，含 pmatrix 矩阵与行变换箭头）正常渲染，正文不再出现 `## ` 与 `\[` 源码。
+- [x] NF-067 PDF 页内查找不再每次全量重扫：`DocumentReader` 为每个文档维护页面文本缓存 `pdfFindTextRef`（按 `document.id` 隔离、文档重载时清空），`runFind` 只提取缺失页且按 12 页一批并行提取，重复 / 换词查询直接复用缓存；新增 `findRunRef` 让后发查询作废旧扫描；首次扫描显示「已扫描 N/总页数 页」进度（`data-testid="reader-find-progress"`）。真机 185 页《线性代数》：0.4.3 每次查找 1.5–5.2 s → 0.4.4 首次冷扫描 4.42 s（进度 0→180/185 可见），之后换词 13–20 ms（二次型 111 处 / 行列式 200 处 / 矩阵的秩 39 处）；点第 5 处命中跳到第 6 页并页内高亮。
+- [x] NF-068 「自动同步（每 15 秒）」默认值改为关闭：`webdavSync.getAutoSyncEnabled()` 旧实现 `!== "0"` 让默认值为开启（与设置文案「两者默认都不开启…默认关闭」相反），只要曾保存过 WebDAV 地址（如 2026-12-23 局域网联调遗留的 `http://192.168.2.103:8765`），启动后就会每 15 秒（失败后退避 60 秒）访问并在设置页常驻红色「无法连接 WebDAV 服务器…（1 分钟后重试）」；现改为只有显式勾选（写入 `"1"`）才开启，`SyncSettingsPanel` 默认 prop 同步改为 `false`。真机：旧本地库未写开关时设置页「自动同步」未勾选、无报错行、启动后不再后台重试。
+- [x] 校验：`npx tsc --noEmit`、`npm run qa`（pure 10/10 + smoke 32/32）、`cargo test --locked`（24 单测 + 38 集成 + 1 ignored）、`npm run tauri build` 产出 `NoteForge_0.4.4_x64_en-US.msi` / `NoteForge_0.4.4_x64-setup.exe`；真机 release 0.4.4 复测通过；走查与复测结束后数据库逐表比对 0 差异（从走查前快照还原），localStorage 还原（`reader-page:b7acd83d…=84`、`usage-counters={"search":4}`、删除体验书签 key），`covers` 缓存与封面镜像保留。
+
+## v0.4.5 学生补缺（补丁版，2026-12-24，响应用户追问「手写笔记呢？截图的笔记，怎么检索？」）
+
+> 真机复测证据见 `docs/verify-0.4.5-2026-12-24/VERIFY.md`；台账见 `docs/known-issues.md`（NF-069）。
+
+- [x] NF-069 截图笔记可被全库检索：新增 `ocr_clip_text(image_path)`（本机离线 OCR + `normalize_ocr_text` 归一化，去掉中日韩字符之间的空格、保留 `秩 rank(A)` 类混排）、`set_excerpt_text(excerpt_id, text)`、`backfill_clip_ocr()`（无文字图片摘录补 `content_text`；含 `noteforge-clip://` 的笔记逐个 OCR 追加 `> 图内文字（OCR）：…`，单块 ≤ 1200 字）；`DocumentReader` 截图保存后立即 OCR 并回写，`canOcrLocally()` 只探测一次能力；设置 → 诊断新增「截图笔记可检索 / 为截图笔记补文字」。
+- [x] 能力边界（如实告知）：手写墨迹（`annotations.geometry_json`，`anno_type='ink'`）本身不含文字、无法直接文本检索；可行路径是「手写页截图 → OCR」间接索引，且本机 Windows OCR 对中文手写识别率有限，印刷体截图效果好。OCR 失败一律 best-effort：不写 OCR 块、不影响截图与笔记保存。
+- [x] 校验：`npx tsc --noEmit`、`npm run qa`（pure 10/10 + smoke 32/32）、`cargo test --offline`（24 单测 + 40 集成 + 1 ignored）、`npm run tauri build` 产出 `NoteForge_0.4.5_x64_en-US.msi` / `NoteForge_0.4.5_x64-setup.exe`；真机 release 0.4.5 复测（回填 3.69 s → 搜「复合映射」命中；新截图 5 s 内含 OCR 块 → 搜「强调矩阵的行数和列数」笔记 + 摘录双命中）通过；临时截图 / 笔记 / 摘录已清理，库里回到 notes 1 条 live / excerpts 2 条 live，改动前快照保留在 `.box-agent-scratch/ux8/v45/state-before/`。
+
+## v0.4.6 学生补缺第二批（补丁版，2026-12-26，Windows 真机验收通过 / Android 平板待测）
+
+> 响应「完善功能」：按 `docs/student-gaps-2026-12-23.md` 的 SG-05 ~ SG-09 落地；自动化证据见 `CHANGELOG.md` v0.4.6（`npm run qa` pure 19/19 + smoke 47/47、`cargo test --offline` 26 单测 + 41 集成）。
+
+- [x] SG-07 摘录 / 笔记 → 闪卡：共用预览弹窗 `FlashcardDraftModal`（可改正反面，校验非空）；`DocumentPanel` 摘录弹窗每条「生成闪卡」（`source_type=excerpt`、`excerpt_id` 关联），`NotePanel` 卡片操作区「生成闪卡」（`source_type=manual`、`note_id` 关联）；默认草稿由 `src/lib/flashcardDrafts.ts` 纯函数生成（摘录正面取首句、背面保留全文并清掉截图行与 OCR 前缀；笔记正面取标题、背面取清理后的正文）。AI 挖空仍走 AI 助教既有「转为闪卡」。
+- [x] SG-05 错题闭环（轻量版）：错因以 `错因：概念不清 / 计算失误 / 审题偏差 / 记忆遗忘 / 方法不会` 形式存进既有 `notes.tags`（零 schema 改动，随笔记同步 / 检索）；新建与编辑错题笔记时显示错因多选；卡片显示错因 chip 与掌握状态（未掌握 · 尚无闪卡 / 未掌握 · 复习中 N 张 / 已掌握 · N 张闪卡，按关联闪卡是否全部处于 Review 判定）；「错题」类型筛选下新增「只看未掌握 (N)」；错题一键生成闪卡后掌握状态即时刷新。错题「重练」通过关联闪卡进入闪卡复习完成。
+- [x] SG-06 作业 / 考试 DDL 清单：schema v6 新增 `deadlines`（`0006_deadlines.sql`），Rust `db::deadlines` 校验标题 / `YYYY-MM-DD` 真实日期 / 课程存在且未删除，命令 `list_deadlines / create_deadline / update_deadline / delete_deadline`；首页笔记 tab 今日条下方新增 `DeadlineStrip`：逾期红 / 今天 / 3 天内黄 / 以后中性，可添加（标题 / 课程可选 / 日期）、勾选完成、查看已完成、展开超过 3 项、二次确认删除。边界：`deadlines` 目前仅本机，不参与 sync-v2 变更流；硬删除不进回收站；随 SQLite 备份 / 恢复整体保留。
+- [x] SG-08 每日复习提醒：`src/lib/reminder.ts`（localStorage `noteforge:reminder`，默认关闭 20:00）；设置新增「偏好」分组（`PreferencesPanel`）；到点且今日计划未完成时顶部显示提醒条（剩余张数 +「去复习」直达今日队列 +「今天不再提醒」只忽略当天，localStorage `noteforge:reminder-dismissed:<日期>`），30 秒轮询。边界：仅应用打开时生效的页内提醒，不发送系统通知。
+- [x] SG-09 暗色模式：`tailwind.config.js` 调色板改为 CSS 变量（`src/index.css` 的 `:root` 亮色 / `html.dark` 暗色两套，paper 与 ink 角色互换、强调色提亮但实心按钮底色保持以保白字可读）；`bg-white` 与阅读器 / 手写 / Toast 等硬编码浅色背景统一改为 `paper-*` token，ink 深底上的白字改为 `text-paper-50`；`src/lib/theme.ts`（浅色 / 深色 / 跟随系统，localStorage `noteforge:theme`），`main.tsx` 首帧前应用，顶栏月亮 / 太阳快捷切换 + 设置 → 偏好三选一。边界：PDF 页面本身为白底内容；`ocean-*` 类原本未在 Tailwind 配置中定义，本轮未改动其既有表现。
+- [x] 其他：`TopBar` 激活 tab 增加 `aria-current="page"`；设置分组由 4 组变 5 组（新增「偏好」）；`restore_backup` / 迁移测试更新到 schema v6。
+- [x] Windows 真机验收（2026-12-26，release 0.4.6 + 真实本地库 schema v5）：18 项全部通过，证据 `docs/verify-0.4.6-2026-12-26/VERIFY.md` 与 `shots/50–65`——冷启动 v5 → v6 迁移与迁移前快照 `noteforge-backup-premigrate-v5-to-v6-2026-12-26T14-09-50-823Z.db`；截止事项增删改查 / 着色 / 展开 / 已完成 / 空标题校验 / 不写 sync_changes；错题错因多选与编辑、只看未掌握、转闪卡后掌握态刷新；摘录转闪卡 `source_type=excerpt` + `excerpt_id`；提醒条到点出现 / 未到点不出现 / 今天不再提醒 / 去复习；暗色切换与持久化 + 首页 / 设置 / 闪卡 / 书架 / 阅读器逐页目检；浅色无回归。测试数据已全部还原（DB 三文件与快照逐字节一致、localStorage 还原）。
+- [ ] 待测：Android 平板暗色模式与提醒条布局真机实测；桌面双击启动 0.4.6 未在本轮直接验证（自动化会话内驱动 release exe 需额外加 `--no-sandbox` 才能起 WebView2 渲染进程，仅驱动参数，未改产品代码）。
+
+## v0.4.7 加固存档（补丁版，2026-12-26，Windows 真机验收通过）
+
+> 响应用户指令「加固存档」，确认范围：备份补全 + 校验、备份瘦身 + 轮转；自动化证据见 `CHANGELOG.md` v0.4.7（`npm run qa` pure 19/19 + smoke 48/48、`cargo test --offline` 26 单测 + 45 集成）。
+
+- [x] 完整备份补全：`backup_database` 打包 `library/` + `clips/`（截图笔记原图）+ `noteforge_ink/`（手写墨迹），`manifest.json` 升 `version: 2`（`rel_path` 相对备份包根目录）；`covers/` 可重建缓存不入包；`BackupResult` / `BackupEntry` 增加 `clipCount / inkCount / kind`；`restore_backup` 按清单校验并还原三类目录；`version: 1` 旧包与无 manifest 极旧包向后兼容。
+- [x] 单项校验：新增 `verify_backup(file_name)`（数据库校验值 + SQLite `integrity_check` + 清单路径安全 + 每个附件存在性 / 字节数 / FNV-1a 校验值，一次收集全部问题、只读不改文件）；备份列表每行「校验」按钮与行内结果；恢复复用同一 `check_manifest`。
+- [x] 备份瘦身：备份前按已有包清单建立 `(bytes, checksum) → 文件` 索引，新附件命中候选先校验候选内容再 `fs::hard_link`，失败回退复制；恢复前安全快照同样复用硬链接。实测 25 个未变 PDF 共享 inode，实际新增占用约 3 MB 而非 2.8 GB。
+- [x] 轮转清理：新增 `prune_backups(keepN, dryRun)`；按文件名倒序保留最近 `keepN` 份（最小 1），迁移前快照始终保留；`dryRun` 返回待删清单与预计释放量（共享硬链接附件计 0）；设置 → 备份与导出新增「保留最近 N 份（1/2/3/5/10）+ 清理旧备份」→ 预览确认 → 确认 / 取消，确认后刷新列表并 toast。
+- [x] 真机验收（2026-12-26，release 0.4.7 + 真实本地库 schema v5 → v6）：8 项全部通过，证据 `docs/verify-0.4.7-2026-12-26/VERIFY.md` 与 `shots/66–71`——列表分类展示与旧版兼容；旧 v1 大包 17 s / 旧 `.db` / 迁移前快照校验通过；新包 37 附件（library 27 + 截图 2 + 手写 8）复用 25 个未变文件；新包校验 38 文件 4 s 通过；清理预览（保留 2 份 → 删 7 份 / 释放约 2.9 MB，取消未删）；从新包恢复生成安全快照且 11 个抽样资产哈希一致。测试后数据库三文件与快照逐字节一致、localStorage 还原、本轮产生的备份已清理（`backups/` 回到原有 11 项）。
+- [ ] 待测 / 边界：Android 端未实测；桌面双击启动未在本轮直接验证（自动化会话内驱动 release exe 需额外 `--no-sandbox`）；硬链接依赖同卷支持硬链接的文件系统（否则回退复制）；真实目录只验证清理预览与取消，实际删除由集成测试覆盖。
+
+## v0.4.8 云同步省流量（补丁版，2026-12-27，Windows 真机验收通过）
+
+> 响应用户提问「怎么直接让 NOTE 上传云？」与坚果云免费版 1 GB/月上传额度限制，确认选择「文字走坚果云 + PDF 不上云」；自动化证据见 `CHANGELOG.md` v0.4.8（`npm run qa` pure 19/19 + smoke 49/49、`cargo test --offline` 27 单测 + 45 集成）。
+
+- [x] 同步开关：`app_settings.webdav_sync_attachments`（`"0"` = 仅同步文字；缺省 / `"1"` = 同步附件）；命令 `set_webdav_sync_attachments(enabled)`；`WebDavConfigView.sync_attachments`。
+- [x] 仅文字同步：`webdav_sync_with_storage` 照常合并设备流（课程 / 笔记 / 文档元数据等文字），跳过附件上传 / 下载并计数 `skipped_uploads / skipped_downloads`；前端同步结果文案提示跳过数量与单本入口。
+- [x] 单本附件按需传输：`webdav_upload_document(document_id)`（SHA-256 → `sync_attachments` + `documents.file_hash` → HEAD 去重 → 分块 / 整文件 PUT）与 `webdav_download_document(document_id)`（`.part` 校验后原子替换，blob 404 回退旧版路径，都 404 给出「先在存有该 PDF 的设备上传」提示）。
+- [x] 仅云端文档：`DocumentItem.local_available`；书架卡片「仅云端」徽章与「点击从云端下载」浮层，点击先下载成功再打开；`App.tsx` `handleDownloadDocument`。
+- [x] 设置 → 同步面板：标题随开关显示「文字 + PDF / 图片附件」/「仅同步文字」；「单本附件（按需上传 / 下载）· 本机 N 本 / 仅云端 M 本」列表，本机「传云」、仅云端「下载」。
+- [x] 真机验收（2026-12-27，release 0.4.8 + 真实本地库 schema v5 → v6）：证据 `docs/verify-0.4.8-2026-12-27/VERIFY.md` 与 `shots/72–75`——迁移到 v6；仅云端演示文档书架徽章与点击下载链路（遗留不可达地址 → toast 报错、徽章保留、未生成文件）；同步开关默认开启、关闭后标题与提示变化并写库 `'0'`；单本附件列表 22 行（本机 21 / 仅云端 1）。测试后数据库三文件与快照逐字节一致、localStorage 还原、本轮迁移前快照已删除。
+- [ ] 待测 / 边界：真实云端单本「传云」/「下载」未在真机实测（由 Rust FakeStorage 单测与 smoke 覆盖）；仅云端文档在 WebDAV 不可达时错误文案偏技术化、`load_webdav_settings` 未校验非 `http(s)` 地址；`clips/` 与 `noteforge_ink/` 仍不走 WebDAV；Android 端未实测；桌面双击启动未在本轮直接验证。
+
+## v0.4.9 账号与端到端加密（次版本，原 v0.4.1 顺延）
+
+- [ ] 账号可选：离线本地照常可用；可选 邮箱 / Passkey 登录，设备列表、远程下线、恢复码换机
+- [ ] 端到端加密：口令 → Argon2id 主密钥 → 每设备密钥；服务端只存密文变更与密文附件；支持托管同步服务与 WebDAV 加密目录两种模式
+- [ ] 安全增强：系统钥匙串、应用锁（指纹 / 面容）、密钥轮换、本地敏感数据加密选项
+- [ ] 出口：服务端及存储零明文验证；完整换机恢复演练通过
+
+
+## v0.5.0 多端采集闭环（次版本）
+
+- [ ] 移动端（先 Android，Tauri 2 移动端，复用响应式界面与同步引擎）：离线读写、PDF 阅读 / 批注 / 摘录、闪卡复习、快速记、拍照 OCR、系统分享入口
+- [ ] 浏览器剪藏扩展（Chrome / Edge MV3）：一键把正文或选中段落存为摘录并归入指定课程
+- [ ] 桌面端补齐：全局快速记热键、模板（康奈尔 / 错题本 / 实验报告 / 论文提纲）、剪贴板 / 拖拽采集
+- [ ] SG-11 打印 / 导出 PDF：复用「考前急救包」渲染复习卷与错题卷打印样式；SG-12 TTS 朗读先接系统语音，不引云服务
+- [ ] 出口：手机写 → 联网后 PC 秒级可见；离线操作重连后自动合并无损
+
+## v0.6.0 分享与协作雏形（次版本）
+
+- [ ] 只读分享链接（权限 / 有效期可选）、学习包 / 长图导出、评论与 @
+- [ ] 为实时协同做准备：正文按块建模，做 CRDT（Yjs / Automerge）预研，先以实验开关形式加入，默认不启用
+
+## 近期明确不做（0.6 之后再评估）
+
+实时协同编辑、白板画布、语义检索 / 端侧 embedding、团队空间。同步引擎与移动端地基未稳之前不碰，避免返工。

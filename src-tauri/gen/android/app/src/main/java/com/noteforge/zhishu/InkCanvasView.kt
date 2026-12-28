@@ -1,0 +1,1654 @@
+package com.noteforge.zhishu
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import android.util.LruCache
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.widget.OverScroller
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.pow
+
+/**
+ * Hardware-accelerated native infinite handwriting + continuous PDF canvas for NoteForge (知枢).
+ * - Instant finger panning by default (no need to tap with stylus first!)
+ * - Non-blocking background PDF page rendering (single-thread executor + LRU cache)
+ * - Native OverScroller fling inertia + smooth animated double-tap zoom
+ * - Full stylus support: pressure curve, hover nib cursor, tail eraser, configurable barrel button
+ * - Rich persisted preferences via SharedPreferences
+ */
+class InkCanvasView(
+  context: Context,
+  private val docId: String,
+  private var pageNumber: Int,
+  private val pdfPath: String? = null,
+  private val onScaleChanged: (Float) -> Unit,
+  private val onHistoryChanged: (canUndo: Boolean, canRedo: Boolean) -> Unit,
+  private val onToolChanged: (Tool) -> Unit = {},
+  private val onPalmModeChanged: (stylusActive: Boolean) -> Unit = {},
+  private val onPdfMetaChanged: (currentPage: Int, totalPages: Int) -> Unit = { _, _ -> },
+) : View(context) {
+
+  enum class Tool { PEN, HIGHLIGHTER, ERASER }
+  enum class PaperStyle { GRID, DOTS, RULED, BLANK }
+  enum class GridSpacing(val worldStep: Float) { COMPACT(32f), NORMAL(48f), WIDE(68f) }
+  enum class PressureMode { OFF, SOFT, NORMAL, SHARP }
+  enum class FingerMode { PAN, DRAW }
+  enum class DoubleTapAction { FIT_SCREEN, ZOOM, TOGGLE_ERASER, NONE }
+  enum class StylusButtonAction { ERASER, HIGHLIGHTER, PAN, TOGGLE_ERASER }
+
+  data class InkPoint(val x: Float, val y: Float, val p: Float)
+  data class InkStroke(
+    val tool: Tool,
+    val color: Int,
+    val baseWidth: Float,
+    val points: MutableList<InkPoint>,
+  )
+
+  private val prefs = context.getSharedPreferences("noteforge_ink_prefs", Context.MODE_PRIVATE)
+
+  private var activeTool: Tool = Tool.PEN
+  private var activeColor: Int = Color.parseColor("#142238")
+  private var activeWidth: Float = 4.5f
+
+  // --- User-configurable settings (all persisted immediately) ---
+  var fingerMode: FingerMode = readEnum("finger_mode", FingerMode.PAN)
+    set(value) {
+      field = value
+      prefs.edit().putString("finger_mode", value.name).apply()
+    }
+
+  var paperStyle: PaperStyle = readEnum("paper_style", PaperStyle.GRID)
+    set(value) {
+      field = value
+      prefs.edit().putString("paper_style", value.name).apply()
+      invalidate()
+    }
+
+  var gridSpacing: GridSpacing = readEnum("grid_spacing", GridSpacing.NORMAL)
+    set(value) {
+      field = value
+      prefs.edit().putString("grid_spacing", value.name).apply()
+      invalidate()
+    }
+
+  var pressureMode: PressureMode = readEnum("pressure_mode", PressureMode.NORMAL)
+    set(value) {
+      field = value
+      prefs.edit().putString("pressure_mode", value.name).apply()
+      invalidate()
+    }
+
+  var doubleTapAction: DoubleTapAction = readEnum("double_tap_action", DoubleTapAction.TOGGLE_ERASER)
+    set(value) {
+      field = value
+      prefs.edit().putString("double_tap_action", value.name).apply()
+    }
+
+  var doubleTapZoomFactor: Float = prefs.getFloat("double_tap_zoom", 2.2f).coerceIn(1.5f, 3.5f)
+    set(value) {
+      field = value.coerceIn(1.5f, 3.5f)
+      prefs.edit().putFloat("double_tap_zoom", field).apply()
+    }
+
+  var stylusButtonAction: StylusButtonAction =
+    readEnum("stylus_button_action", StylusButtonAction.ERASER)
+    set(value) {
+      field = value
+      prefs.edit().putString("stylus_button_action", value.name).apply()
+    }
+
+  var hoverCursorEnabled: Boolean = prefs.getBoolean("hover_cursor", true)
+    set(value) {
+      field = value
+      prefs.edit().putBoolean("hover_cursor", value).apply()
+      invalidate()
+    }
+
+  var pdfFitMarginRatio: Float = prefs.getFloat("pdf_fit_ratio", 0.88f).coerceIn(0.75f, 1.0f)
+    set(value) {
+      field = value.coerceIn(0.75f, 1.0f)
+      prefs.edit().putFloat("pdf_fit_ratio", field).apply()
+      if (pdfRenderer != null) {
+        fitPdfToWidth()
+        invalidate()
+      }
+    }
+
+  private inline fun <reified E : Enum<E>> readEnum(key: String, fallback: E): E {
+    val raw = prefs.getString(key, fallback.name) ?: return fallback
+    return try {
+      enumValueOf<E>(raw)
+    } catch (_: Exception) {
+      fallback
+    }
+  }
+
+  // Infinite world transform: screen = world * scale + (offsetX, offsetY)
+  private var scale = 1.0f
+  private var offsetX = 0f
+  private var offsetY = 0f
+  private var initialFitDone = false
+
+  // Smooth scrolling & zoom animations
+  private val scroller = OverScroller(context)
+  private var lastFlingX = 0
+  private var lastFlingY = 0
+  private var zoomAnimator: ValueAnimator? = null
+
+  private val strokes = mutableListOf<InkStroke>()
+  private val redoStack = mutableListOf<InkStroke>()
+  private var liveStroke: InkStroke? = null
+
+  // Hover nib preview cursor (for stylus hovering above the tablet glass)
+  private var hoverVisible = false
+  private var hoverX = 0f
+  private var hoverY = 0f
+
+  // Continuous vertical PDF state with non-blocking background rendering
+  private val pdfExecutor = Executors.newSingleThreadExecutor()
+  private val pdfLock = Any()
+  private var pdfDescriptor: ParcelFileDescriptor? = null
+  private var pdfRenderer: PdfRenderer? = null
+  private var pdfPageCount = 0
+  private val pageTops = mutableListOf<Float>()
+  private val pageHeights = mutableListOf<Float>()
+  private val pageWidthWorld = 1000f
+  private val pageGapWorld = 36f
+  private val defaultAspect = 1.414f
+  private val pageRectTmp = RectF()
+  private val pendingPages = mutableSetOf<Int>()
+  private val bitmapCache = object : LruCache<Int, Bitmap>(10) {
+    override fun entryRemoved(evicted: Boolean, key: Int?, oldValue: Bitmap?, newValue: Bitmap?) {
+      if (evicted && oldValue != null && !oldValue.isRecycled) {
+        oldValue.recycle()
+      }
+    }
+  }
+
+  // Stylus & gesture state
+  private var stylusDetected = false
+  private var isPanning = false
+  private var activeDrawPointerId = MotionEvent.INVALID_POINTER_ID
+  private var lastPanX = 0f
+  private var lastPanY = 0f
+  private var panStartX = 0f
+  private var panStartY = 0f
+  private var panAxisLockedY = false
+  private var lastFocalX = 0f
+  private var lastFocalY = 0f
+  private var lastReportedPage = 1
+
+  private val bgColor = Color.parseColor("#FCFAF5")
+  private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(18, 20, 34, 56)
+    strokeWidth = 1.3f
+    style = Paint.Style.STROKE
+  }
+  private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(46, 20, 34, 56)
+    style = Paint.Style.FILL
+  }
+  private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
+  }
+  private val hoverPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeWidth = 2f
+  }
+  private val pdfShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(26, 20, 34, 56)
+    style = Paint.Style.FILL
+  }
+  private val pdfBgPaint = Paint().apply {
+    color = Color.WHITE
+    style = Paint.Style.FILL
+  }
+  private val pathTmp = Path()
+
+  private var doubleTapConsumed = false
+  private var lastStrokeCommittedAt = 0L
+  private var lastCommittedStrokeWasTap = false
+
+  // Accidental-erase undo: strokes removed by a quick eraser tap can be restored
+  // if the user actually meant a double-tap tool switch (within 400ms).
+  private var lastEraseBatch = mutableListOf<InkStroke>()
+  private var lastEraseAt = 0L
+
+  // Rising-edge detection of stylus barrel buttons while hovering (capacitive double-tap
+  // pens often report only buttonState changes in hover events, no key events at all).
+  private var lastHoverStylusBtnDown = false
+
+  // Debounce so a single barrel tap reported via BOTH hover buttonState and
+  // ACTION_BUTTON_PRESS / key events never toggles the tool twice.
+  private var lastShortcutAt = 0L
+
+  // Optional host callback + built-in floating HUD pill for immediate tool-switch feedback.
+  var onHint: ((String) -> Unit)? = null
+  private var hintText: String? = null
+  private val hideHintRunnable = Runnable {
+    hintText = null
+    invalidate()
+  }
+  private val hintBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(225, 20, 34, 56)
+    style = Paint.Style.FILL
+  }
+  private val hintTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.WHITE
+    textAlign = Paint.Align.CENTER
+  }
+  private val hintRectTmp = RectF()
+
+  // Region screenshot / crop state (entered via finger long-press or toolbar button)
+  var onCropReady: ((RectF) -> Unit)? = null
+  var onCropModeChanged: ((Boolean) -> Unit)? = null
+  var cropMode: Boolean = false
+    set(value) {
+      if (field == value) return
+      field = value
+      if (!value) {
+        cropRect = null
+        cropDragging = false
+        cropEnteredByLongPress = false
+      }
+      onCropModeChanged?.invoke(value)
+      invalidate()
+    }
+  private var cropDragging = false
+  private var cropEnteredByLongPress = false
+  private var cropStartX = 0f
+  private var cropStartY = 0f
+  private var cropRect: RectF? = null
+  private val cropFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(48, 217, 119, 6)
+    style = Paint.Style.FILL
+  }
+  private val cropBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.rgb(217, 119, 6)
+    style = Paint.Style.STROKE
+    strokeWidth = 4f
+  }
+  private val cropBannerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(235, 180, 83, 9)
+    style = Paint.Style.FILL
+  }
+  private val cropBannerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.WHITE
+    textAlign = Paint.Align.CENTER
+  }
+
+  private val gestureDetector = GestureDetector(
+    context,
+    object : GestureDetector.SimpleOnGestureListener() {
+      override fun onDown(e: MotionEvent): Boolean = true
+
+      override fun onLongPress(e: MotionEvent) {
+        // BOTH finger AND stylus long-press enter region screenshot/crop mode
+        // (matches desktop EXE long-press clip; pinch-zoom and re-entry are excluded).
+        val toolType = e.getToolType(0)
+        if (toolType != MotionEvent.TOOL_TYPE_FINGER && toolType != MotionEvent.TOOL_TYPE_STYLUS) return
+        if (cropMode || scaleDetector.isInProgress) return
+        // Cancel any live stroke; if tap 1 committed only a tiny dot, drop it cleanly.
+        cancelLiveStroke()
+        if (lastCommittedStrokeWasTap && System.currentTimeMillis() - lastStrokeCommittedAt < 400L && strokes.isNotEmpty()) {
+          strokes.removeAt(strokes.lastIndex)
+          notifyHistory()
+          saveStrokes()
+        }
+        lastCommittedStrokeWasTap = false
+        isPanning = false
+        cropEnteredByLongPress = true
+        cropMode = true
+        cropDragging = true
+        cropStartX = e.x
+        cropStartY = e.y
+        cropRect = RectF(e.x, e.y, e.x, e.y)
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        invalidate()
+      }
+
+      override fun onDoubleTap(e: MotionEvent): Boolean {
+        if (cropMode) return false
+        val toolType = e.getToolType(0)
+        // Finger double-tap is always FIT_SCREEN (PDF edge-to-edge / margin toggle,
+        // non-PDF 1.0f <-> doubleTapZoomFactor). The user-configured doubleTapAction
+        // applies only to stylus / eraser / other non-finger input.
+        val action = if (toolType == MotionEvent.TOOL_TYPE_FINGER) {
+          DoubleTapAction.FIT_SCREEN
+        } else {
+          doubleTapAction
+        }
+        doubleTapConsumed = true
+        cancelLiveStroke()
+        // If tap 1 of a stylus double-tap just committed a tiny 1-2 pt dot, undo it cleanly.
+        if (lastCommittedStrokeWasTap && System.currentTimeMillis() - lastStrokeCommittedAt < 400L && strokes.isNotEmpty()) {
+          strokes.removeAt(strokes.lastIndex)
+          notifyHistory()
+          saveStrokes()
+        }
+        lastCommittedStrokeWasTap = false
+        // Double-tap within 400ms of an eraser tap: the first tap accidentally erased
+        // strokes — restore that batch instead of leaving the user's ink destroyed.
+        if (lastEraseBatch.isNotEmpty() && System.currentTimeMillis() - lastEraseAt < 400L) {
+          strokes.addAll(lastEraseBatch)
+          lastEraseBatch.clear()
+          notifyHistory()
+          saveStrokes()
+          invalidate()
+        }
+        scroller.forceFinished(true)
+        when (action) {
+          DoubleTapAction.FIT_SCREEN -> {
+            if (pdfRenderer != null) {
+              val fullWidthScale = (width.toFloat() / pageWidthWorld).coerceIn(0.3f, 5.0f)
+              val marginScale = computeFitScale()
+              // If not already filling the screen width, snap the PDF cleanly edge-to-edge (offsetX = 0).
+              val isFilled = abs(scale - fullWidthScale) < 0.06f && abs(offsetX) < 12f
+              if (!isFilled) {
+                animateZoomAndOffset(fullWidthScale, 0f, offsetY + (e.y - offsetY) * (1f - fullWidthScale / scale))
+              } else {
+                val targetX = (width - pageWidthWorld * marginScale) / 2f
+                animateZoomAndOffset(marginScale, targetX, offsetY + (e.y - offsetY) * (1f - marginScale / scale))
+              }
+            } else {
+              val targetScale = if (scale > 1.25f) 1.0f else doubleTapZoomFactor
+              animateZoomTo(targetScale, e.x, e.y)
+            }
+            return true
+          }
+          DoubleTapAction.ZOOM -> {
+            val fitScale = computeFitScale()
+            val targetScale =
+              if (scale > fitScale * 1.25f) fitScale else (fitScale * doubleTapZoomFactor).coerceAtMost(5.0f)
+            animateZoomTo(targetScale, e.x, e.y)
+            return true
+          }
+          DoubleTapAction.TOGGLE_ERASER -> {
+            togglePenAndEraser()
+            return true
+          }
+          DoubleTapAction.NONE -> {
+            doubleTapConsumed = false
+            return false
+          }
+        }
+      }
+
+      override fun onFling(
+        e1: MotionEvent?,
+        e2: MotionEvent,
+        velocityX: Float,
+        velocityY: Float,
+      ): Boolean {
+        if (activeDrawPointerId != MotionEvent.INVALID_POINTER_ID && !isPanning) return false
+        lastFlingX = 0
+        lastFlingY = 0
+        scroller.fling(
+          0,
+          0,
+          velocityX.toInt(),
+          velocityY.toInt(),
+          -100000,
+          100000,
+          -200000,
+          200000,
+        )
+        postInvalidateOnAnimation()
+        return true
+      }
+    },
+  )
+
+  private val scaleDetector = ScaleGestureDetector(
+    context,
+    object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+      override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+        cancelLiveStroke()
+        scroller.forceFinished(true)
+        zoomAnimator?.cancel()
+        isPanning = true
+        lastFocalX = detector.focusX
+        lastFocalY = detector.focusY
+        return true
+      }
+
+      override fun onScale(detector: ScaleGestureDetector): Boolean {
+        val factor = detector.scaleFactor
+        val newScale = (scale * factor).coerceIn(0.25f, 5.0f)
+        val applied = newScale / scale
+        scale = newScale
+
+        offsetX = detector.focusX - (detector.focusX - offsetX) * applied
+        offsetY = detector.focusY - (detector.focusY - offsetY) * applied
+        offsetX += detector.focusX - lastFocalX
+        offsetY += detector.focusY - lastFocalY
+        lastFocalX = detector.focusX
+        lastFocalY = detector.focusY
+
+        onScaleChanged(scale)
+        updateReportedPage()
+        invalidate()
+        return true
+      }
+    },
+  )
+
+  init {
+    setBackgroundColor(bgColor)
+    if (!pdfPath.isNullOrBlank()) {
+      openPdf(pdfPath)
+    }
+    loadStrokes()
+  }
+
+  fun togglePenAndEraser() {
+    activeTool = if (activeTool == Tool.ERASER) Tool.PEN else Tool.ERASER
+    onToolChanged(activeTool)
+    showHint(if (activeTool == Tool.ERASER) "已切换到橡皮擦" else "已切换到钢笔")
+  }
+
+  fun triggerStylusShortcut() {
+    // Debounce: one physical barrel tap may arrive via hover buttonState, generic
+    // ACTION_BUTTON_PRESS AND a vendor KeyEvent — only act once per 350ms.
+    val now = System.currentTimeMillis()
+    if (now - lastShortcutAt < 350L) return
+    lastShortcutAt = now
+    when (stylusButtonAction) {
+      StylusButtonAction.TOGGLE_ERASER, StylusButtonAction.ERASER -> togglePenAndEraser()
+      StylusButtonAction.HIGHLIGHTER -> {
+        activeTool = if (activeTool == Tool.HIGHLIGHTER) Tool.PEN else Tool.HIGHLIGHTER
+        onToolChanged(activeTool)
+        showHint(if (activeTool == Tool.HIGHLIGHTER) "已切换到荧光笔" else "已切换到钢笔")
+      }
+      StylusButtonAction.PAN -> {
+        fingerMode = if (fingerMode == FingerMode.PAN) FingerMode.DRAW else FingerMode.PAN
+        showHint(if (fingerMode == FingerMode.DRAW) "单指已切换为手写画笔" else "单指已切换为拖拽画布")
+      }
+    }
+  }
+
+  /** Immediate visual feedback: optional host callback + floating HUD pill (~1.2s). */
+  private fun showHint(text: String) {
+    onHint?.invoke(text)
+    hintText = text
+    removeCallbacks(hideHintRunnable)
+    postDelayed(hideHintRunnable, 1200L)
+    invalidate()
+  }
+
+  private fun animateZoomTo(targetScale: Float, focusX: Float, focusY: Float) {
+    val applied = targetScale / scale
+    val endOffsetX = focusX - (focusX - offsetX) * applied
+    val endOffsetY = focusY - (focusY - offsetY) * applied
+    animateZoomAndOffset(targetScale, endOffsetX, endOffsetY)
+  }
+
+  private fun animateZoomAndOffset(targetScale: Float, endOffsetX: Float, endOffsetY: Float) {
+    zoomAnimator?.cancel()
+    val startScale = scale
+    val startOffsetX = offsetX
+    val startOffsetY = offsetY
+
+    zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+      duration = 210L
+      interpolator = DecelerateInterpolator()
+      addUpdateListener { anim ->
+        val t = anim.animatedValue as Float
+        scale = startScale + (targetScale - startScale) * t
+        offsetX = startOffsetX + (endOffsetX - startOffsetX) * t
+        offsetY = startOffsetY + (endOffsetY - startOffsetY) * t
+        onScaleChanged(scale)
+        updateReportedPage()
+        invalidate()
+      }
+      start()
+    }
+  }
+
+  override fun computeScroll() {
+    super.computeScroll()
+    if (scroller.computeScrollOffset()) {
+      val currX = scroller.currX
+      val currY = scroller.currY
+      val dx = (currX - lastFlingX).toFloat()
+      val dy = (currY - lastFlingY).toFloat()
+      lastFlingX = currX
+      lastFlingY = currY
+      offsetX += dx
+      offsetY += dy
+      updateReportedPage()
+      postInvalidateOnAnimation()
+    }
+  }
+
+  private fun openPdf(path: String) {
+    try {
+      val file = File(path)
+      if (!file.exists()) return
+      val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+      val renderer = PdfRenderer(fd)
+      synchronized(pdfLock) {
+        pdfDescriptor = fd
+        pdfRenderer = renderer
+        pdfPageCount = renderer.pageCount
+      }
+
+      // Sample the first few pages + the initial target page so mixed
+      // landscape/portrait PDFs never inherit page 0's aspect for the whole book.
+      val sampleIndices = mutableSetOf<Int>()
+      for (i in 0 until minOf(5, pdfPageCount)) sampleIndices.add(i)
+      if (pdfPageCount > 0) {
+        sampleIndices.add((pageNumber - 1).coerceIn(0, pdfPageCount - 1))
+      }
+      val sampledAspect = mutableMapOf<Int, Float>()
+      if (pdfPageCount > 0) {
+        synchronized(pdfLock) {
+          for (i in sampleIndices) {
+            try {
+              renderer.openPage(i).use { page ->
+                sampledAspect[i] = max(0.2f, page.height.toFloat() / max(1, page.width).toFloat())
+              }
+            } catch (_: Exception) {
+            }
+          }
+        }
+      }
+      // Median of sampled aspects resists a couple of landscape cover pages
+      // skewing the default height of an otherwise portrait book.
+      val sortedAspects = sampledAspect.values.sorted()
+      val medianAspect = if (sortedAspects.isEmpty()) defaultAspect else sortedAspects[sortedAspects.size / 2]
+      pageTops.clear()
+      pageHeights.clear()
+      var cursorY = 0f
+      for (i in 0 until pdfPageCount) {
+        val h = pageWidthWorld * (sampledAspect[i] ?: medianAspect)
+        pageTops.add(cursorY)
+        pageHeights.add(h)
+        cursorY += h + pageGapWorld
+      }
+      onPdfMetaChanged(pageNumber.coerceIn(1, max(1, pdfPageCount)), pdfPageCount)
+
+      // Sequential metadata-only scan of every page (no render calls) on the
+      // background executor. Reconciles true heights with anchor compensation
+      // so the page the user is looking at never jumps while we correct layout.
+      pdfExecutor.execute {
+        val heights = FloatArray(pdfPageCount)
+        var ok = pdfPageCount > 0
+        synchronized(pdfLock) {
+          val active = pdfRenderer
+          if (active == null || active.pageCount != pdfPageCount) {
+            ok = false
+          } else {
+            for (i in 0 until pdfPageCount) {
+              try {
+                active.openPage(i).use { page ->
+                  heights[i] = pageWidthWorld * max(0.2f, page.height.toFloat() / max(1, page.width).toFloat())
+                }
+              } catch (_: Exception) {
+                ok = false
+                break
+              }
+            }
+          }
+        }
+        if (ok) {
+          post {
+            applyMeasuredHeights(heights)
+          }
+        }
+      }
+    } catch (_: Exception) {
+      closePdf()
+    }
+  }
+
+  /** Anchor page + its pre-update world top, used to keep the viewport stable. */
+  private fun currentAnchor(): Pair<Int, Float> {
+    if (initialFitDone) updateReportedPage()
+    val idx = (lastReportedPage - 1).coerceIn(0, max(0, pdfPageCount - 1))
+    return idx to (pageTops.getOrNull(idx) ?: 0f)
+  }
+
+  /**
+   * Recomputes cumulative pageTops from pageHeights while pinning [anchorIdx]'s
+   * top to the same screen position (no jump). Updates in-place when sized
+   * identically so concurrent readers never observe an empty list. MUST run on
+   * the UI thread.
+   */
+  private fun rebuildPageTopsWithAnchor(anchorIdx: Int, oldTop: Float) {
+    var cursorY = 0f
+    if (pageTops.size == pdfPageCount) {
+      for (i in 0 until pdfPageCount) {
+        pageTops[i] = cursorY
+        cursorY += pageHeights[i] + pageGapWorld
+      }
+    } else {
+      pageTops.clear()
+      for (i in 0 until pdfPageCount) {
+        pageTops.add(cursorY)
+        cursorY += pageHeights[i] + pageGapWorld
+      }
+    }
+    if (initialFitDone && anchorIdx in 0 until pageTops.size) {
+      offsetY -= (pageTops[anchorIdx] - oldTop) * scale
+    }
+  }
+
+  /** Applies measured heights for all pages with anchor compensation (UI thread). */
+  private fun applyMeasuredHeights(heights: FloatArray) {
+    if (pdfRenderer == null || heights.size != pdfPageCount || pageHeights.size != pdfPageCount) return
+    val (anchorIdx, oldTop) = currentAnchor()
+    for (i in 0 until pdfPageCount) {
+      pageHeights[i] = max(1f, heights[i])
+    }
+    rebuildPageTopsWithAnchor(anchorIdx, oldTop)
+    updateReportedPage()
+    invalidate()
+  }
+
+  private fun computeFitScale(): Float {
+    if (pdfRenderer == null || width <= 0) return 1.0f
+    val targetWidthPx = width * pdfFitMarginRatio
+    return (targetWidthPx / pageWidthWorld).coerceIn(0.3f, 2.5f)
+  }
+
+  private fun fitPdfToWidth() {
+    if (width <= 0 || pdfRenderer == null) return
+    scroller.forceFinished(true)
+    scale = computeFitScale()
+    offsetX = (width - pageWidthWorld * scale) / 2f
+    val targetIdx = (pageNumber - 1).coerceIn(0, max(0, pdfPageCount - 1))
+    val topY = if (pageTops.isNotEmpty()) pageTops[targetIdx] else 0f
+    offsetY = 20f - topY * scale
+    initialFitDone = true
+    onScaleChanged(scale)
+  }
+
+  private fun viewportKey(suffix: String): String {
+    val safeDoc = docId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+    return "vp_${safeDoc}_$suffix"
+  }
+
+  private fun saveViewportState() {
+    if (!initialFitDone) return
+    prefs.edit()
+      .putFloat(viewportKey("scale"), scale)
+      .putFloat(viewportKey("ox"), offsetX)
+      .putFloat(viewportKey("oy"), offsetY)
+      .putInt(viewportKey("page"), pageNumber)
+      .apply()
+  }
+
+  private fun restoreViewportState(): Boolean {
+    if (!prefs.contains(viewportKey("scale"))) return false
+    scale = prefs.getFloat(viewportKey("scale"), 1.0f).coerceIn(0.25f, 5.0f)
+    offsetX = prefs.getFloat(viewportKey("ox"), 0f)
+    offsetY = prefs.getFloat(viewportKey("oy"), 0f)
+    val savedPage = prefs.getInt(viewportKey("page"), pageNumber)
+    pageNumber = if (pdfPageCount > 0) savedPage.coerceIn(1, pdfPageCount) else max(1, savedPage)
+    lastReportedPage = pageNumber
+    initialFitDone = true
+    onScaleChanged(scale)
+    if (pdfPageCount > 0) {
+      onPdfMetaChanged(pageNumber, pdfPageCount)
+    } else {
+      loadStrokes()
+    }
+    return true
+  }
+
+  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    super.onSizeChanged(w, h, oldw, oldh)
+    if (!initialFitDone && w > 0) {
+      if (!restoreViewportState() && pdfRenderer != null) {
+        fitPdfToWidth()
+      } else if (pdfRenderer == null && !initialFitDone) {
+        initialFitDone = true
+      }
+      invalidate()
+    }
+  }
+
+  private fun requestRenderPageAsync(index: Int) {
+    if (index < 0 || index >= pdfPageCount) return
+    synchronized(pendingPages) {
+      if (bitmapCache.get(index) != null || pendingPages.contains(index)) return
+      pendingPages.add(index)
+    }
+    pdfExecutor.execute {
+      var rendered: Bitmap? = null
+      var actualH = 0f
+      try {
+        synchronized(pdfLock) {
+          val renderer = pdfRenderer
+          if (renderer != null && index < renderer.pageCount) {
+            renderer.openPage(index).use { page ->
+              val maxSide = 1280f
+              val aspect = max(0.2f, page.height.toFloat() / max(1, page.width).toFloat())
+              actualH = pageWidthWorld * aspect
+              val bw: Int
+              val bh: Int
+              if (aspect <= 1f) {
+                bw = maxSide.toInt()
+                bh = max(1, (maxSide * aspect).toInt())
+              } else {
+                bh = maxSide.toInt()
+                bw = max(1, (maxSide / aspect).toInt())
+              }
+              val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+              bmp.eraseColor(Color.WHITE)
+              page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+              rendered = bmp
+            }
+          }
+        }
+      } catch (_: Exception) {
+        rendered?.recycle()
+        rendered = null
+      }
+      val bmp = rendered
+      post {
+        synchronized(pendingPages) {
+          pendingPages.remove(index)
+        }
+        if (bmp == null || bmp.isRecycled) return@post
+        // Never cache a bitmap into a closed PDF renderer.
+        if (pdfRenderer == null || index >= pdfPageCount || pageHeights.size != pdfPageCount) {
+          bmp.recycle()
+          return@post
+        }
+        // onDraw() stretches bmp onto pageRectTmp, so synchronize the page's
+        // true height with the layout before caching (with anchor compensation).
+        if (abs(pageHeights[index] - actualH) > 0.5f) {
+          val (anchorIdx, oldTop) = currentAnchor()
+          pageHeights[index] = actualH
+          rebuildPageTopsWithAnchor(anchorIdx, oldTop)
+          updateReportedPage()
+        }
+        bitmapCache.put(index, bmp)
+        invalidate()
+      }
+    }
+  }
+
+  fun closePdf() {
+    zoomAnimator?.cancel()
+    scroller.forceFinished(true)
+    pdfExecutor.shutdownNow()
+    synchronized(pdfLock) {
+      bitmapCache.evictAll()
+      try {
+        pdfRenderer?.close()
+      } catch (_: Exception) {
+      }
+      try {
+        pdfDescriptor?.close()
+      } catch (_: Exception) {
+      }
+      pdfRenderer = null
+      pdfDescriptor = null
+    }
+  }
+
+  fun setTool(tool: Tool) {
+    activeTool = tool
+    showHint(
+      when (tool) {
+        Tool.PEN -> "已切换到钢笔"
+        Tool.HIGHLIGHTER -> "已切换到荧光笔"
+        Tool.ERASER -> "已切换到橡皮擦"
+      },
+    )
+  }
+
+  fun setColor(color: Int) {
+    activeColor = color
+  }
+
+  fun setStrokeWidth(width: Float) {
+    activeWidth = width
+  }
+
+  fun resetView() {
+    if (pdfRenderer != null) {
+      fitPdfToWidth()
+      invalidate()
+      return
+    }
+    scroller.forceFinished(true)
+    animateZoomTo(1.0f, width / 2f, height / 2f)
+  }
+
+  fun undo() {
+    if (strokes.isEmpty()) return
+    redoStack.add(strokes.removeAt(strokes.lastIndex))
+    notifyHistory()
+    saveStrokes()
+    invalidate()
+  }
+
+  fun redo() {
+    if (redoStack.isEmpty()) return
+    strokes.add(redoStack.removeAt(redoStack.lastIndex))
+    notifyHistory()
+    saveStrokes()
+    invalidate()
+  }
+
+  fun clearPage() {
+    if (strokes.isEmpty()) return
+    strokes.clear()
+    redoStack.clear()
+    notifyHistory()
+    saveStrokes()
+    invalidate()
+  }
+
+  fun switchPage(newPage: Int) {
+    if (pdfRenderer != null && pdfPageCount > 0) {
+      scroller.forceFinished(true)
+      val target = newPage.coerceIn(1, pdfPageCount)
+      pageNumber = target
+      val topY = pageTops[target - 1]
+      offsetY = 20f - topY * scale
+      updateReportedPage()
+      invalidate()
+      return
+    }
+    saveStrokes()
+    pageNumber = max(1, newPage)
+    loadStrokes()
+    invalidate()
+  }
+
+  fun persistNow() {
+    saveViewportState()
+    saveStrokes()
+  }
+
+  /**
+   * Renders the current page (PDF page or visible handwriting-book area) composited
+   * with its ink strokes into a PNG, independent of current zoom/pan. Used by the
+   * "交给 Harness" bridge so the PC harness receives the exact page screenshot.
+   */
+  fun snapshotPagePng(outFile: File): Boolean {
+    return try {
+      persistNow()
+      val bmp: Bitmap
+      if (!pdfPath.isNullOrBlank() && pdfPageCount > 0) {
+        val pageIdx = (pageNumber - 1).coerceIn(0, pdfPageCount - 1)
+        val worldTop = pageTops.getOrNull(pageIdx) ?: 0f
+        var worldH = pageHeights.getOrNull(pageIdx) ?: (pageWidthWorld * defaultAspect)
+        val worldW = pageWidthWorld
+        val outW = 1600
+        var outH = (outW.toFloat() * worldH / worldW).toInt().coerceIn(1, 4096)
+        var pageBmp: Bitmap? = null
+        val fd = ParcelFileDescriptor.open(File(pdfPath), ParcelFileDescriptor.MODE_READ_ONLY)
+        try {
+          PdfRenderer(fd).use { renderer ->
+            renderer.openPage(pageIdx).use { page ->
+              // Always derive output height from this page's true PDF dimensions
+              // so mixed-orientation pages never distort even before layout scan completes.
+              val actualAspect = max(0.2f, page.height.toFloat() / max(1, page.width).toFloat())
+              worldH = pageWidthWorld * actualAspect
+              outH = (outW.toFloat() * actualAspect).toInt().coerceIn(1, 4096)
+              val p = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+              p.eraseColor(Color.WHITE)
+              page.render(p, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+              pageBmp = p
+            }
+          }
+        } finally {
+          fd.close()
+        }
+        bmp = pageBmp ?: return false
+        val c = Canvas(bmp)
+        c.save()
+        c.scale(outW.toFloat() / worldW, outH.toFloat() / worldH)
+        c.translate(0f, -worldTop)
+        for (stroke in strokes) {
+          drawStroke(c, stroke)
+        }
+        c.restore()
+      } else {
+        val leftW = screenToWorldX(0f)
+        val topW = screenToWorldY(0f)
+        val rightW = screenToWorldX(width.toFloat())
+        val bottomW = screenToWorldY(height.toFloat())
+        val worldW = max(1f, rightW - leftW)
+        val worldH = max(1f, bottomW - topW)
+        val outW = 1400
+        val outH = (outW.toFloat() * worldH / worldW).toInt().coerceIn(400, 4096)
+        bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(bgColor)
+        val c = Canvas(bmp)
+        c.scale(outW.toFloat() / worldW, outH.toFloat() / worldH)
+        c.translate(-leftW, -topW)
+        for (stroke in strokes) {
+          drawStroke(c, stroke)
+        }
+      }
+      outFile.parentFile?.mkdirs()
+      FileOutputStream(outFile).use { out ->
+        bmp.compress(Bitmap.CompressFormat.PNG, 92, out)
+        out.flush()
+      }
+      bmp.recycle()
+      true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  /**
+   * MUST be called on the UI/main thread: synchronously renders the view (PDF +
+   * ink, overlays hidden) via View.draw() and crops to the selected screen rect.
+   * The returned Bitmap can then be handed to a background thread for PNG encoding
+   * via [saveBitmapPng]. Returns null if the selection is invalid.
+   */
+  fun captureRegionBitmapOnUi(screenRect: RectF): Bitmap? {
+    return try {
+      persistNow()
+      if (width <= 0 || height <= 0) return null
+      val left = screenRect.left.coerceIn(0f, width.toFloat()).toInt()
+      val top = screenRect.top.coerceIn(0f, height.toFloat()).toInt()
+      val right = screenRect.right.coerceIn(0f, width.toFloat()).toInt()
+      val bottom = screenRect.bottom.coerceIn(0f, height.toFloat()).toInt()
+      val selW = right - left
+      val selH = bottom - top
+      if (selW < 24 || selH < 24) return null
+
+      // Hide crop overlay + hover cursor while capturing view contents (UI thread only!).
+      val prevRect = cropRect
+      val prevHover = hoverVisible
+      val prevHint = hintText
+      cropRect = null
+      hoverVisible = false
+      hintText = null
+      val fullBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      try {
+        draw(Canvas(fullBmp))
+      } finally {
+        cropRect = prevRect
+        hoverVisible = prevHover
+        hintText = prevHint
+      }
+      val cropped = Bitmap.createBitmap(fullBmp, left, top, selW, selH)
+      if (cropped !== fullBmp) fullBmp.recycle()
+      cropped
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /** Background-thread-safe: encodes the captured bitmap as PNG, then recycles it. */
+  fun saveBitmapPng(bmp: Bitmap, outFile: File): Boolean {
+    return try {
+      outFile.parentFile?.mkdirs()
+      FileOutputStream(outFile).use { out ->
+        bmp.compress(Bitmap.CompressFormat.PNG, 94, out)
+        out.flush()
+      }
+      if (!bmp.isRecycled) bmp.recycle()
+      true
+    } catch (_: Exception) {
+      if (!bmp.isRecycled) bmp.recycle()
+      false
+    }
+  }
+
+  /**
+   * Safe wrapper kept for compatibility: MUST be invoked on the UI thread —
+   * the view capture happens synchronously here, only the PNG encode runs on
+   * a background thread (View.draw is NEVER called off the main thread).
+   */
+  fun snapshotRegionPng(screenRect: RectF, outFile: File): Boolean {
+    val bmp = captureRegionBitmapOnUi(screenRect) ?: return false
+    Thread { saveBitmapPng(bmp, outFile) }.start()
+    return true
+  }
+
+  private fun notifyHistory() {
+    onHistoryChanged(strokes.isNotEmpty(), redoStack.isNotEmpty())
+  }
+
+  private fun screenToWorldX(sx: Float): Float = (sx - offsetX) / scale
+  private fun screenToWorldY(sy: Float): Float = (sy - offsetY) / scale
+
+  private fun updateReportedPage() {
+    if (pdfRenderer == null || pdfPageCount <= 0 || pageTops.isEmpty()) return
+    val centerWorldY = screenToWorldY(height * 0.35f)
+    var found = 0
+    for (i in 0 until pageTops.size) {
+      if (centerWorldY >= pageTops[i]) {
+        found = i
+      } else {
+        break
+      }
+    }
+    val oneBased = found + 1
+    if (oneBased != lastReportedPage) {
+      lastReportedPage = oneBased
+      pageNumber = oneBased
+      onPdfMetaChanged(oneBased, pdfPageCount)
+    }
+  }
+
+  private fun cancelLiveStroke() {
+    liveStroke = null
+    activeDrawPointerId = MotionEvent.INVALID_POINTER_ID
+  }
+
+  override fun onDraw(canvas: Canvas) {
+    super.onDraw(canvas)
+    canvas.drawColor(bgColor)
+
+    drawPaperBackground(canvas)
+
+    canvas.save()
+    canvas.translate(offsetX, offsetY)
+    canvas.scale(scale, scale)
+
+    if (pdfRenderer != null && pdfPageCount > 0) {
+      val visibleTop = screenToWorldY(0f) - 400f
+      val visibleBottom = screenToWorldY(height.toFloat()) + 400f
+      for (i in 0 until pdfPageCount) {
+        val top = pageTops[i]
+        val bottom = top + pageHeights[i]
+        if (bottom < visibleTop) continue
+        if (top > visibleBottom) break
+        pageRectTmp.set(0f, top, pageWidthWorld, bottom)
+        canvas.drawRoundRect(
+          pageRectTmp.left + 4f,
+          pageRectTmp.top + 6f,
+          pageRectTmp.right + 4f,
+          pageRectTmp.bottom + 6f,
+          10f,
+          10f,
+          pdfShadowPaint,
+        )
+        canvas.drawRect(pageRectTmp, pdfBgPaint)
+        val bmp = bitmapCache.get(i)
+        if (bmp != null && !bmp.isRecycled) {
+          val bmpAspect = bmp.height.toFloat() / max(1, bmp.width).toFloat()
+          val rectAspect = pageRectTmp.height() / max(1f, pageRectTmp.width())
+          if (abs(bmpAspect - rectAspect) > 0.05f) {
+            // Safeguard: never stretch a page bitmap if layout height lags behind.
+            val fit = minOf(
+              pageRectTmp.width() / max(1, bmp.width).toFloat(),
+              pageRectTmp.height() / max(1, bmp.height).toFloat(),
+            )
+            val drawW = bmp.width * fit
+            val drawH = bmp.height * fit
+            val left = pageRectTmp.left + (pageRectTmp.width() - drawW) / 2f
+            val topFit = pageRectTmp.top + (pageRectTmp.height() - drawH) / 2f
+            hintRectTmp.set(left, topFit, left + drawW, topFit + drawH)
+            canvas.drawBitmap(bmp, null, hintRectTmp, null)
+          } else {
+            canvas.drawBitmap(bmp, null, pageRectTmp, null)
+          }
+        } else {
+          requestRenderPageAsync(i)
+        }
+      }
+    }
+
+    for (stroke in strokes) {
+      drawStroke(canvas, stroke)
+    }
+    liveStroke?.let { drawStroke(canvas, it) }
+
+    canvas.restore()
+
+    // Stylus hover nib cursor preview
+    if (hoverCursorEnabled && hoverVisible) {
+      hoverPaint.color = if (activeTool == Tool.ERASER) Color.parseColor("#A8422D") else activeColor
+      val r = when (activeTool) {
+        Tool.ERASER -> 18f
+        Tool.HIGHLIGHTER -> (activeWidth * 1.6f * scale).coerceIn(6f, 36f)
+        Tool.PEN -> (activeWidth * 0.7f * scale).coerceIn(4f, 20f)
+      }
+      canvas.drawCircle(hoverX, hoverY, r, hoverPaint)
+    }
+
+    // Long-press region screenshot selection rectangle
+    cropRect?.let { r ->
+      canvas.drawRect(r, cropFillPaint)
+      canvas.drawRect(r, cropBorderPaint)
+    }
+
+    // Unmistakable banner while in screenshot mode with no (or a tiny) selection yet.
+    if (cropMode && (cropRect == null || cropRect!!.width() < 10f)) {
+      val msg = "截图框选模式：拖动框选区域（点右上角「取消框选」退出）"
+      val density = resources.displayMetrics.density
+      cropBannerTextPaint.textSize = 13f * density
+      val textW = cropBannerTextPaint.measureText(msg)
+      val padH = 16f * density
+      val padV = 10f * density
+      val pillW = textW + padH * 2f
+      val pillH = cropBannerTextPaint.textSize + padV * 2f
+      val pillLeft = (width - pillW) / 2f
+      val pillTop = 18f * density
+      hintRectTmp.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+      canvas.drawRoundRect(hintRectTmp, pillH / 2f, pillH / 2f, cropBannerBgPaint)
+      val fm = cropBannerTextPaint.fontMetrics
+      val baseline = pillTop + pillH / 2f - (fm.ascent + fm.descent) / 2f
+      canvas.drawText(msg, width / 2f, baseline, cropBannerTextPaint)
+    }
+
+    // Floating tool-switch hint pill (~1.2s, see showHint()).
+    hintText?.let { msg ->
+      val density = resources.displayMetrics.density
+      hintTextPaint.textSize = 14f * density
+      val textW = hintTextPaint.measureText(msg)
+      val padH = 18f * density
+      val padV = 10f * density
+      val pillW = textW + padH * 2f
+      val pillH = hintTextPaint.textSize + padV * 2f
+      val pillLeft = (width - pillW) / 2f
+      val pillTop = height - pillH - 48f * density
+      hintRectTmp.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+      canvas.drawRoundRect(hintRectTmp, pillH / 2f, pillH / 2f, hintBgPaint)
+      val fm = hintTextPaint.fontMetrics
+      val baseline = pillTop + pillH / 2f - (fm.ascent + fm.descent) / 2f
+      canvas.drawText(msg, width / 2f, baseline, hintTextPaint)
+    }
+  }
+
+  private fun drawPaperBackground(canvas: Canvas) {
+    if (paperStyle == PaperStyle.BLANK) return
+    val stepPx = gridSpacing.worldStep * scale
+    if (stepPx < 14f) return
+
+    val startX = ((offsetX % stepPx) + stepPx) % stepPx
+    val startY = ((offsetY % stepPx) + stepPx) % stepPx
+
+    when (paperStyle) {
+      PaperStyle.GRID -> {
+        gridPaint.strokeWidth = if (scale > 1.5f) 1.5f else 1.1f
+        var x = startX
+        while (x < width) {
+          canvas.drawLine(x, 0f, x, height.toFloat(), gridPaint)
+          x += stepPx
+        }
+        var y = startY
+        while (y < height) {
+          canvas.drawLine(0f, y, width.toFloat(), y, gridPaint)
+          y += stepPx
+        }
+      }
+      PaperStyle.RULED -> {
+        gridPaint.strokeWidth = if (scale > 1.5f) 1.5f else 1.2f
+        var y = startY
+        while (y < height) {
+          canvas.drawLine(0f, y, width.toFloat(), y, gridPaint)
+          y += stepPx
+        }
+      }
+      PaperStyle.DOTS -> {
+        val r = (1.6f * scale).coerceIn(1.2f, 3.0f)
+        var x = startX
+        while (x < width) {
+          var y = startY
+          while (y < height) {
+            canvas.drawCircle(x, y, r, dotPaint)
+            y += stepPx
+          }
+          x += stepPx
+        }
+      }
+      PaperStyle.BLANK -> Unit
+    }
+  }
+
+  private fun drawStroke(canvas: Canvas, stroke: InkStroke) {
+    val pts = stroke.points
+    if (pts.isEmpty()) return
+
+    strokePaint.color = stroke.color
+    strokePaint.alpha = if (stroke.tool == Tool.HIGHLIGHTER) 88 else 255
+    val widthFactor = if (stroke.tool == Tool.HIGHLIGHTER) 3.2f else 1.0f
+
+    if (pts.size == 1) {
+      val pt = pts[0]
+      val r = (stroke.baseWidth * widthFactor * pressureFactor(pt.p)) / 2f
+      strokePaint.style = Paint.Style.FILL
+      canvas.drawCircle(pt.x, pt.y, max(0.8f, r), strokePaint)
+      strokePaint.style = Paint.Style.STROKE
+      return
+    }
+
+    if (stroke.tool == Tool.HIGHLIGHTER) {
+      pathTmp.reset()
+      pathTmp.moveTo(pts[0].x, pts[0].y)
+      for (i in 1 until pts.size) {
+        val prev = pts[i - 1]
+        val cur = pts[i]
+        pathTmp.quadTo(prev.x, prev.y, (prev.x + cur.x) * 0.5f, (prev.y + cur.y) * 0.5f)
+      }
+      val last = pts.last()
+      pathTmp.lineTo(last.x, last.y)
+      strokePaint.strokeWidth = stroke.baseWidth * widthFactor
+      canvas.drawPath(pathTmp, strokePaint)
+      return
+    }
+
+    for (i in 1 until pts.size) {
+      val prev = pts[i - 1]
+      val cur = pts[i]
+      val p = (prev.p + cur.p) * 0.5f
+      strokePaint.strokeWidth = max(0.8f, stroke.baseWidth * pressureFactor(p))
+      canvas.drawLine(prev.x, prev.y, cur.x, cur.y, strokePaint)
+    }
+  }
+
+  private fun pressureFactor(pressure: Float): Float {
+    if (pressureMode == PressureMode.OFF) return 1.0f
+    val clamped = pressure.coerceIn(0.05f, 1.0f)
+    return when (pressureMode) {
+      PressureMode.OFF -> 1.0f
+      PressureMode.SOFT -> 0.55f + clamped * 0.95f
+      PressureMode.NORMAL -> 0.25f + clamped.pow(0.85f) * 2.0f
+      PressureMode.SHARP -> 0.14f + clamped.pow(0.75f) * 2.85f
+    }
+  }
+
+  override fun onHoverEvent(event: MotionEvent): Boolean {
+    // Capacitive barrel double-tap pens often surface ONLY as buttonState changes in
+    // hover events: trigger the shortcut on the rising edge (0 -> pressed).
+    val nowDown =
+      (event.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0
+    if (!lastHoverStylusBtnDown && nowDown) {
+      triggerStylusShortcut()
+    }
+    lastHoverStylusBtnDown = nowDown
+
+    if (!hoverCursorEnabled) return super.onHoverEvent(event)
+    when (event.actionMasked) {
+      MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+        hoverVisible = true
+        hoverX = event.x
+        hoverY = event.y
+        invalidate()
+        return true
+      }
+      MotionEvent.ACTION_HOVER_EXIT -> {
+        lastHoverStylusBtnDown = false
+        hoverVisible = false
+        invalidate()
+        return true
+      }
+    }
+    return super.onHoverEvent(event)
+  }
+
+  override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+      val btn = event.actionButton
+      if ((btn and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
+        triggerStylusShortcut()
+        return true
+      }
+    }
+    return super.onGenericMotionEvent(event)
+  }
+
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    hoverVisible = false
+    val actionMasked = event.actionMasked
+    val actionIndex = event.actionIndex
+    val pointerId = event.getPointerId(actionIndex)
+    val toolType = event.getToolType(actionIndex)
+
+    if (toolType == MotionEvent.TOOL_TYPE_STYLUS && !stylusDetected) {
+      stylusDetected = true
+      onPalmModeChanged(true)
+    }
+
+    // Region screenshot drag handling
+    if (cropMode) {
+      when (actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          cropDragging = true
+          cropStartX = event.x
+          cropStartY = event.y
+          cropRect = RectF(event.x, event.y, event.x, event.y)
+          invalidate()
+          return true
+        }
+        MotionEvent.ACTION_MOVE -> {
+          if (cropDragging) {
+            cropRect = RectF(
+              minOf(cropStartX, event.x),
+              minOf(cropStartY, event.y),
+              maxOf(cropStartX, event.x),
+              maxOf(cropStartY, event.y),
+            )
+            invalidate()
+          }
+          return true
+        }
+        MotionEvent.ACTION_UP -> {
+          val finalRect = cropRect?.let { RectF(it) }
+          val validBox = finalRect != null && finalRect.width() >= 36f && finalRect.height() >= 36f
+          if (validBox) {
+            cropDragging = false
+            cropEnteredByLongPress = false
+            cropMode = false
+            onCropReady?.invoke(finalRect!!)
+          } else if (cropEnteredByLongPress) {
+            // User long-pressed (felt the vibration) and lifted expecting to START
+            // dragging a box, exactly like the desktop EXE. STAY in crop mode and
+            // show the banner; only Cancel in the top bar (or a valid box) exits.
+            cropEnteredByLongPress = false
+            cropDragging = false
+            cropRect = null
+            invalidate()
+          } else {
+            // Plain short tap in crop mode with no usable box: keep waiting for a drag.
+            cropDragging = false
+            cropRect = null
+            invalidate()
+          }
+          return true
+        }
+        MotionEvent.ACTION_CANCEL -> {
+          if (cropEnteredByLongPress) {
+            cropEnteredByLongPress = false
+            cropDragging = false
+            cropRect = null
+            invalidate()
+          } else {
+            cropDragging = false
+            cropMode = false
+          }
+          return true
+        }
+      }
+      return true
+    }
+
+    scaleDetector.onTouchEvent(event)
+    gestureDetector.onTouchEvent(event)
+
+    // If onDoubleTap fired during this touch sequence, consume the rest of the gesture
+    // so tap 2 never draws a stray stroke or starts panning with the pre-toggle tool.
+    if (doubleTapConsumed) {
+      if (actionMasked == MotionEvent.ACTION_UP || actionMasked == MotionEvent.ACTION_CANCEL) {
+        doubleTapConsumed = false
+      }
+      return true
+    }
+
+    val stylusBtnHeld =
+      (event.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0
+    val forceButtonPan = stylusBtnHeld && stylusButtonAction == StylusButtonAction.PAN
+    val effectiveTool = when {
+      toolType == MotionEvent.TOOL_TYPE_ERASER -> Tool.ERASER
+      stylusBtnHeld && (stylusButtonAction == StylusButtonAction.ERASER || stylusButtonAction == StylusButtonAction.TOGGLE_ERASER) -> Tool.ERASER
+      stylusBtnHeld && stylusButtonAction == StylusButtonAction.HIGHLIGHTER -> Tool.HIGHLIGHTER
+      else -> activeTool
+    }
+
+    if (event.pointerCount >= 2 || scaleDetector.isInProgress) {
+      cancelLiveStroke()
+      isPanning = true
+      return true
+    }
+
+    // KEY FIX: When fingerMode == PAN (default!), single finger ALWAYS pans immediately —
+    // you NEVER have to tap with the stylus first!
+    val isFingerPan =
+      forceButtonPan || (toolType == MotionEvent.TOOL_TYPE_FINGER && (fingerMode == FingerMode.PAN || stylusDetected))
+
+    when (actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        scroller.forceFinished(true)
+        if (isFingerPan) {
+          isPanning = true
+          lastPanX = event.getX(0)
+          lastPanY = event.getY(0)
+          panStartX = lastPanX
+          panStartY = lastPanY
+          panAxisLockedY = false
+          return true
+        }
+        isPanning = false
+        activeDrawPointerId = pointerId
+        val wx = screenToWorldX(event.getX(0))
+        val wy = screenToWorldY(event.getY(0))
+        val wp = event.getPressure(0)
+
+        if (effectiveTool == Tool.ERASER) {
+          eraseNear(wx, wy)
+          return true
+        }
+
+        redoStack.clear()
+        liveStroke = InkStroke(
+          tool = effectiveTool,
+          color = activeColor,
+          baseWidth = activeWidth,
+          points = mutableListOf(InkPoint(wx, wy, wp)),
+        )
+        invalidate()
+        return true
+      }
+
+      MotionEvent.ACTION_MOVE -> {
+        if (isPanning || isFingerPan) {
+          val x = event.getX(0)
+          val y = event.getY(0)
+          val dx = x - lastPanX
+          val dy = y - lastPanY
+          val scaledPdfW = pageWidthWorld * scale
+          val pdfFitsWidth = pdfRenderer != null && width > 0 && scaledPdfW <= width + 8f
+          if (pdfFitsWidth) {
+            // Strictly lock PDF centered when it fits the viewport width so swipes never drift sideways.
+            offsetX = (width - scaledPdfW) / 2f
+          } else {
+            val totalDx = abs(x - panStartX)
+            val totalDy = abs(y - panStartY)
+            if (!panAxisLockedY && pdfRenderer != null && totalDy > 14f && totalDy >= totalDx * 1.4f) {
+              panAxisLockedY = true
+            }
+            if (!panAxisLockedY) {
+              offsetX += dx
+              if (pdfRenderer != null && width > 0 && scaledPdfW > width) {
+                offsetX = offsetX.coerceIn(width - scaledPdfW, 0f)
+              }
+            }
+          }
+          offsetY += dy
+          lastPanX = x
+          lastPanY = y
+          updateReportedPage()
+          invalidate()
+          return true
+        }
+        val idx = event.findPointerIndex(activeDrawPointerId)
+        if (idx < 0) return true
+
+        if (effectiveTool == Tool.ERASER) {
+          for (h in 0 until event.historySize) {
+            eraseNear(
+              screenToWorldX(event.getHistoricalX(idx, h)),
+              screenToWorldY(event.getHistoricalY(idx, h)),
+            )
+          }
+          eraseNear(screenToWorldX(event.getX(idx)), screenToWorldY(event.getY(idx)))
+          return true
+        }
+
+        val live = liveStroke ?: return true
+        for (h in 0 until event.historySize) {
+          appendSample(
+            live,
+            screenToWorldX(event.getHistoricalX(idx, h)),
+            screenToWorldY(event.getHistoricalY(idx, h)),
+            event.getHistoricalPressure(idx, h),
+          )
+        }
+        appendSample(
+          live,
+          screenToWorldX(event.getX(idx)),
+          screenToWorldY(event.getY(idx)),
+          event.getPressure(idx),
+        )
+        invalidate()
+        return true
+      }
+
+      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+        if (isPanning) {
+          isPanning = false
+          panAxisLockedY = false
+          return true
+        }
+        if (effectiveTool == Tool.ERASER) {
+          activeDrawPointerId = MotionEvent.INVALID_POINTER_ID
+          saveStrokes()
+          return true
+        }
+        val finished = liveStroke
+        liveStroke = null
+        activeDrawPointerId = MotionEvent.INVALID_POINTER_ID
+        if (finished != null && finished.points.isNotEmpty() && actionMasked == MotionEvent.ACTION_UP) {
+          strokes.add(finished)
+          lastStrokeCommittedAt = System.currentTimeMillis()
+          lastCommittedStrokeWasTap = finished.points.size <= 3
+          notifyHistory()
+          saveStrokes()
+        }
+        invalidate()
+        return true
+      }
+    }
+    return true
+  }
+
+  private fun appendSample(stroke: InkStroke, wx: Float, wy: Float, wp: Float) {
+    val last = stroke.points.lastOrNull()
+    if (last != null) {
+      val minDist = 1.2f / scale
+      if (abs(last.x - wx) < minDist && abs(last.y - wy) < minDist) return
+    }
+    stroke.points.add(InkPoint(wx, wy, wp))
+  }
+
+  private fun eraseNear(wx: Float, wy: Float) {
+    val radius = max(16f, 24f / scale)
+    var removed = false
+    val iter = strokes.iterator()
+    while (iter.hasNext()) {
+      val stroke = iter.next()
+      if (stroke.points.any { pt -> hypot(pt.x - wx, pt.y - wy) <= radius }) {
+        iter.remove()
+        lastEraseBatch.add(stroke)
+        lastEraseAt = System.currentTimeMillis()
+        removed = true
+      }
+    }
+    if (removed) {
+      notifyHistory()
+      invalidate()
+    }
+  }
+
+  private fun strokesFile(): File {
+    val dir = File(context.filesDir.parentFile ?: context.filesDir, "noteforge_ink")
+    if (!dir.exists()) dir.mkdirs()
+    val safeDoc = docId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+    val suffix = if (pdfRenderer != null) "continuous" else "p$pageNumber"
+    return File(dir, "${safeDoc}_${suffix}.json")
+  }
+
+  private fun saveStrokes() {
+    try {
+      val arr = JSONArray()
+      for (s in strokes) {
+        val obj = JSONObject()
+        obj.put("tool", s.tool.name)
+        obj.put("color", s.color)
+        obj.put("width", s.baseWidth.toDouble())
+        val ptsArr = JSONArray()
+        for (pt in s.points) {
+          val pObj = JSONArray()
+          pObj.put(pt.x.toDouble())
+          pObj.put(pt.y.toDouble())
+          pObj.put(pt.p.toDouble())
+          ptsArr.put(pObj)
+        }
+        obj.put("points", ptsArr)
+        arr.put(obj)
+      }
+      val root = JSONObject()
+      root.put("version", 1)
+      root.put("strokes", arr)
+      strokesFile().writeText(root.toString())
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun loadStrokes() {
+    strokes.clear()
+    redoStack.clear()
+    try {
+      val file = strokesFile()
+      if (!file.exists()) {
+        notifyHistory()
+        return
+      }
+      val root = JSONObject(file.readText())
+      val arr = root.optJSONArray("strokes") ?: JSONArray()
+      for (i in 0 until arr.length()) {
+        val obj = arr.getJSONObject(i)
+        val tool = try {
+          Tool.valueOf(obj.optString("tool", "PEN"))
+        } catch (_: Exception) {
+          Tool.PEN
+        }
+        val color = obj.optInt("color", Color.parseColor("#142238"))
+        val width = obj.optDouble("width", 4.5).toFloat()
+        val ptsArr = obj.optJSONArray("points") ?: JSONArray()
+        val pts = mutableListOf<InkPoint>()
+        for (j in 0 until ptsArr.length()) {
+          val pObj = ptsArr.getJSONArray(j)
+          pts.add(
+            InkPoint(
+              pObj.getDouble(0).toFloat(),
+              pObj.getDouble(1).toFloat(),
+              pObj.optDouble(2, 0.5).toFloat(),
+            ),
+          )
+        }
+        if (pts.isNotEmpty()) {
+          strokes.add(InkStroke(tool, color, width, pts))
+        }
+      }
+    } catch (_: Exception) {
+    }
+    notifyHistory()
+  }
+}

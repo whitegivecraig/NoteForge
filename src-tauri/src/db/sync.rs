@@ -1,0 +1,797 @@
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::db::migrations;
+use crate::db::repo::{in_savepoint, now_iso};
+use crate::error::AppResult;
+use crate::models::{
+    SyncAnnotationRow, SyncBundle, SyncCardReviewLogRow, SyncCourseRow, SyncDeadlineRow,
+    SyncDocumentRow, SyncExcerptRow, SyncFlashcardRow, SyncHarnessTaskRow, SyncMergeReport,
+    SyncNoteRow,
+};
+
+pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<SyncBundle> {
+    let since_filter = since.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut courses = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, name, semester, color, status, exam_date, sort_order, created_at, updated_at, deleted_at
+           FROM courses
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncCourseRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            semester: r.get(2)?,
+            color: r.get(3)?,
+            status: r.get(4)?,
+            exam_date: r.get(5)?,
+            sort_order: r.get(6)?,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+            deleted_at: r.get(9)?,
+        })
+    })? {
+        courses.push(row?);
+    }
+
+    let mut notes = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, course_id, document_id, parent_id, title, content_md, content_json,
+                note_type, tags, created_at, updated_at, deleted_at
+           FROM notes
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncNoteRow {
+            id: r.get(0)?,
+            course_id: r.get(1)?,
+            document_id: r.get(2)?,
+            parent_id: r.get(3)?,
+            title: r.get(4)?,
+            content_md: r.get(5)?,
+            content_json: r.get(6)?,
+            note_type: r.get(7)?,
+            tags: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+            deleted_at: r.get(11)?,
+        })
+    })? {
+        notes.push(row?);
+    }
+
+    let mut flashcards = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, course_id, note_id, excerpt_id, front_md, back_md, source_type, tags,
+                state, due, stability, difficulty, elapsed_days, scheduled_days, reps, lapses,
+                last_review, created_at, updated_at, deleted_at
+           FROM flashcards
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncFlashcardRow {
+            id: r.get(0)?,
+            course_id: r.get(1)?,
+            note_id: r.get(2)?,
+            excerpt_id: r.get(3)?,
+            front_md: r.get(4)?,
+            back_md: r.get(5)?,
+            source_type: r.get(6)?,
+            tags: r.get(7)?,
+            state: r.get(8)?,
+            due: r.get(9)?,
+            stability: r.get(10)?,
+            difficulty: r.get(11)?,
+            elapsed_days: r.get(12)?,
+            scheduled_days: r.get(13)?,
+            reps: r.get(14)?,
+            lapses: r.get(15)?,
+            last_review: r.get(16)?,
+            created_at: r.get(17)?,
+            updated_at: r.get(18)?,
+            deleted_at: r.get(19)?,
+        })
+    })? {
+        flashcards.push(row?);
+    }
+
+    let mut card_review_logs = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, card_id, rating, state, due, stability, difficulty, elapsed_days,
+                last_elapsed_days, scheduled_days, review, duration_ms, created_at, updated_at, deleted_at
+           FROM card_review_logs
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncCardReviewLogRow {
+            id: r.get(0)?,
+            card_id: r.get(1)?,
+            rating: r.get(2)?,
+            state: r.get(3)?,
+            due: r.get(4)?,
+            stability: r.get(5)?,
+            difficulty: r.get(6)?,
+            elapsed_days: r.get(7)?,
+            last_elapsed_days: r.get(8)?,
+            scheduled_days: r.get(9)?,
+            review: r.get(10)?,
+            duration_ms: r.get(11)?,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
+            deleted_at: r.get(14)?,
+        })
+    })? {
+        card_review_logs.push(row?);
+    }
+
+    let mut documents = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, course_id, title, file_path, file_type, page_count, file_hash, created_at, updated_at, deleted_at
+           FROM documents
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        let file_path: String = r.get(3)?;
+        let p = Path::new(&file_path);
+        let in_library = p
+            .parent()
+            .and_then(|par| par.file_name())
+            .and_then(|n| n.to_str())
+            == Some("library");
+        let library_file_name = if in_library {
+            p.file_name().and_then(|n| n.to_str()).map(str::to_string)
+        } else {
+            None
+        };
+        Ok(SyncDocumentRow {
+            id: r.get(0)?,
+            course_id: r.get(1)?,
+            title: r.get(2)?,
+            file_path,
+            library_file_name,
+            file_hash: r.get(6)?,
+            file_type: r.get(4)?,
+            page_count: r.get(5)?,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+            deleted_at: r.get(9)?,
+        })
+    })? {
+        documents.push(row?);
+    }
+
+    let mut excerpts = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, document_id, page_number, excerpt_type, content_text, crop_image_path, rect_json, created_at, updated_at, deleted_at
+           FROM excerpts
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncExcerptRow {
+            id: r.get(0)?,
+            document_id: r.get(1)?,
+            page_number: r.get(2)?,
+            excerpt_type: r.get(3)?,
+            // `content_text` is nullable in the schema (image_crop excerpts carry no
+            // text); default to an empty string so legacy rows do not break export.
+            content_text: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            image_path: r.get(5)?,
+            rect_json: r.get(6)?,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+            deleted_at: r.get(9)?,
+        })
+    })? {
+        excerpts.push(row?);
+    }
+
+    let mut annotations = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, document_id, page_number, anno_type, color, geometry_json, comment, created_at, updated_at, deleted_at
+           FROM annotations
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncAnnotationRow {
+            id: r.get(0)?,
+            document_id: r.get(1)?,
+            page_number: r.get(2)?,
+            anno_type: r.get(3)?,
+            color: r.get(4)?,
+            geometry_json: r.get(5)?,
+            comment: r.get(6)?,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+            deleted_at: r.get(9)?,
+        })
+    })? {
+        annotations.push(row?);
+    }
+
+    // Fill missing capture file names / SHA-256 hashes so receivers can pull
+    // the task screenshot PNGs from the capture relay channel.
+    crate::db::harness::ensure_capture_metadata(conn)?;
+    let mut harness_tasks = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, course_id, title, question_md, source_doc_id, source_page,
+                capture_path, capture_file_name, capture_sha256, payload_json, result_json,
+                status, error, note_id, claimed_by, lease_expires_at, target_worker, created_at, updated_at, completed_at
+           FROM harness_tasks
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncHarnessTaskRow {
+            id: r.get(0)?,
+            course_id: r.get(1)?,
+            title: r.get(2)?,
+            question_md: r.get(3)?,
+            source_doc_id: r.get(4)?,
+            source_page: r.get(5)?,
+            capture_path: r.get(6)?,
+            capture_file_name: r.get(7)?,
+            capture_sha256: r.get(8)?,
+            payload_json: r.get(9)?,
+            result_json: r.get(10)?,
+            status: r.get(11)?,
+            error: r.get(12)?,
+            note_id: r.get(13)?,
+            claimed_by: r.get(14)?,
+            lease_expires_at: r.get(15)?,
+            target_worker: r.get(16)?,
+            created_at: r.get(17)?,
+            updated_at: r.get(18)?,
+            completed_at: r.get(19)?,
+        })
+    })? {
+        harness_tasks.push(row?);
+    }
+
+    let mut deadlines = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, course_id, title, due_date, done, created_at, updated_at
+           FROM deadlines
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    for row in stmt.query_map(params![since_filter], |r| {
+        Ok(SyncDeadlineRow {
+            id: r.get(0)?,
+            course_id: r.get(1)?,
+            title: r.get(2)?,
+            due_date: r.get(3)?,
+            done: r.get(4)?,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+        })
+    })? {
+        deadlines.push(row?);
+    }
+
+    Ok(SyncBundle {
+        schema_version: migrations::current_version(conn)?,
+        exported_at: now_iso(),
+        since: since_filter.map(str::to_string),
+        courses,
+        notes,
+        flashcards,
+        card_review_logs,
+        documents,
+        excerpts,
+        annotations,
+        harness_tasks,
+        deadlines,
+    })
+}
+
+/// Merges a remote sync bundle using Last-Write-Wins (LWW) on `updated_at`
+/// while preserving `deleted_at` tombstones.
+pub fn import_sync_bundle(conn: &Connection, bundle: &SyncBundle) -> AppResult<SyncMergeReport> {
+    import_sync_bundle_with_library(conn, bundle, None)
+}
+
+pub fn import_sync_bundle_with_library(
+    conn: &Connection,
+    bundle: &SyncBundle,
+    library_dir: Option<&Path>,
+) -> AppResult<SyncMergeReport> {
+    let mut report = SyncMergeReport {
+        courses_inserted: 0,
+        courses_updated: 0,
+        notes_inserted: 0,
+        notes_updated: 0,
+        flashcards_inserted: 0,
+        flashcards_updated: 0,
+        review_logs_inserted: 0,
+        harness_tasks_inserted: 0,
+        harness_tasks_updated: 0,
+        deadlines_inserted: 0,
+        deadlines_updated: 0,
+        skipped_older: 0,
+        changed_rows: 0,
+    };
+
+    in_savepoint(conn, "sp_import_sync", |tx| {
+        // Suppress v2 change-log triggers: imported rows are remote changes, not
+        // new local writes. Reset before leaving the savepoint (and it rolls back
+        // automatically on error).
+        tx.execute(
+            "UPDATE app_settings SET value = '1' WHERE key = 'sync_suppress'",
+            [],
+        )?;
+        let rows_before = tx.total_changes();
+        for c in &bundle.courses {
+            let local_updated: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM courses WHERE id = ?1",
+                    params![c.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_updated {
+                None => {
+                    tx.execute(
+                        "INSERT INTO courses (id, name, semester, color, status, exam_date, sort_order, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            c.id, c.name, c.semester, c.color, c.status, c.exam_date, c.sort_order,
+                            c.created_at, c.updated_at, c.deleted_at
+                        ],
+                    )?;
+                    report.courses_inserted += 1;
+                }
+                Some(local_ts) if c.updated_at > local_ts => {
+                    tx.execute(
+                        "UPDATE courses
+                            SET name = ?2, semester = ?3, color = ?4, status = ?5, exam_date = ?6,
+                                sort_order = ?7, updated_at = ?8, deleted_at = ?9
+                          WHERE id = ?1",
+                        params![
+                            c.id, c.name, c.semester, c.color, c.status, c.exam_date,
+                            c.sort_order, c.updated_at, c.deleted_at
+                        ],
+                    )?;
+                    report.courses_updated += 1;
+                }
+                Some(_) => report.skipped_older += 1,
+            }
+        }
+
+        // Import order matters because foreign_keys = ON:
+        // courses -> documents -> excerpts -> annotations -> notes -> flashcards -> review logs.
+        for doc in &bundle.documents {
+            if !row_exists(tx, "courses", &doc.course_id)? {
+                report.skipped_older += 1;
+                continue;
+            }
+            let resolved_path = resolve_document_path(library_dir, doc);
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM documents WHERE id = ?1",
+                    params![doc.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO documents (id, course_id, title, file_path, file_type, page_count, file_hash, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            doc.id, doc.course_id, doc.title, resolved_path, doc.file_type,
+                            doc.page_count, doc.file_hash, doc.created_at, doc.updated_at, doc.deleted_at
+                        ],
+                    )?;
+                }
+                Some(ts) if doc.updated_at > ts => {
+                    tx.execute(
+                        "UPDATE documents
+                            SET course_id = ?2, title = ?3, file_path = ?4, file_type = ?5,
+                                page_count = ?6, file_hash = ?7, updated_at = ?8, deleted_at = ?9
+                          WHERE id = ?1",
+                        params![
+                            doc.id, doc.course_id, doc.title, resolved_path, doc.file_type,
+                            doc.page_count, doc.file_hash, doc.updated_at, doc.deleted_at
+                        ],
+                    )?;
+                }
+                Some(_) => {
+                    // 附件校验值（file_hash）是本地从文件算出来、不进变更流的附属字段：
+                    // 旧版合并只在 updated_at 变新时整行覆盖，导致别的设备（如 Android）
+                    // 收到过元数据却永远没有哈希，点「下载」时报「没有附件校验值」。
+                    // 这里在时间戳不更新时也把缺失的哈希补上（不改 updated_at，不触发回声）。
+                    if let Some(hash) = doc.file_hash.as_deref().map(str::trim).filter(|h| !h.is_empty())
+                    {
+                        tx.execute(
+                            "UPDATE documents SET file_hash = ?2
+                              WHERE id = ?1 AND COALESCE(file_hash, '') = ''",
+                            params![doc.id, hash],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        for ex in &bundle.excerpts {
+            if !row_exists(tx, "documents", &ex.document_id)? {
+                continue;
+            }
+            // Older bundles lack rectJson -> default to a valid empty object; reject malformed
+            // JSON so CHECK(json_valid(rect_json)) can never abort the whole merge.
+            let rect_json = ex
+                .rect_json
+                .as_deref()
+                .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+                .unwrap_or("{}");
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM excerpts WHERE id = ?1",
+                    params![ex.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO excerpts (id, document_id, page_number, excerpt_type, content_text, crop_image_path, rect_json, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            ex.id, ex.document_id, ex.page_number, ex.excerpt_type, ex.content_text,
+                            ex.image_path, rect_json, ex.created_at, ex.updated_at, ex.deleted_at
+                        ],
+                    )?;
+                }
+                Some(ts) if ex.updated_at > ts => {
+                    tx.execute(
+                        "UPDATE excerpts
+                            SET page_number = ?2, excerpt_type = ?3, content_text = ?4,
+                                crop_image_path = ?5, rect_json = ?6, updated_at = ?7, deleted_at = ?8
+                          WHERE id = ?1",
+                        params![
+                            ex.id, ex.page_number, ex.excerpt_type, ex.content_text,
+                            ex.image_path, rect_json, ex.updated_at, ex.deleted_at
+                        ],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        for anno in &bundle.annotations {
+            if !row_exists(tx, "documents", &anno.document_id)? {
+                continue;
+            }
+            let geometry_json = if serde_json::from_str::<serde_json::Value>(&anno.geometry_json).is_ok() {
+                anno.geometry_json.clone()
+            } else {
+                "{}".to_string()
+            };
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM annotations WHERE id = ?1",
+                    params![anno.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO annotations (id, document_id, page_number, anno_type, color, geometry_json, comment, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            anno.id, anno.document_id, anno.page_number, anno.anno_type, anno.color,
+                            geometry_json, anno.comment,
+                            anno.created_at, anno.updated_at, anno.deleted_at
+                        ],
+                    )?;
+                }
+                Some(ts) if anno.updated_at > ts => {
+                    tx.execute(
+                        "UPDATE annotations
+                            SET page_number = ?2, anno_type = ?3, color = ?4,
+                                geometry_json = ?5, comment = ?6, updated_at = ?7, deleted_at = ?8
+                          WHERE id = ?1",
+                        params![
+                            anno.id, anno.page_number, anno.anno_type, anno.color,
+                            geometry_json, anno.comment,
+                            anno.updated_at, anno.deleted_at
+                        ],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        for n in &bundle.notes {
+            if !row_exists(tx, "courses", &n.course_id)? {
+                report.skipped_older += 1;
+                continue;
+            }
+            let document_id: Option<String> = match n.document_id.as_deref() {
+                Some(did) if row_exists(tx, "documents", did)? => Some(did.to_string()),
+                _ => None,
+            };
+            let local_updated: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM notes WHERE id = ?1",
+                    params![n.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_updated {
+                None => {
+                    tx.execute(
+                        "INSERT INTO notes (id, course_id, document_id, parent_id, title, content_md, content_json,
+                                            note_type, tags, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            n.id, n.course_id, document_id, n.title, n.content_md, n.content_json,
+                            n.note_type, n.tags, n.created_at, n.updated_at, n.deleted_at
+                        ],
+                    )?;
+                    report.notes_inserted += 1;
+                }
+                Some(local_ts) if n.updated_at > local_ts => {
+                    tx.execute(
+                        "UPDATE notes
+                            SET course_id = ?2, document_id = ?3, title = ?4, content_md = ?5,
+                                content_json = ?6, note_type = ?7, tags = ?8, updated_at = ?9,
+                                deleted_at = ?10
+                          WHERE id = ?1",
+                        params![
+                            n.id, n.course_id, document_id, n.title, n.content_md, n.content_json,
+                            n.note_type, n.tags, n.updated_at, n.deleted_at
+                        ],
+                    )?;
+                    report.notes_updated += 1;
+                }
+                Some(_) => report.skipped_older += 1,
+            }
+        }
+
+        // Second pass: link parent_id now that every note in the bundle has been inserted.
+        for n in &bundle.notes {
+            let Some(parent_id) = n.parent_id.as_deref() else {
+                continue;
+            };
+            if parent_id == n.id {
+                continue;
+            }
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM notes WHERE id = ?1",
+                    params![n.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let remote_is_current = local_ts
+                .as_deref()
+                .is_some_and(|ts| ts <= n.updated_at.as_str());
+            if remote_is_current && row_exists(tx, "notes", parent_id)? {
+                tx.execute(
+                    "UPDATE notes SET parent_id = ?2 WHERE id = ?1",
+                    params![n.id, parent_id],
+                )?;
+            }
+        }
+
+        for f in &bundle.flashcards {
+            if !row_exists(tx, "courses", &f.course_id)? {
+                report.skipped_older += 1;
+                continue;
+            }
+            let note_id: Option<&str> = match f.note_id.as_deref() {
+                Some(nid) if row_exists(tx, "notes", nid)? => Some(nid),
+                _ => None,
+            };
+            let excerpt_id: Option<&str> = match f.excerpt_id.as_deref() {
+                Some(eid) if row_exists(tx, "excerpts", eid)? => Some(eid),
+                _ => None,
+            };
+            let local_updated: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM flashcards WHERE id = ?1",
+                    params![f.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_updated {
+                None => {
+                    tx.execute(
+                        "INSERT INTO flashcards (id, course_id, note_id, excerpt_id, front_md, back_md,
+                                                 source_type, tags, state, due, stability, difficulty,
+                                                 elapsed_days, scheduled_days, reps, lapses, last_review,
+                                                 created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                        params![
+                            f.id, f.course_id, note_id, excerpt_id, f.front_md, f.back_md,
+                            f.source_type, f.tags, f.state, f.due, f.stability, f.difficulty,
+                            f.elapsed_days, f.scheduled_days, f.reps, f.lapses, f.last_review,
+                            f.created_at, f.updated_at, f.deleted_at
+                        ],
+                    )?;
+                    report.flashcards_inserted += 1;
+                }
+                Some(local_ts) if f.updated_at > local_ts => {
+                    tx.execute(
+                        "UPDATE flashcards
+                            SET course_id = ?2, note_id = ?3, excerpt_id = ?4, front_md = ?5,
+                                back_md = ?6, source_type = ?7, tags = ?8, state = ?9, due = ?10,
+                                stability = ?11, difficulty = ?12, elapsed_days = ?13,
+                                scheduled_days = ?14, reps = ?15, lapses = ?16, last_review = ?17,
+                                updated_at = ?18, deleted_at = ?19
+                          WHERE id = ?1",
+                        params![
+                            f.id, f.course_id, note_id, excerpt_id, f.front_md, f.back_md,
+                            f.source_type, f.tags, f.state, f.due, f.stability, f.difficulty,
+                            f.elapsed_days, f.scheduled_days, f.reps, f.lapses, f.last_review,
+                            f.updated_at, f.deleted_at
+                        ],
+                    )?;
+                    report.flashcards_updated += 1;
+                }
+                Some(_) => report.skipped_older += 1,
+            }
+        }
+
+        for log in &bundle.card_review_logs {
+            if !row_exists(tx, "flashcards", &log.card_id)? {
+                report.skipped_older += 1;
+                continue;
+            }
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM card_review_logs WHERE id = ?1",
+                    params![log.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                tx.execute(
+                    "INSERT INTO card_review_logs (id, card_id, rating, state, due, stability, difficulty,
+                                                   elapsed_days, last_elapsed_days, scheduled_days, review,
+                                                   duration_ms, created_at, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        log.id, log.card_id, log.rating, log.state, log.due, log.stability,
+                        log.difficulty, log.elapsed_days, log.last_elapsed_days, log.scheduled_days,
+                        log.review, log.duration_ms, log.created_at, log.updated_at, log.deleted_at
+                    ],
+                )?;
+                report.review_logs_inserted += 1;
+            }
+        }
+
+        for t in &bundle.harness_tasks {
+            let course_id = match t.course_id.as_deref() {
+                Some(cid) if row_exists(tx, "courses", cid)? => Some(cid),
+                _ => None,
+            };
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM harness_tasks WHERE id = ?1",
+                    params![t.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO harness_tasks (
+                            id, course_id, title, question_md, source_doc_id, source_page,
+                            capture_path, capture_file_name, capture_sha256, payload_json, result_json,
+                            status, error, note_id, claimed_by, lease_expires_at, target_worker, created_at, updated_at, completed_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                        params![
+                            t.id, course_id, t.title, t.question_md, t.source_doc_id, t.source_page,
+                            t.capture_path, t.capture_file_name, t.capture_sha256, t.payload_json, t.result_json,
+                            t.status, t.error, t.note_id, t.claimed_by, t.lease_expires_at, t.target_worker,
+                            t.created_at, t.updated_at, t.completed_at
+                        ],
+                    )?;
+                    report.harness_tasks_inserted += 1;
+                }
+                Some(ts) if t.updated_at > ts => {
+                    tx.execute(
+                        "UPDATE harness_tasks
+                            SET course_id = ?2, title = ?3, question_md = ?4, source_doc_id = ?5,
+                                source_page = ?6, capture_path = ?7, capture_file_name = ?8,
+                                capture_sha256 = ?9, payload_json = ?10, result_json = ?11,
+                                status = ?12, error = ?13, note_id = ?14, claimed_by = ?15,
+                                lease_expires_at = ?16, target_worker = ?17, updated_at = ?18, completed_at = ?19
+                          WHERE id = ?1",
+                        params![
+                            t.id, course_id, t.title, t.question_md, t.source_doc_id, t.source_page,
+                            t.capture_path, t.capture_file_name, t.capture_sha256, t.payload_json, t.result_json,
+                            t.status, t.error, t.note_id, t.claimed_by, t.lease_expires_at, t.target_worker,
+                            t.updated_at, t.completed_at
+                        ],
+                    )?;
+                    report.harness_tasks_updated += 1;
+                }
+                Some(_) => report.skipped_older += 1,
+            }
+        }
+
+        // Deadlines (DDL checklist): LWW on updated_at. Older bundles have no
+        // `deadlines` field at all; serde defaults it to an empty vector.
+        for d in &bundle.deadlines {
+            // course_id is nullable with ON DELETE SET NULL; if the referenced
+            // course is not on this device yet, keep the DDL item but detach it
+            // instead of letting the FK abort the whole merge.
+            let course_id: Option<&str> = match d.course_id.as_deref() {
+                Some(cid) if !cid.is_empty() && row_exists(tx, "courses", cid)? => Some(cid),
+                _ => None,
+            };
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM deadlines WHERE id = ?1",
+                    params![d.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO deadlines (id, course_id, title, due_date, done, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            d.id, course_id, d.title, d.due_date, d.done, d.created_at, d.updated_at
+                        ],
+                    )?;
+                    report.deadlines_inserted += 1;
+                }
+                Some(ts) if d.updated_at > ts => {
+                    tx.execute(
+                        "UPDATE deadlines
+                            SET course_id = ?2, title = ?3, due_date = ?4, done = ?5, updated_at = ?6
+                          WHERE id = ?1",
+                        params![d.id, course_id, d.title, d.due_date, d.done, d.updated_at],
+                    )?;
+                    report.deadlines_updated += 1;
+                }
+                Some(_) => {}
+            }
+        }
+
+        report.changed_rows = tx.total_changes().saturating_sub(rows_before) as usize;
+        if report.notes_inserted > 0 || report.notes_updated > 0 {
+            tx.execute("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')", [])?;
+        }
+        tx.execute(
+            "UPDATE app_settings SET value = '0' WHERE key = 'sync_suppress' AND value <> '0'",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    Ok(report)
+}
+
+fn row_exists(conn: &Connection, table: &str, id: &str) -> rusqlite::Result<bool> {
+    // `table` is always a hard-coded identifier from this module.
+    let sql = format!("SELECT 1 FROM {table} WHERE id = ?1 LIMIT 1");
+    let found: Option<i64> = conn
+        .query_row(&sql, params![id], |r| r.get(0))
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn resolve_document_path(library_dir: Option<&Path>, doc: &SyncDocumentRow) -> String {
+    match (library_dir, doc.library_file_name.as_deref()) {
+        (Some(dir), Some(name)) if !name.contains(['/', '\\']) && !name.contains("..") => {
+            dir.join(name).display().to_string()
+        }
+        _ => doc.file_path.clone(),
+    }
+}

@@ -1,0 +1,1951 @@
+// NoteForge QA smoke test (NF-017)
+// -----------------------------------------------------------------------------
+// Drives the production build (`dist/`) in a headless Edge/Chrome via raw CDP with a
+// mocked Tauri IPC backend, then asserts the UI behaviours that kept regressing in
+// UX reviews. No Playwright dependency: uses Node 22's built-in WebSocket + fetch.
+//
+// Usage: `npm run qa` (builds first) or `node qa/smoke.mjs` (uses existing dist/).
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const ROOT = process.cwd();
+const DIST = path.join(ROOT, "dist");
+const VIEWPORT = { width: 768, height: 1024 };
+
+const BROWSER_CANDIDATES = [
+  process.env.QA_BROWSER,
+  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "/usr/bin/microsoft-edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+].filter(Boolean);
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".ico": "image/x-icon",
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function findBrowser() {
+  for (const candidate of BROWSER_CANDIDATES) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error("No Chromium-based browser found. Set QA_BROWSER to Edge/Chrome path.");
+}
+
+function startStaticServer() {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      try {
+        const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+        let filePath = path.join(DIST, urlPath === "/" ? "index.html" : urlPath);
+        if (!filePath.startsWith(DIST)) {
+          res.writeHead(403);
+          res.end();
+          return;
+        }
+        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+          filePath = path.join(DIST, "index.html");
+        }
+        res.writeHead(200, { "Content-Type": MIME[path.extname(filePath)] || "application/octet-stream" });
+        fs.createReadStream(filePath).pipe(res);
+      } catch (err) {
+        res.writeHead(500);
+        res.end(String(err));
+      }
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({ server, url: `http://127.0.0.1:${port}/` });
+    });
+  });
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForHttp(url, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      // not ready yet
+    }
+    await sleep(150);
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+function connectCdp(wsUrl) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    let nextId = 0;
+    const pending = new Map();
+    ws.addEventListener("open", () => {
+      resolve({
+        send(method, params = {}) {
+          return new Promise((res, rej) => {
+            const id = ++nextId;
+            pending.set(id, { res, rej });
+            ws.send(JSON.stringify({ id, method, params }));
+          });
+        },
+        close() {
+          ws.close();
+        },
+      });
+    });
+    ws.addEventListener("error", (err) => reject(err));
+    ws.addEventListener("message", (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (msg.id && pending.has(msg.id)) {
+        const { res, rej } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) rej(new Error(`${msg.error.message} (${msg.error.code})`));
+        else res(msg.result);
+      }
+    });
+  });
+}
+
+// The mocked backend: enough data and command coverage for the notes, documents,
+// tools modal and delete-toast flows exercised below.
+const MOCK_BACKEND = `
+(() => {
+  const now = "2026-12-21T10:00:00.000Z";
+  const localDate = (offsetDays) => { const d = new Date(); d.setDate(d.getDate() + offsetDays); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); };
+  const longBody = [
+    "## 泰勒公式",
+    "函数在某一点附近可以用多项式逼近，这就是泰勒展开的核心思想。",
+    "一阶导数的几何意义是切线斜率，二阶导数刻画凹凸性，三阶及以上反映更精细的局部形状。",
+    "带拉格朗日余项的泰勒公式：f(x)=f(a)+f'(a)(x-a)+f''(a)/2!(x-a)^2+…+R_n(x)。",
+    "常见麦克劳林展开要背熟：e^x、sin x、cos x、ln(1+x)、(1+x)^α。",
+    "做题时先判断展开点与阶数，再选择直接展开还是间接代入，最后检查余项符号。",
+    "易错点：把等价无穷小替换用在加减法中，或者在非零展开点套用 0 点展开。",
+    "复习建议：把常用展开式抄成一张表，每天默写一遍，并配两道求极限题巩固。",
+    "![插图](noteforge-clip://clip-qa.png)",
+  ].join("\\n\\n");
+  const state = {
+    lanRunning: false,
+    webdavUrl: "",
+    webdavUser: "",
+    syncAttachments: true,
+    aiProviders: [],
+    backups: [
+      { fileName: "noteforge-backup-2026-12-26T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-26T10-00-00-000Z", kind: "bundle", bytes: 2900000000, createdAt: "2026-12-26T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 2, inkCount: 4 },
+      { fileName: "noteforge-backup-2026-12-25T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-25T10-00-00-000Z", kind: "bundle", bytes: 2800000000, createdAt: "2026-12-25T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 1, inkCount: 4 },
+      { fileName: "noteforge-backup-2026-12-24T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-24T10-00-00-000Z", kind: "bundle", bytes: 2800000000, createdAt: "2026-12-24T10:00:00.000Z", schemaVersion: 6, attachmentCount: 24, clipCount: 0, inkCount: 0 },
+      { fileName: "noteforge-backup-2026-12-20T10-00-00-000Z.db", path: "/mock/backups/noteforge-backup-2026-12-20T10-00-00-000Z.db", kind: "legacy", bytes: 640000, createdAt: "2026-12-20T10:00:00.000Z", schemaVersion: 5, attachmentCount: 0, clipCount: 0, inkCount: 0 },
+      { fileName: "noteforge-backup-premigrate-v5-to-v6-2026-12-19T00-00-00-000Z.db", path: "/mock/backups/noteforge-backup-premigrate-v5-to-v6-2026-12-19T00-00-00-000Z.db", kind: "premigrate", bytes: 749568, createdAt: "2026-12-19T00:00:00.000Z", schemaVersion: 5, attachmentCount: 0, clipCount: 0, inkCount: 0 },
+    ],
+    courses: [
+      { id: "c1", name: "高等数学", semester: "2026 秋", color: "#3d5d82", status: "active", examDate: null, sortOrder: 0, noteCount: 2, createdAt: now, updatedAt: now, deletedAt: null },
+      { id: "c2", name: "数据结构与算法", semester: "2026 秋", color: "#4a7c59", status: "active", examDate: null, sortOrder: 1, noteCount: 0, createdAt: now, updatedAt: now, deletedAt: null },
+    ],
+    // Today-bar fixture: dates are relative to the real clock so "today" matches
+    // the browser's local day. Due now: f1 f2 f3 f5 f6 (5). Reviewed today: f4.
+    // Review days: today, -1, -2, -4 → streak 3. Weakest: 高等数学 (high difficulty).
+    reviewDays: [0, 1, 2, 4].map((n) => { const d = new Date(); d.setDate(d.getDate() - n); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }),
+    // Heatmap fixture: 3+5+2+4 = 14 reviews, 2+4+1+3 = 10 rated good → 71%.
+    reviewDayStats: [0, 1, 2, 4].map((n, i) => { const d = new Date(); d.setDate(d.getDate() - n); return { day: d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"), reviews: [3, 5, 2, 4][i], good: [2, 4, 1, 3][i] }; }),
+    flashcards: (() => {
+      const DAY = 86400000;
+      const iso = (offsetMs) => new Date(Date.now() + offsetMs).toISOString();
+      const card = (id, courseId, frontMd, due, difficulty, reps, lapses, lastReview, stability) => ({
+        id, courseId, noteId: null, excerptId: null, frontMd, backMd: "答案：" + frontMd,
+        sourceType: "manual", tags: [], state: reps > 0 ? 2 : 0, due, stability, difficulty, reps, lapses,
+        lastReview, createdAt: iso(-20 * DAY), updatedAt: iso(-DAY),
+      });
+      return [
+        card("f1", "c1", "泰勒公式展开到三阶", iso(-2 * DAY), 7.5, 4, 2, iso(-3 * DAY), 3.2),
+        card("f2", "c1", "导数的定义", iso(-1 * DAY), 6.5, 2, 1, iso(-2 * DAY), 2.1),
+        card("f3", "c1", "拉格朗日中值定理", iso(-1000), 5.5, 1, 0, iso(-1 * DAY), 1.4),
+        card("f4", "c1", "麦克劳林展开", iso(2 * DAY), 4.0, 3, 0, iso(-60 * 1000), 4.8),
+        card("f5", "c2", "二叉树中序遍历", iso(-1 * DAY), 3.0, 2, 0, iso(-2 * DAY), 2.6),
+        card("f6", "c2", "堆排序的稳定性", iso(-1 * DAY), 3.5, 1, 0, iso(-1 * DAY), 1.8),
+      ];
+    })(),
+    notes: [
+      { id: "n1", courseId: "c1", documentId: null, parentId: null, title: "长笔记：泰勒公式", contentMd: longBody, contentJson: null, noteType: "note", tags: ["高数"], createdAt: now, updatedAt: now, deletedAt: null },
+      { id: "n2", courseId: "c1", documentId: null, parentId: null, title: "短笔记：导数定义", contentMd: "导数表示函数在某点的瞬时变化率。", contentJson: null, noteType: "note", tags: ["高数"], createdAt: now, updatedAt: now, deletedAt: null },
+    ],
+    documents: [{ id: "d1", courseId: "c1", title: "线代讲义", filePath: "/tmp/noteforge/library/linear.pdf", localAvailable: true, fileType: "pdf", pageCount: 12, createdAt: now, updatedAt: now, deletedAt: null }],
+    excerpts: [
+      { id: "e1", documentId: "d1", pageNumber: 9, excerptType: "text", contentText: "由复合映射的定义可知，线性变换是特殊的线性映射。后面还有更多说明。", imagePath: null, createdAt: now, updatedAt: now },
+    ],
+    deadlines: [
+      { id: "dl1", courseId: "c1", title: "第三章习题", dueDate: localDate(2), done: false, createdAt: now, updatedAt: now },
+      { id: "dl2", courseId: "c2", title: "课程设计", dueDate: localDate(-1), done: false, createdAt: now, updatedAt: now },
+    ],
+    revisions: [
+      { id: "r1", noteId: "n1", title: "长笔记：泰勒公式", contentMd: "## 泰勒公式\\n旧版正文：只写到一阶展开。", noteType: "note", tags: ["高数"], source: "update", createdAt: "2026-12-20T10:00:00.000Z" },
+    ],
+    harnessTasks: [
+      { id: "ht-done", courseId: "c1", title: "线代讲义 · 第 9 页", questionMd: "求矩阵的秩", sourceDocId: "d1", sourcePage: 9, capturePath: "C:/mock/clips/clip-1.png", status: "done", flashcardCount: 0, error: null, noteId: "n-h1", result: { noteId: "n-h1", noteTitle: "矩阵的秩：解答", cardsCreated: 2, cardIds: ["f-h1", "f-h2"], summary: "已整理" }, createdAt: "2026-12-27T09:00:00.000Z", updatedAt: "2026-12-27T09:01:00.000Z", completedAt: "2026-12-27T09:01:00.000Z" },
+      { id: "ht-pending", courseId: "c2", title: "整理 2 张闪卡", questionMd: "补全背面推导", sourceDocId: null, sourcePage: null, capturePath: null, status: "pending", flashcardCount: 2, error: null, noteId: null, result: null, createdAt: "2026-12-27T09:05:00.000Z", updatedAt: "2026-12-27T09:05:00.000Z", completedAt: null },
+    ],
+    recycled: [
+      { kind: "note", id: "n-old", title: "回收站里的旧笔记", subtitle: "高等数学", deletedAt: now },
+    ],
+    conflicts: [
+      {
+        id: "conf-1", entityType: "note", entityId: "n1", entityLabel: "待决冲突笔记",
+        fields: ["contentMd"],
+        localSnapshot: { title: "待决冲突笔记", contentMd: "本机版本内容" },
+        remoteSnapshot: { title: "待决冲突笔记", contentMd: "远端版本内容" },
+        localHlc: "00000000000000000001-0000000001-device-a",
+        remoteHlc: "00000000000000000002-0000000002-device-b",
+        localDevice: "device-a-123456", remoteDevice: "device-b-654321",
+        status: "open", createdAt: now, resolvedAt: null,
+      },
+    ],
+  };
+  window.__qaState = state;
+  const info = {
+    appVersion: "0.3.0", platform: "windows", arch: "x86_64", dbPath: "/tmp/noteforge.db",
+    sqliteVersion: "3.53.1", journalMode: "wal", walEnabled: true, foreignKeys: true,
+    schemaVersion: 5, migrationCount: 5, tableCount: 21, fts5Enabled: true,
+    courseCount: 1, noteCount: 2, dbSizeBytes: 131072,
+  };
+  window.__qaCalls = [];
+  window.__qaErrors = [];
+  window.addEventListener("error", (e) => window.__qaErrors.push(String(e.message || e.error)));
+  window.addEventListener("unhandledrejection", (e) => window.__qaErrors.push("unhandledrejection: " + String(e.reason)));
+  const invoke = async (cmd, args) => {
+    window.__qaCalls.push(cmd);
+    switch (cmd) {
+      case "get_system_info": return info;
+      case "list_courses": return state.courses;
+      case "list_notes": return state.notes.filter((n) => !n.deletedAt);
+      case "list_flashcards": {
+        const list = state.flashcards.filter((c) => !args?.courseId || c.courseId === args.courseId);
+        return args?.dueOnly ? list.filter((c) => !c.due || new Date(c.due).getTime() <= Date.now()) : list;
+      }
+      case "list_review_days": return state.reviewDays;
+      case "review_day_stats": return state.reviewDayStats;
+      case "review_flashcard": {
+        const c = state.flashcards.find((x) => x.id === args?.input?.id);
+        if (c) { c.reps += 1; c.state = 2; c.lastReview = new Date().toISOString(); c.due = new Date(Date.now() + 86400000).toISOString(); }
+        return c || null;
+      }
+      case "list_documents": return state.documents.filter((d) => !d.deletedAt).map((d) => ({ ...d, localAvailable: d.localAvailable !== false }));
+      case "search_notes": return [];
+      case "search_workspace": {
+        const q = String(args?.query || "");
+        return q.includes("泰勒")
+          ? [{ kind: "flashcard", id: "f1", title: "泰勒公式的展开点？", snippet: "在 x0 处展开", courseId: "c1", courseName: "高等数学", documentId: null, pageNumber: null, updatedAt: now }]
+          : [];
+      }
+      case "delete_note": { const n = state.notes.find((x) => x.id === args?.id); if (n) n.deletedAt = now; return null; }
+      case "restore_note": { const n = state.notes.find((x) => x.id === args?.id); if (n) n.deletedAt = null; return n; }
+      case "get_webdav_config": return { url: state.webdavUrl || "", username: state.webdavUser || "", hasPassword: false, syncAttachments: state.syncAttachments !== false };
+      case "save_webdav_config": {
+        state.webdavUrl = args?.url || "";
+        state.webdavUser = args?.username || "";
+        return { url: state.webdavUrl, username: state.webdavUser, hasPassword: Boolean(args?.password), syncAttachments: state.syncAttachments !== false };
+      }
+      case "set_webdav_sync_attachments": {
+        state.syncAttachments = Boolean(args?.enabled);
+        return { url: state.webdavUrl || "", username: state.webdavUser || "", hasPassword: false, syncAttachments: state.syncAttachments };
+      }
+      case "webdav_upload_document": {
+        const d = state.documents.find((x) => x.id === args?.documentId);
+        if (!d) throw new Error("文档不存在");
+        return { documentId: d.id, fileName: "book.pdf", bytes: 1024, message: "已上传「" + d.title + "」到云端（1.0 KB）" };
+      }
+      case "webdav_download_document": {
+        const d = state.documents.find((x) => x.id === args?.documentId);
+        if (!d) throw new Error("文档不存在");
+        d.localAvailable = true;
+        return { documentId: d.id, fileName: "book.pdf", bytes: 1024, message: "已从云端下载「" + d.title + "」（1.0 KB）" };
+      }
+      case "webdav_sync_now": return {
+        merge: { coursesInserted: 0, coursesUpdated: 0, notesInserted: 0, notesUpdated: 0, flashcardsInserted: 0, flashcardsUpdated: 0, reviewLogsInserted: 0, skippedOlder: 0, changedRows: 0 },
+        uploadedFiles: 0, downloadedFiles: 0, syncedAt: now, conflictsDetected: 0, peersSynced: 0, warnings: [], autoMergedFields: 0,
+        syncAttachments: state.syncAttachments !== false, skippedUploads: state.syncAttachments === false ? 1 : 0, skippedDownloads: 0,
+      };
+      case "get_lan_sync_info": return { running: state.lanRunning, port: 8765, urls: state.lanRunning ? ["http://192.168.1.20:8765"] : [], error: null, requirePairing: state.lanRunning, pairingCode: state.lanRunning ? "482913" : null };
+      case "start_lan_sync": state.lanRunning = true; return { running: true, port: 8765, urls: ["http://192.168.1.20:8765"], error: null, requirePairing: true, pairingCode: "482913" };
+      case "stop_lan_sync": state.lanRunning = false; return { running: false, port: 8765, urls: [], error: null, requirePairing: false, pairingCode: null };
+      case "list_backups": return state.backups.slice();
+      case "verify_backup": {
+        const b = state.backups.find((x) => x.fileName === args?.fileName);
+        if (!b) throw new Error("备份文件不存在");
+        if (String(b.fileName).includes("broken")) {
+          return { ok: false, fileName: b.fileName, kind: b.kind, checkedFiles: b.attachmentCount + 1, checkedBytes: b.bytes, schemaVersion: b.schemaVersion, problems: ["附件校验值不匹配：clips/clip-1.png"] };
+        }
+        return { ok: true, fileName: b.fileName, kind: b.kind, checkedFiles: b.attachmentCount + 1, checkedBytes: b.bytes, schemaVersion: b.schemaVersion, problems: [] };
+      }
+      case "prune_backups": {
+        const keepN = Math.max(1, Number(args?.keepN) || 3);
+        const dryRun = Boolean(args?.dryRun);
+        const ordered = state.backups.filter((b) => b.kind !== "premigrate").slice().sort((a, b) => b.fileName.localeCompare(a.fileName));
+        const keep = ordered.slice(0, keepN);
+        const removed = ordered.slice(keepN);
+        const freedOf = (b) => (b.kind === "bundle" ? 700000 : b.bytes);
+        const report = {
+          dryRun, keepN, kept: keep.length,
+          skippedPremigrate: state.backups.filter((b) => b.kind === "premigrate").length,
+          removed: removed.map((b) => ({ fileName: b.fileName, kind: b.kind, bytes: b.bytes, freedBytes: freedOf(b) })),
+          freedBytes: removed.reduce((sum, b) => sum + freedOf(b), 0),
+          problems: [],
+        };
+        if (!dryRun) {
+          const gone = new Set(removed.map((b) => b.fileName));
+          state.backups = state.backups.filter((b) => !gone.has(b.fileName));
+        }
+        return report;
+      }
+      case "list_ai_providers": return state.aiProviders;
+      case "list_ai_conversations": return [];
+      case "list_ai_messages": return [];
+      case "save_ai_provider": {
+        const input = args?.input || {};
+        const saved = {
+          id: input.id || "p1", name: input.name || "", providerType: input.providerType || "ollama",
+          baseUrl: input.baseUrl || "", model: input.model || "", hasApiKey: Boolean(input.apiKey),
+          apiKeyMasked: input.apiKey ? "••••" : "", isDefault: input.isDefault !== false,
+          createdAt: now, updatedAt: now,
+        };
+        state.aiProviders = [...state.aiProviders.filter((p) => p.id !== saved.id), saved];
+        return saved;
+      }
+      case "delete_ai_provider": { state.aiProviders = state.aiProviders.filter((p) => p.id !== args?.id); return null; }
+      case "list_note_revisions": return state.revisions;
+      case "restore_note_revision": return state.notes.find((n) => !n.deletedAt) || state.notes[0];
+      case "list_recycle_bin": return { retentionDays: 30, items: state.recycled };
+      case "restore_recycle_item": { state.recycled = state.recycled.filter((i) => !(i.id === args?.id && i.kind === args?.kind)); return null; }
+      case "purge_recycle_item": { state.recycled = state.recycled.filter((i) => !(i.id === args?.id && i.kind === args?.kind)); return null; }
+      case "empty_recycle_bin": { const n = state.recycled.length; state.recycled = []; return n; }
+      case "set_recycle_retention_days": return args?.days ?? 30;
+      case "export_workspace_obsidian": return { files: [], courseCount: 1, noteCount: 2 };
+      case "export_flashcards_anki_csv": return { content: "#separator:Comma\\n", cardCount: 0 };
+      case "get_sync_status": return {
+        deviceId: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", pendingChanges: 3, latestSeq: 12,
+        lastFeedSeq: 9, lastSyncAt: "2026-12-21T09:00:00.000Z", openConflicts: state.conflicts.length,
+        peers: [{ peerDeviceId: "peer-device-abcdef12", lastSeq: 5, lastHlc: "00000000000000000001-0000000001-peer", lastSyncedAt: "2026-12-21T09:00:00.000Z" }],
+      };
+      case "list_sync_conflicts": return state.conflicts;
+      case "resolve_sync_conflict": {
+        state.conflicts = state.conflicts.filter((c) => c.id !== args?.conflictId);
+        return { conflictId: args?.conflictId, status: args?.resolution ?? "local", copyNoteId: null, message: "已采用本机版本：待决冲突笔记" };
+      }
+      case "verify_sync_integrity": return {
+        integrityOk: true, ftsOk: true, attachmentsChecked: 1, attachmentsMissing: 0, attachmentsCorrupted: 0,
+        changesTotal: 12, conflictsOpen: state.conflicts.length, detail: "数据库、全文索引与附件校验均通过",
+      };
+      case "rebuild_search_index": return 2;
+      case "read_clip_image": return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==";
+      case "read_document_bytes": return new Uint8Array(0);
+      case "list_deadlines": {
+        let list = state.deadlines.filter((d) => !args?.courseId || d.courseId === args.courseId);
+        if (!args?.includeDone) list = list.filter((d) => !d.done);
+        return list.slice().sort((a, b) => (a.done === b.done ? a.dueDate.localeCompare(b.dueDate) : (a.done ? 1 : -1)));
+      }
+      case "create_deadline": {
+        const input = args?.input || {};
+        const item = { id: "dl-" + (state.deadlines.length + 1), courseId: input.courseId || null, title: input.title || "", dueDate: input.dueDate || "", done: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+        state.deadlines.push(item);
+        return item;
+      }
+      case "update_deadline": {
+        const input = args?.input || {};
+        const item = state.deadlines.find((d) => d.id === input.id);
+        if (!item) return null;
+        if (typeof input.title === "string") item.title = input.title;
+        if (typeof input.dueDate === "string") item.dueDate = input.dueDate;
+        if (typeof input.done === "boolean") item.done = input.done;
+        item.updatedAt = new Date().toISOString();
+        return item;
+      }
+      case "delete_deadline": { state.deadlines = state.deadlines.filter((d) => d.id !== args?.id); return null; }
+      case "create_note": {
+        const input = args?.input || {};
+        const note = { id: "n-" + (state.notes.length + 1), courseId: input.courseId || "c1", documentId: input.documentId || null, parentId: input.parentId || null, title: input.title || "未命名笔记", contentMd: input.contentMd || "", contentJson: null, noteType: input.noteType || "note", tags: input.tags || [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null };
+        state.notes.push(note);
+        return note;
+      }
+      case "create_flashcard": {
+        const input = args?.input || {};
+        const card = { id: "f-" + (state.flashcards.length + 1), courseId: input.courseId || "c1", noteId: input.noteId || null, excerptId: input.excerptId || null, frontMd: input.frontMd || "", backMd: input.backMd || "", sourceType: input.sourceType || "manual", tags: input.tags || [], state: 0, due: new Date().toISOString(), stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+        state.flashcards.push(card);
+        return card;
+      }
+      case "list_excerpts": return state.excerpts.filter((e) => e.documentId === args?.documentId);
+      case "list_harness_tasks": return state.harnessTasks;
+      case "harness_mcp_info": return {
+        mcpExe: "C:/mock/noteforge-mcp.exe", mcpExeExists: true, dataDir: "C:/mock/data", dbPath: "C:/mock/data/noteforge.db",
+        tools: ["list_bookshelf", "get_pending_study_tasks", "claim_study_task", "render_pdf_page", "save_markdown_note", "create_flashcards", "complete_study_task", "fail_study_task"],
+        workbuddyConfig: JSON.stringify({ mcpServers: { noteforge: { type: "stdio", command: "C:/mock/noteforge-mcp.exe", args: [], env: { NOTEFORGE_DATA_DIR: "C:/mock/data" } } } }, null, 2),
+        dshConfig: "- insert:\\n    - id: mcp-noteforge\\n      name: dsh-mcp-client",
+        promptExample: "请用 noteforge 的 MCP 工具查看待整理任务",
+      };
+      case "get_harness_mcp_http_status": {
+        const running = Boolean(state.mcpHttpRunning);
+        return {
+          supported: true, running, bind: running ? "127.0.0.1" : "", port: state.mcpHttpPort || 8766, allowLan: false,
+          url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123",
+          portSetting: state.mcpHttpPort || 8766,
+        };
+      }
+      case "start_harness_mcp_http_server": {
+        state.mcpHttpRunning = true;
+        if (args?.port) state.mcpHttpPort = args.port;
+        return { supported: true, running: true, bind: args?.allowLan ? "0.0.0.0" : "127.0.0.1", port: state.mcpHttpPort || 8766, allowLan: Boolean(args?.allowLan), url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123", portSetting: state.mcpHttpPort || 8766 };
+      }
+      case "stop_harness_mcp_http_server": {
+        state.mcpHttpRunning = false;
+        return { supported: true, running: false, bind: "", port: state.mcpHttpPort || 8766, allowLan: false, url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123", portSetting: state.mcpHttpPort || 8766 };
+      }
+      case "run_harness_mcp_self_test": {
+        return {
+          ok: true, mcpExe: "C:/mock/noteforge-mcp.exe", mcpExeExists: true, stdioOk: true, latencyMs: 42,
+          serverName: "noteforge", protocolVersion: "2024-11-05", toolCount: 8,
+          toolNames: ["list_bookshelf", "get_pending_study_tasks", "claim_study_task", "render_pdf_page", "save_markdown_note", "create_flashcards", "complete_study_task", "fail_study_task"],
+          bookshelfCount: 2, httpChecked: Boolean(state.mcpHttpRunning), httpOk: Boolean(state.mcpHttpRunning), httpDetail: state.mcpHttpRunning ? "ok" : "not running", error: null,
+        };
+      }
+      case "create_harness_task": {
+        const input = args?.input || {};
+        const task = { id: "ht-" + (state.harnessTasks.length + 1), courseId: input.courseId || "c1", title: input.title || "新任务", questionMd: input.questionMd || "", sourceDocId: input.sourceDocId || null, sourcePage: input.sourcePage ?? null, capturePath: input.capturePath || null, status: "pending", flashcardCount: (input.flashcardIds || []).length, error: null, noteId: null, result: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: null };
+        state.harnessTasks.unshift(task);
+        return task;
+      }
+      case "cancel_harness_task": {
+        const task = state.harnessTasks.find((t) => t.id === args?.id);
+        if (task) task.status = "canceled";
+        return task || null;
+      }
+      case "delete_harness_task": {
+        state.harnessTasks = state.harnessTasks.filter((t) => t.id !== args?.id);
+        return null;
+      }
+      case "plugin:event|listen": return 1;
+      case "plugin:event|unlisten": return null;
+      default: return null;
+    }
+  };
+  let callbackId = 1;
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  window.__TAURI_INTERNALS__ = {
+    invoke,
+    transformCallback: () => callbackId++,
+    unregisterCallback: () => {},
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+  };
+})();
+`;
+
+const failures = [];
+const results = [];
+
+function check(name, condition, detail = "") {
+  if (condition) {
+    results.push({ name, ok: true });
+    console.log(`  PASS  ${name}`);
+  } else {
+    failures.push({ name, detail });
+    results.push({ name, ok: false, detail });
+    console.log(`  FAIL  ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+async function run() {
+  if (!fs.existsSync(path.join(DIST, "index.html"))) {
+    throw new Error("dist/index.html not found — run `npm run build` first.");
+  }
+  const browserPath = findBrowser();
+  const { server, url } = await startStaticServer();
+  const debugPort = await freePort();
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "nf-qa-"));
+  const browser = spawn(
+    browserPath,
+    [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--hide-scrollbars",
+      "--mute-audio",
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${profileDir}`,
+      "about:blank",
+    ],
+    { stdio: "ignore" },
+  );
+
+  let cdp;
+  try {
+    await waitForHttp(`http://127.0.0.1:${debugPort}/json/version`);
+    const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+    const pageTarget = targets.find((t) => t.type === "page");
+    if (!pageTarget) throw new Error("No page target in headless browser");
+    cdp = await connectCdp(pageTarget.webSocketDebuggerUrl);
+
+    const evaluate = async (expression) => {
+      const res = await cdp.send("Runtime.evaluate", {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      if (res.exceptionDetails) {
+        throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
+      }
+      return res.result?.value;
+    };
+    const waitFor = async (expression, label, timeoutMs = 6000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (await evaluate(`Boolean(${expression})`)) return;
+        await sleep(80);
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: MOCK_BACKEND });
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: VIEWPORT.width,
+      height: VIEWPORT.height,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await cdp.send("Page.navigate", { url });
+    await waitFor(
+      `document.body && document.body.innerText.includes("长笔记：泰勒公式")`,
+      "notes list to render",
+    );
+
+    // 1. Boot renders the seeded notes and the emulated tablet reports coarse pointer.
+    const boot = await evaluate(`({
+      coarse: matchMedia("(pointer: coarse)").matches,
+      hasLong: document.body.innerText.includes("长笔记：泰勒公式"),
+      hasShort: document.body.innerText.includes("短笔记：导数定义"),
+      errors: window.__qaErrors.slice(),
+      called: Array.from(new Set(window.__qaCalls)),
+    })`);
+    check("1. 启动加载笔记列表且无运行时报错", boot.hasLong && boot.hasShort && boot.errors.length === 0 && boot.coarse, JSON.stringify(boot));
+
+    // 1b. P1-2（第③条）: 首页「今日」反馈条 — 今天到期 / 今日已复习 / 连续天数 /
+    // 最弱课程，纯前端聚合 FSRS 字段；点按钮直达沉浸复习，评一张后回首页数字即时更新。
+    await waitFor(`document.querySelector('[data-testid="today-due"]')`, "today bar");
+    const todayBar = await evaluate(`(() => {
+      const bar = document.querySelector('[data-testid="today-bar"]');
+      const text = (id) => (bar?.querySelector('[data-testid="' + id + '"]')?.innerText || "").replace(/\\s+/g, " ").trim();
+      return {
+        due: text("today-due"),
+        reviewed: text("today-reviewed"),
+        streak: text("today-streak"),
+        weakest: text("today-weakest"),
+        cta: (bar?.querySelector('[data-testid="today-start-review"]')?.innerText || "").replace(/\\s+/g, " ").trim(),
+        goal: text("today-goal"),
+        progress: Number(bar?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow") ?? -1),
+      };
+    })()`);
+    check(
+      "1b-1. 首页「今日」条：今天到期 5 张 · 今日已复习 1 张 · 连续 3 天 · 高等数学最弱，按钮直达复习",
+      todayBar.due.includes("今天到期 5 张") && todayBar.reviewed.includes("今日已复习 1 张")
+        && todayBar.streak.includes("连续 3 天") && todayBar.weakest.includes("高等数学 最弱")
+        && todayBar.cta.includes("复习今日 5 张")
+        && todayBar.goal.includes("今日计划 6 张") && todayBar.goal.includes("已完成 1 张")
+        && todayBar.progress === 17,
+      JSON.stringify(todayBar),
+    );
+    await waitFor(`document.querySelector('[data-testid="today-heatmap"]')`, "today heatmap");
+    const heat = await evaluate(`(() => {
+      const el = document.querySelector('[data-testid="today-heatmap"]');
+      return { text: (el?.innerText || "").replace(/\\s+/g, " ").trim(), cells: el ? el.querySelectorAll('[role="img"] > span').length : 0 };
+    })()`);
+    check(
+      "1b-4. 今日条「近 4 周」热力图：28 格 + 汇总（28 天复习 14 张 · 良好率 71%）",
+      heat.cells === 28 && heat.text.includes("28 天复习 14 张") && heat.text.includes("良好率 71%"),
+      JSON.stringify(heat),
+    );
+    await evaluate(`document.querySelector('[data-testid="today-start-review"]')?.click()`);
+    await waitFor(`document.querySelector('[aria-label="沉浸复习"]')`, "immersive review from today bar");
+    const immersive = await evaluate(`(() => {
+      const dlg = document.querySelector('[aria-label="沉浸复习"]');
+      return { text: (dlg?.innerText || "").replace(/\\s+/g, " ").slice(0, 90), hasFive: /第 1 \\/ 5 张/.test(dlg?.innerText || "") };
+    })()`);
+    check(
+      "1b-2. 点「复习今日 5 张」切到闪卡页并直接进入沉浸复习队列（第 1 / 5 张）",
+      immersive.hasFive,
+      JSON.stringify(immersive),
+    );
+    // 显示答案 → 评「良好」→ 退出沉浸复习 → 回笔记首页，今日条应即时更新。
+    await evaluate(`(() => { const b = [...document.querySelectorAll('[aria-label="沉浸复习"] button')].find((x) => x.innerText.includes("显示答案")); b?.click(); })()`);
+    await sleep(180);
+    await evaluate(`(() => { const b = [...document.querySelectorAll('[aria-label="沉浸复习"] button')].find((x) => x.innerText.includes("良好")); b?.click(); })()`);
+    await sleep(400);
+    await evaluate(`(() => { const b = [...document.querySelectorAll('[aria-label="沉浸复习"] button')].find((x) => x.innerText.includes("退出沉浸复习")); b?.click(); })()`);
+    await sleep(250);
+    await evaluate(`(() => { const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="today-bar"]')`, "today bar after review");
+    await waitFor(`document.querySelector("#note-card-n1")`, "notes list after returning home");
+    await sleep(450);
+    const todayAfter = await evaluate(`(() => {
+      const bar = document.querySelector('[data-testid="today-bar"]');
+      const text = (id) => (bar?.querySelector('[data-testid="' + id + '"]')?.innerText || "").replace(/\\s+/g, " ").trim();
+      return {
+        due: text("today-due"),
+        reviewed: text("today-reviewed"),
+        cta: (bar?.querySelector('[data-testid="today-start-review"]')?.innerText || "").replace(/\\s+/g, " ").trim(),
+        goal: text("today-goal"),
+        progress: Number(bar?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow") ?? -1),
+      };
+    })()`);
+    check(
+      "1b-3. 复习 1 张后回首页：今日已复习 2 张、今天到期 4 张，计划 6 张进度 33%（不再提前 100%）",
+      todayAfter.reviewed.includes("今日已复习 2 张") && todayAfter.due.includes("今天到期 4 张") && todayAfter.cta.includes("复习今日 4 张")
+        && todayAfter.goal.includes("今日计划 6 张") && todayAfter.goal.includes("已完成 2 张")
+        && todayAfter.progress === 33,
+      JSON.stringify(todayAfter),
+    );
+
+    // 2. NF-019: "展开全文" only appears for the note whose preview truly overflows.
+    const expandBefore = await evaluate(`(() => {
+      const btns = [...document.querySelectorAll("button")].filter((b) => b.textContent.trim() === "展开全文");
+      const shortCard = document.querySelector("#note-card-n2");
+      const longCard = document.querySelector("#note-card-n1");
+      return {
+        count: btns.length,
+        longHasButton: longCard ? longCard.innerText.includes("展开全文") : null,
+        shortHasButton: shortCard ? shortCard.innerText.includes("展开全文") : null,
+      };
+    })()`);
+    check(
+      "2a. 展开全文仅出现在真正溢出的长笔记（1/2）",
+      expandBefore.count === 1 && expandBefore.shortHasButton === false && expandBefore.longHasButton === true,
+      JSON.stringify(expandBefore),
+    );
+    const expanded = await evaluate(`(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "展开全文");
+      if (!btn) return { ok: false, reason: "button missing" };
+      btn.click();
+      return { ok: true };
+    })()`);
+    await sleep(120);
+    const expandAfter = await evaluate(`(() => {
+      const collapse = [...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "收起全文");
+      const card = document.querySelector("#note-card-n1");
+      const full = card ? card.innerText.includes("易错点：把等价无穷小替换") : false;
+      return { collapse, full };
+    })()`);
+    check("2b. 点击展开后显示全文并提供收起全文", expanded.ok && expandAfter.collapse && expandAfter.full, JSON.stringify({ expanded, expandAfter }));
+
+    // 2b2. PC 截图记笔记插入的 noteforge-clip:// 图片在 Markdown 中可正常加载。
+    await waitFor(`document.querySelector('#note-card-n1 img[alt="插图"]')`, "clip image in expanded note", 4000);
+    const clipRender = await evaluate(`(() => {
+      const img = document.querySelector('#note-card-n1 img[alt="插图"]');
+      return { hasImg: Boolean(img), loaded: Boolean(img && img.complete && img.naturalWidth > 0), called: window.__qaCalls.includes("read_clip_image") };
+    })()`);
+    check("2b2. 截图记笔记的图片在 Markdown 笔记中渲染", clipRender.hasImg && clipRender.loaded && clipRender.called, JSON.stringify(clipRender));
+
+    // 2c. v0.2.0: version history opens from the note card, shows a diff and asks to confirm restore.
+    await evaluate(`(() => {
+      const btn = document.querySelector('[aria-label="版本历史 长笔记：泰勒公式"]');
+      btn?.click();
+    })()`);
+    await waitFor(`document.querySelector('[role="dialog"][aria-label="版本历史 长笔记：泰勒公式"]')`, "history modal");
+    await sleep(150);
+    const historyUi = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-label="版本历史 长笔记：泰勒公式"]');
+      const text = dialog ? dialog.innerText : "";
+      const hasOldLine = text.includes("旧版正文");
+      const diffAdded = [...dialog.querySelectorAll("pre div")].some((el) => el.textContent.includes("旧版正文") && el.textContent.trim().startsWith("+"));
+      const restoreBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent.trim() === "恢复此版本");
+      restoreBtn?.click();
+      return { hasOldLine, diffAdded, hadRestoreBtn: Boolean(restoreBtn) };
+    })()`);
+    await sleep(100);
+    const historyConfirm = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-label="版本历史 长笔记：泰勒公式"]');
+      const confirmBtn = dialog ? [...dialog.querySelectorAll("button")].find((b) => b.textContent.includes("确认恢复")) : null;
+      const closeBtn = dialog ? [...dialog.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "关闭版本历史") : null;
+      const hasConfirm = Boolean(confirmBtn);
+      closeBtn?.click();
+      return { hasConfirm };
+    })()`);
+    await sleep(120);
+    check(
+      "2c. 版本历史弹窗：展示与当前版本的差异，恢复需二次确认",
+      historyUi.hasOldLine && historyUi.diffAdded && historyUi.hadRestoreBtn && historyConfirm.hasConfirm,
+      JSON.stringify({ historyUi, historyConfirm }),
+    );
+
+    // 3. NF-023 + P0-2: entry renamed to 设置, modal title is 设置, grouped into
+    // 4 tabs (同步 / 备份与导出 / 数据与回收站 / 诊断); diagnostics button is
+    // visible on its group's first screen, outside any <details>.
+    await evaluate(`(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置"));
+      btn?.click();
+    })()`);
+    await waitFor(`document.querySelector('[role="dialog"][aria-modal="true"]')`, "tools modal");
+    const settingsUi = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const entry = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置"));
+      const h2 = dialog?.querySelector("h2")?.textContent.trim() || "";
+      const labels = ["sync", "backup", "data", "preferences", "diagnostics"].map((id) => dialog?.querySelector('[data-testid="settings-tab-' + id + '"] span')?.textContent.trim() || "");
+      const visiblePanels = [...(dialog?.querySelectorAll('[role="tabpanel"]') || [])].filter((p) => p.getBoundingClientRect().height > 0).map((p) => p.id);
+      const bodyText = dialog?.innerText || "";
+      return {
+        h2,
+        entryText: entry ? entry.innerText.trim() : "",
+        entryAria: entry ? entry.getAttribute("aria-label") : "",
+        labels,
+        visiblePanels,
+        hasOldTitle: bodyText.includes("数据同步、备份与存储诊断"),
+        hasOldEntry: bodyText.includes("备份与迁移"),
+      };
+    })()`);
+    check(
+      "3a-1. 入口与弹窗都叫「设置」，按 同步 / 备份与导出 / 数据与回收站 / 偏好 / 诊断 五个分组展示，同时只显示一组",
+      settingsUi.h2 === "设置" && settingsUi.entryText === "设置" && settingsUi.entryAria === "设置"
+        && JSON.stringify(settingsUi.labels) === JSON.stringify(["同步", "备份与导出", "数据与回收站", "偏好", "诊断"])
+        && settingsUi.visiblePanels.length === 1 && settingsUi.visiblePanels[0] === "settings-panel-sync"
+        && !settingsUi.hasOldTitle && !settingsUi.hasOldEntry,
+      JSON.stringify(settingsUi),
+    );
+
+    const firstScreen = {};
+    const groups = [
+      ["sync", "sync", '[data-testid="lan-start-button"]'],
+      ["backup", "backup", null],
+      ["data", "data", null],
+      ["preferences", "preferences", null],
+      ["diagnostics", "diagnostics", null],
+    ];
+    for (const [id] of groups) {
+      await evaluate(`document.querySelector('[data-testid="settings-tab-${id}"]')?.click()`);
+      await sleep(150);
+      firstScreen[id] = await evaluate(`(() => {
+        const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+        const panel = dialog?.querySelector('#settings-panel-${id}');
+        if (!panel) return { visible: false, reason: "missing panel" };
+        const pr = panel.getBoundingClientRect();
+        let target = null;
+        if ("${id}" === "sync") target = panel.querySelector('[data-testid="lan-start-button"]');
+        else if ("${id}" === "backup") target = [...panel.querySelectorAll("button")].find((b) => b.textContent.trim() === "完整备份");
+        else if ("${id}" === "data") target = [...panel.querySelectorAll("li")].find((li) => li.innerText.includes("回收站里的旧笔记"));
+        else if ("${id}" === "preferences") target = panel.querySelector('[data-testid="theme-mode-light"]');
+        else target = [...panel.querySelectorAll("button")].find((b) => b.textContent.trim() === "复制诊断信息");
+        if (!target) return { visible: false, reason: "missing target" };
+        const r = target.getBoundingClientRect();
+        return { visible: r.height > 0 && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1, top: Math.round(r.top), bottom: Math.round(r.bottom), panelBottom: Math.round(pr.bottom) };
+      })()`);
+    }
+    check(
+      "3a-2. 五个分组首屏都能直接看到主操作（开启同步 / 完整备份 / 回收站条目 / 主题选项 / 复制诊断信息），无需滚动",
+      Object.values(firstScreen).every((item) => item.visible),
+      JSON.stringify(firstScreen),
+    );
+
+    const usagePanel = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const panel = dialog?.querySelector('#settings-panel-diagnostics');
+      const card = panel?.querySelector('[data-testid="usage-counters"]');
+      return { exists: Boolean(card), text: card ? card.innerText.replace(/\\s+/g, " ").trim().slice(0, 120) : "" };
+    })()`);
+    check(
+      "3a-2b. 诊断分组内有「本地使用计数」卡片（只存本机、可清空）",
+      usagePanel.exists && /本地使用计数/.test(usagePanel.text),
+      JSON.stringify(usagePanel),
+    );
+
+    const modalInfo = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const overlay = dialog;
+      const h2 = dialog.querySelector("h2");
+      const sub = h2 && h2.parentElement ? h2.parentElement.querySelector("p")?.textContent || "" : "";
+      const copyBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent.trim() === "复制诊断信息");
+      const visible = copyBtn ? copyBtn.getBoundingClientRect().height > 0 && getComputedStyle(copyBtn).visibility !== "hidden" : false;
+      const insideDetails = copyBtn ? Boolean(copyBtn.closest("details")) : null;
+      copyBtn?.click();
+      return { sub, visible, insideDetails, overlayZ: getComputedStyle(overlay).zIndex };
+    })()`);
+    await sleep(350);
+    const diagFeedback = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      return dialog ? /已复制诊断信息|复制失败/.test(dialog.innerText) : false;
+    })()`);
+    check(
+      "3. 诊断信息：副标题白话、入口常驻可见、点击后就地反馈",
+      !/SQLite|Schema|WAL|sqlite/i.test(modalInfo.sub) && modalInfo.visible && modalInfo.insideDetails === false && diagFeedback,
+      JSON.stringify({ ...modalInfo, diagFeedback }),
+    );
+
+    // 3b. P0: LAN sync is off by default, shows a risk notice before starting,
+    // requires the pairing code while running, and can be stopped again.
+    await evaluate(`document.querySelector('[data-testid="settings-tab-sync"]')?.click()`);
+    await sleep(150);
+    const lanDefault = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const chip = dialog?.querySelector('[data-testid="lan-status-chip"]');
+      const startBtn = dialog?.querySelector('[data-testid="lan-start-button"]');
+      return {
+        chip: chip ? chip.textContent.trim() : "",
+        hasStart: Boolean(startBtn),
+        riskVisibleBefore: Boolean(dialog?.querySelector('[data-testid="lan-risk-notice"]')),
+      };
+    })()`);
+    check(
+      "3b-1. 局域网同步默认关闭，不自动监听端口",
+      lanDefault.chip.includes("已关闭") && lanDefault.hasStart && !lanDefault.riskVisibleBefore,
+      JSON.stringify(lanDefault),
+    );
+    await evaluate(`document.querySelector('[data-testid="lan-start-button"]')?.click()`);
+    await sleep(120);
+    const lanRisk = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const notice = dialog?.querySelector('[data-testid="lan-risk-notice"]');
+      return {
+        riskVisible: Boolean(notice),
+        mentionsWifi: /同一 Wi-Fi|同一网段/.test(notice?.textContent || ""),
+        mentionsCode: /配对码/.test(notice?.textContent || ""),
+        mentionsPlainHttp: /明文/.test(notice?.textContent || ""),
+        startedBeforeConfirm: window.__qaCalls.includes("start_lan_sync"),
+      };
+    })()`);
+    check(
+      "3b-2. 开启前先展示风险提示（同网段 / 配对码 / 明文），确认前不启动服务",
+      lanRisk.riskVisible && lanRisk.mentionsWifi && lanRisk.mentionsCode && lanRisk.mentionsPlainHttp && !lanRisk.startedBeforeConfirm,
+      JSON.stringify(lanRisk),
+    );
+    await evaluate(`document.querySelector('[data-testid="lan-confirm-start-button"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="lan-pairing-code"]')`, "lan pairing code");
+    const lanRunning = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const chip = dialog?.querySelector('[data-testid="lan-status-chip"]');
+      const code = dialog?.querySelector('[data-testid="lan-pairing-code"]');
+      return {
+        chip: chip ? chip.textContent.trim() : "",
+        code: code ? code.textContent.trim() : "",
+        hasStop: Boolean(dialog?.querySelector('[data-testid="lan-stop-button"]')),
+        hasCopyUrl: Boolean(dialog?.querySelector('[data-testid="lan-copy-url"]')),
+        hasCopyCode: Boolean(dialog?.querySelector('[data-testid="lan-copy-code"]')),
+        riskGone: !dialog?.querySelector('[data-testid="lan-risk-notice"]'),
+      };
+    })()`);
+    check(
+      "3b-3. 确认后显示「已开启 · 仅限同一 Wi-Fi · 需配对码」、6 位配对码、复制按钮与停止按钮",
+      lanRunning.chip.includes("需配对码") && lanRunning.chip.includes("已开启") && /^\d{6}$/.test(lanRunning.code) && lanRunning.hasStop && lanRunning.hasCopyUrl && lanRunning.hasCopyCode && lanRunning.riskGone,
+      JSON.stringify(lanRunning),
+    );
+    await evaluate(`document.querySelector('[data-testid="lan-stop-button"]')?.click()`);
+    await waitFor(
+      `document.querySelector('[data-testid="lan-start-button"]')`,
+      "lan stopped state",
+    );
+    const lanStopped = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const chip = dialog?.querySelector('[data-testid="lan-status-chip"]');
+      return {
+        chip: chip ? chip.textContent.trim() : "",
+        stopCalled: window.__qaCalls.includes("stop_lan_sync"),
+        codeGone: !dialog?.querySelector('[data-testid="lan-pairing-code"]'),
+      };
+    })()`);
+    check(
+      "3b-4. 停止服务后回到已关闭状态，配对码不再显示",
+      lanStopped.chip.includes("已关闭") && lanStopped.stopCalled && lanStopped.codeGone,
+      JSON.stringify(lanStopped),
+    );
+
+    // 4. NF-024: on coarse pointers no visible text is rendered below 12px.
+    const smallText = await evaluate(`(() => {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      const small = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        const text = (node.textContent || "").trim();
+        if (!text) continue;
+        const el = node.parentElement;
+        if (!el) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) continue;
+        if (el.closest('[aria-hidden="true"]')) continue;
+        const fs = parseFloat(cs.fontSize);
+        if (fs < 11.95) small.push({ text: text.slice(0, 18), fs, cls: typeof el.className === "string" ? el.className.slice(0, 60) : "" });
+      }
+      return { count: small.length, sample: small.slice(0, 6) };
+    })()`);
+    check("4. 粗指针 768 视口无小于 12px 的可见文字", smallText.count === 0, JSON.stringify(smallText));
+
+    // 4a (NF-020 / review core assertion): on coarse 768 pointers every visible
+    // enabled button is >= 44x44 and form controls are >= 44px tall.
+    const touchTargets = await evaluate(`(() => {
+      const isVisible = (el) => {
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden") return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        if (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth) return false;
+        return true;
+      };
+      const small = [];
+      for (const el of document.querySelectorAll("button, select, textarea, input:not([type=checkbox]):not([type=radio]):not([type=range])")) {
+        if (!isVisible(el) || el.disabled) continue;
+        const r = el.getBoundingClientRect();
+        const isButton = el.tagName === "BUTTON";
+        const w = Math.round(r.width), h = Math.round(r.height);
+        if (h < 43.5 || (isButton && w < 43.5)) {
+          small.push({ tag: el.tagName, text: (el.getAttribute("aria-label") || el.textContent || el.getAttribute("placeholder") || "").trim().slice(0, 16), w, h });
+        }
+      }
+      return { count: small.length, sample: small.slice(0, 8) };
+    })()`);
+    check(
+      "4a. 768 粗指针：可见可点按钮宽高 ≥44px，输入/下拉高 ≥44px",
+      touchTargets.count === 0,
+      JSON.stringify(touchTargets),
+    );
+
+    // 4c (review core assertion): the settings modal closes on Escape and neither
+    // the modal nor the notes home introduces horizontal overflow at 768.
+    const beforeEsc = await evaluate(`({
+      hasModal: Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+    })`);
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await sleep(150);
+    const afterEsc = await evaluate(`({
+      modalGone: !document.querySelector('[role="dialog"][aria-modal="true"]'),
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      bodyOverflow: document.body.scrollWidth - window.innerWidth,
+    })`);
+    check(
+      "4c. 设置弹窗可按 Esc 关闭；768 首页与弹窗均无横向溢出",
+      beforeEsc.hasModal && beforeEsc.overflow <= 1 && afterEsc.modalGone && afterEsc.overflow <= 1 && afterEsc.bodyOverflow <= 1,
+      JSON.stringify({ beforeEsc, afterEsc }),
+    );
+
+    // 5. NF-026: while a modal is open, the toast sits below the modal backdrop.
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await sleep(120);
+    await evaluate(`(() => {
+      const del = document.querySelector('[aria-label="删除笔记 短笔记：导数定义"]');
+      del?.click();
+    })()`);
+    await waitFor(
+      `[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "确认删除")`,
+      "delete confirm",
+    );
+    await evaluate(`(() => {
+      const confirmBtn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "确认删除");
+      confirmBtn?.click();
+    })()`);
+    await waitFor(
+      `[...document.querySelectorAll('[role="status"]')].some((el) => el.textContent.includes("已删除笔记"))`,
+      "delete toast",
+    );
+    await evaluate(`(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置"));
+      btn?.click();
+    })()`);
+    await waitFor(`document.querySelector('[role="dialog"][aria-modal="true"]')`, "tools modal after delete");
+    const zOrder = await evaluate(`(() => {
+      const toast = [...document.querySelectorAll('[role="status"]')].find((el) => el.textContent.includes("已删除笔记"));
+      const fixedToast = toast ? toast.closest(".fixed") : null;
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      return {
+        toastZ: fixedToast ? Number(getComputedStyle(fixedToast).zIndex) : null,
+        modalZ: dialog ? Number(getComputedStyle(dialog).zIndex) : null,
+      };
+    })()`);
+    check(
+      "5. 弹窗打开时 Toast 层级低于弹窗遮罩（不压住弹窗内容）",
+      zOrder.toastZ !== null && zOrder.modalZ !== null && zOrder.toastZ < zOrder.modalZ,
+      JSON.stringify(zOrder),
+    );
+    // 5b. v0.2.0 + P0-2: 备份与导出 group hosts open-format import/export;
+    // 数据与回收站 group hosts the recycle bin and restores single items in place.
+    await evaluate(`document.querySelector('[data-testid="settings-tab-backup"]')?.click()`);
+    await sleep(200);
+    const backupUi = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const panel = dialog?.querySelector("#settings-panel-backup");
+      const text = panel ? panel.innerText : "";
+      return {
+        hasBackupActions: text.includes("完整备份") && text.includes("导出 Markdown"),
+        hasTransfer: text.includes("开放格式导入 / 导出"),
+        hasRecycleInBackup: text.includes("回收站里的旧笔记"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="settings-tab-data"]')?.click()`);
+    await sleep(200);
+    const transferUi = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const panel = dialog?.querySelector("#settings-panel-data");
+      const text = panel ? panel.innerText : "";
+      const hasRecycleSection = text.includes("回收站");
+      const hasRecycleItem = text.includes("回收站里的旧笔记");
+      const restoreBtn = panel
+        ? [...panel.querySelectorAll("li")].find((li) => li.innerText.includes("回收站里的旧笔记"))?.querySelector("button")
+        : null;
+      restoreBtn?.click();
+      return { hasRecycleSection, hasRecycleItem, clickedRestore: Boolean(restoreBtn) };
+    })()`);
+    await sleep(350);
+    const recycleAfter = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const text = dialog ? dialog.innerText : "";
+      const restoredNotice = text.includes("已恢复") && text.includes("回收站里的旧笔记");
+      const remainingItems = [...dialog.querySelectorAll("li")].filter((li) => li.innerText.includes("回收站里的旧笔记")).length;
+      return { restoredNotice, itemGone: remainingItems === 0 };
+    })()`);
+    check(
+      "5b. 备份与导出组含完整备份/开放格式，数据与回收站组可单项恢复并即时刷新（互不串组）",
+      backupUi.hasBackupActions && backupUi.hasTransfer && !backupUi.hasRecycleInBackup
+        && transferUi.hasRecycleSection && transferUi.hasRecycleItem && transferUi.clickedRestore
+        && recycleAfter.restoredNotice && recycleAfter.itemGone,
+      JSON.stringify({ backupUi, transferUi, recycleAfter }),
+    );
+    // 5b-2. v0.4.7 加固存档：备份列表显示截图/手写分类，可单项校验，可预览并清理旧备份。
+    await evaluate(`document.querySelector('[data-testid="settings-tab-backup"]')?.click()`);
+    await sleep(200);
+    await evaluate(`(() => {
+      const panel = document.querySelector("#settings-panel-backup");
+      const btn = [...(panel?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "恢复完整备份");
+      btn?.click();
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="backup-list"]')`, "backup list");
+    const backupListUi = await evaluate(`(() => {
+      const list = document.querySelector('[data-testid="backup-list"]');
+      const text = list ? list.innerText : "";
+      return {
+        rows: list ? list.querySelectorAll("li").length : 0,
+        hasClipInk: text.includes("含 25 个附件（附件 19 · 截图 2 · 手写 4）"),
+        hasLegacy: text.includes("旧版仅数据库"),
+        hasPremigrate: text.includes("迁移前快照"),
+        hasVerifyBtn: Boolean(document.querySelector('[data-testid="backup-verify-noteforge-backup-2026-12-26T10-00-00-000Z"]')),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="backup-verify-noteforge-backup-2026-12-26T10-00-00-000Z"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="backup-verify-result-noteforge-backup-2026-12-26T10-00-00-000Z"]')?.innerText.includes("校验通过")`, "verify result");
+    const verifyUi = await evaluate(`(() => {
+      const el = document.querySelector('[data-testid="backup-verify-result-noteforge-backup-2026-12-26T10-00-00-000Z"]');
+      const toast = document.body.innerText;
+      return { result: el ? el.innerText : "", hasToast: toast.includes("备份校验通过") };
+    })()`);
+    await evaluate(`(() => {
+      const select = document.querySelector('[data-testid="backup-keep-n"]');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, "2");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await sleep(100);
+    await evaluate(`document.querySelector('[data-testid="backup-prune-button"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="backup-prune-preview"]')`, "prune preview");
+    const prunePreviewUi = await evaluate(`(() => {
+      const box = document.querySelector('[data-testid="backup-prune-preview"]');
+      const text = box ? box.innerText : "";
+      return {
+        text,
+        hasConfirm: Boolean(document.querySelector('[data-testid="backup-prune-confirm"]')),
+        rowsBefore: document.querySelectorAll('[data-testid="backup-list"] li').length,
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="backup-prune-cancel"]')?.click()`);
+    await sleep(100);
+    const pruneCancelled = await evaluate(`!document.querySelector('[data-testid="backup-prune-preview"]') && document.querySelectorAll('[data-testid="backup-list"] li').length === 5`);
+    await evaluate(`document.querySelector('[data-testid="backup-prune-button"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="backup-prune-confirm"]')`, "prune confirm");
+    await evaluate(`document.querySelector('[data-testid="backup-prune-confirm"]')?.click()`);
+    await waitFor(`document.querySelectorAll('[data-testid="backup-list"] li').length === 3`, "backup list after prune");
+    const pruneDoneUi = await evaluate(`(() => {
+      const list = document.querySelector('[data-testid="backup-list"]');
+      const text = list ? list.innerText : "";
+      return {
+        rows: list ? list.querySelectorAll("li").length : 0,
+        legacyGone: !text.includes("noteforge-backup-2026-12-20T10-00-00-000Z.db"),
+        premigrateKept: text.includes("迁移前快照"),
+        toast: document.body.innerText.includes("已清理 2 份旧备份"),
+      };
+    })()`);
+    check(
+      "5b-2. 备份列表展示附件分类并可单项校验；清理旧备份先预览再确认（保留最近 N 份与迁移前快照）",
+      backupListUi.rows === 5 && backupListUi.hasClipInk && backupListUi.hasLegacy && backupListUi.hasPremigrate && backupListUi.hasVerifyBtn
+        && verifyUi.result.includes("校验通过") && verifyUi.result.includes("26 个文件") && verifyUi.hasToast
+        && prunePreviewUi.hasConfirm && prunePreviewUi.text.includes("将删除 2 份较旧备份") && prunePreviewUi.text.includes("保留最近 2 份") && prunePreviewUi.text.includes("1 份迁移前快照")
+        && pruneCancelled && pruneDoneUi.rows === 3 && pruneDoneUi.legacyGone && pruneDoneUi.premigrateKept && pruneDoneUi.toast,
+      JSON.stringify({ backupListUi, verifyUi, prunePreviewUi, pruneCancelled, pruneDoneUi }),
+    );
+    // 5b-3. v0.4.8: 仅文字同步开关 + 单本附件按需上传/下载；书架对仅云端文档显示下载提示。
+    await evaluate(`document.querySelector('[data-testid="settings-tab-sync"]')?.click()`);
+    await sleep(250);
+    const attachToggleUi = await evaluate(`(() => {
+      const toggle = document.querySelector('[data-testid="webdav-sync-attachments"]');
+      const panel = document.querySelector('#settings-panel-sync');
+      const text = panel ? panel.innerText : "";
+      return {
+        hasToggle: Boolean(toggle),
+        checked: Boolean(toggle && toggle.checked),
+        hasCopy: text.includes("关闭后只同步笔记、闪卡、摘录、批注等文字") && text.includes("坚果云免费版"),
+        hasUpload: Boolean(document.querySelector('[data-testid="webdav-doc-upload-d1"]')),
+        hasDocRow: text.includes("线代讲义") && text.includes("本机已有"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="webdav-sync-attachments"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="webdav-attach-notice"]')?.innerText.includes("仅同步文字")`, "text-only notice");
+    const attachOffUi = await evaluate(`(() => {
+      const toggle = document.querySelector('[data-testid="webdav-sync-attachments"]');
+      const notice = document.querySelector('[data-testid="webdav-attach-notice"]');
+      const panel = document.querySelector('#settings-panel-sync');
+      return {
+        checked: Boolean(toggle && toggle.checked),
+        notice: notice ? notice.innerText : "",
+        called: window.__qaCalls.includes("set_webdav_sync_attachments"),
+        header: panel ? panel.innerText.includes("仅同步文字") : false,
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="webdav-doc-upload-d1"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="webdav-attach-notice"]')?.innerText.includes("已上传")`, "doc upload notice");
+    const docUploadUi = await evaluate(`(() => {
+      const notice = document.querySelector('[data-testid="webdav-attach-notice"]');
+      return { notice: notice ? notice.innerText : "", called: window.__qaCalls.includes("webdav_upload_document") };
+    })()`);
+    // 另一台设备只同步文字后，本机出现「仅云端」文档：重开设置让列表重新加载
+    await evaluate(`window.__qaState.documents.push({ id: "d2", courseId: "c1", title: "仅云端教材", filePath: "/tmp/noteforge/library/book-b.pdf", localAvailable: false, fileType: "pdf", pageCount: 30, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null })`);
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await sleep(200);
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置")); btn?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="settings-tab-sync"]')`, "settings reopened");
+    await evaluate(`document.querySelector('[data-testid="settings-tab-sync"]')?.click()`);
+    await sleep(350);
+    const cloudOnlyRow = await evaluate(`(() => {
+      const list = document.querySelector('[data-testid="webdav-doc-list"]');
+      const text = list ? list.innerText : "";
+      const panelText = document.querySelector('#settings-panel-sync')?.innerText || "";
+      const toggle = document.querySelector('[data-testid="webdav-sync-attachments"]');
+      return {
+        hasCloudRow: text.includes("仅云端教材") && text.includes("仅云端 · 本机未下载"),
+        hasDownload: Boolean(document.querySelector('[data-testid="webdav-doc-download-d2"]')),
+        toggleStillOff: Boolean(toggle && !toggle.checked),
+        summary: panelText.includes("本机 1 本 / 仅云端 1 本"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="webdav-doc-download-d2"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="webdav-attach-notice"]')?.innerText.includes("已从云端下载")`, "doc download notice");
+    const docDownloadUi = await evaluate(`(() => {
+      const notice = document.querySelector('[data-testid="webdav-attach-notice"]');
+      const list = document.querySelector('[data-testid="webdav-doc-list"]');
+      return {
+        notice: notice ? notice.innerText : "",
+        called: window.__qaCalls.includes("webdav_download_document"),
+        rowNowLocal: Boolean(list && list.innerText.includes("仅云端教材") && !list.innerText.includes("仅云端 · 本机未下载")),
+      };
+    })()`);
+    // 书架：另一台设备只同步文字带来的文档（本机没有 PDF）显示「仅云端」与下载提示
+    await evaluate(`window.__qaState.documents.push({ id: "d3", courseId: "c1", title: "仅云端高数", filePath: "/tmp/noteforge/library/book-c.pdf", localAvailable: false, fileType: "pdf", pageCount: 20, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null })`);
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await sleep(150);
+    await evaluate(`(() => { const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.includes("阅读 / 手写")); tab?.click(); })()`);
+    await sleep(200);
+    await evaluate(`window.dispatchEvent(new Event("noteforge:refresh-docs"))`);
+    await sleep(350);
+    const shelfCloudUi = await evaluate(`(() => {
+      const badge = document.querySelector('[data-testid="cloud-only-d3"]');
+      const card = badge ? badge.closest("button") : null;
+      const text = card ? card.innerText : "";
+      return {
+        hasBadge: Boolean(badge),
+        badgeText: badge ? badge.innerText.trim() : "",
+        hasHint: text.includes("点击从云端下载"),
+        titleShown: document.body.innerText.includes("仅云端高数"),
+      };
+    })()`);
+    check(
+      "5b-3. 仅文字同步：关闭「同步 PDF/图片附件」后单本可「传云」/「下载」，书架对仅云端文档显示下载提示",
+      attachToggleUi.hasToggle && attachToggleUi.checked && attachToggleUi.hasCopy && attachToggleUi.hasUpload && attachToggleUi.hasDocRow
+        && !attachOffUi.checked && attachOffUi.called && attachOffUi.notice.includes("仅同步文字") && attachOffUi.header
+        && docUploadUi.called && docUploadUi.notice.includes("已上传「线代讲义」")
+        && cloudOnlyRow.hasCloudRow && cloudOnlyRow.hasDownload && cloudOnlyRow.toggleStillOff && cloudOnlyRow.summary
+        && docDownloadUi.called && docDownloadUi.notice.includes("已从云端下载「仅云端教材」") && docDownloadUi.rowNowLocal
+        && shelfCloudUi.hasBadge && shelfCloudUi.badgeText === "仅云端" && shelfCloudUi.hasHint && shelfCloudUi.titleShown,
+      JSON.stringify({ attachToggleUi, attachOffUi, docUploadUi, cloudOnlyRow, docDownloadUi, shelfCloudUi }),
+    );
+    // 回到设置弹窗，供 5c 检查同步中心。
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置")); btn?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="settings-tab-sync"]')`, "settings reopened for sync center");
+    // 5c. v0.3.0: sync center lives in the 同步 group and resolves conflicts in place.
+    await evaluate(`document.querySelector('[data-testid="settings-tab-sync"]')?.click()`);
+    await sleep(250);
+    const syncCenterUi = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const text = dialog ? dialog.innerText : "";
+      const hasSection = text.includes("同步中心 2.0") && text.includes("待同步变更") && text.includes("已同步设备");
+      const hasConflict = text.includes("待决冲突笔记") && text.includes("本机版本") && text.includes("远端版本")
+        && text.includes("差异字段") && text.includes("正文")
+        && text.includes("本机版本内容") && text.includes("远端版本内容");
+      const hasLineDiff = Boolean(dialog && dialog.querySelector('[data-nf-conflict-diff]'))
+        && text.includes("本机改动行") && text.includes("远端改动行");
+      const btn = dialog
+        ? [...dialog.querySelectorAll("button")].find((b) => b.innerText.trim() === "采用本机")
+        : null;
+      if (btn) btn.click();
+      return { hasSection, hasConflict, hasLineDiff, clicked: Boolean(btn) };
+    })()`);
+    await sleep(250);
+    const syncCenterAfter = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const text = dialog ? dialog.innerText : "";
+      return {
+        resolvedNotice: text.includes("已采用本机版本：待决冲突笔记"),
+        conflictGone: text.includes("没有待处理的冲突") && !text.includes("1 个待处理"),
+      };
+    })()`);
+    check(
+      "5c. 同步中心展示设备/变更/冲突，处理冲突后即时刷新",
+      syncCenterUi.hasSection && syncCenterUi.hasConflict && syncCenterUi.hasLineDiff && syncCenterUi.clicked && syncCenterAfter.resolvedNotice && syncCenterAfter.conflictGone,
+      JSON.stringify({ syncCenterUi, syncCenterAfter }),
+    );
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await sleep(120);
+
+    // 6. NF-025 + NF-027: plain-language import button and rename dialog for new scratchpad.
+    await evaluate(`(() => {
+      const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.includes("阅读 / 手写"));
+      tab?.click();
+    })()`);
+    await waitFor(`document.body.innerText.includes("输入本地路径")`, "documents tab");
+    const docsUi = await evaluate(`(() => {
+      const texts = [...document.querySelectorAll("button")].map((b) => b.textContent.trim());
+      const hasOldLabel = texts.some((t) => t === "填路径");
+      const newBtn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "输入本地路径");
+      newBtn?.click();
+      return { hasOldLabel, clicked: Boolean(newBtn) };
+    })()`);
+    await sleep(150);
+    const placeholder = await evaluate(`(() => {
+      const labels = [...document.querySelectorAll("label")].filter((l) => l.textContent.includes("本地文件路径"));
+      const input = labels[0]?.parentElement?.querySelector("input");
+      return input ? input.getAttribute("placeholder") || "" : "";
+    })()`);
+    check(
+      "6a. 文档页使用「输入本地路径」且示例路径按平台显示",
+      docsUi.clicked && !docsUi.hasOldLabel && placeholder.includes("D:\\study"),
+      JSON.stringify({ docsUi, placeholder }),
+    );
+    const scratchDialog = await evaluate(`(() => {
+      const btns = [...document.querySelectorAll("button")].filter((b) => b.textContent.trim() === "新建手写本");
+      // click the first enabled one
+      const btn = btns.find((b) => !b.disabled);
+      btn?.click();
+      return { found: Boolean(btn) };
+    })()`);
+    await waitFor(`document.querySelector('[role="dialog"][aria-label="新建手写本"]')`, "scratchpad dialog");
+    const scratchInfo = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-label="新建手写本"]');
+      const input = dialog.querySelector("input#nf-scratch-title");
+      const submit = [...dialog.querySelectorAll("button")].find((b) => b.textContent.includes("创建并打开"));
+      return { value: input?.value || "", hasSubmit: Boolean(submit), named: Boolean(input) };
+    })()`);
+    check(
+      "6b. 新建手写本先弹出命名确认对话框（带默认名称与创建按钮）",
+      scratchDialog.found && scratchInfo.named && scratchInfo.value.startsWith("手写演算本") && scratchInfo.hasSubmit,
+      JSON.stringify({ scratchDialog, scratchInfo }),
+    );
+
+    // 4b (P1-3 / 第④条): PC 1440×900 — no rendered text below 12px on the notes
+    // home or the flashcards page; font sizes come from tokens (--text-meta), and
+    // the coarse-pointer font override hack is gone from index.css.
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await cdp.send("Page.navigate", { url });
+    await waitFor(
+      `document.body && document.body.innerText.includes("长笔记：泰勒公式") && document.querySelector('[data-testid="today-bar"]')`,
+      "notes home at 1440",
+    );
+    await sleep(350);
+    const smallTextAt1440 = async (label) =>
+      evaluate(`(() => {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const small = [];
+        let node;
+        while ((node = walker.nextNode())) {
+          const text = (node.textContent || "").trim();
+          if (!text) continue;
+          const el = node.parentElement;
+          if (!el) continue;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden") continue;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (el.closest('[aria-hidden="true"]')) continue;
+          const fs = parseFloat(cs.fontSize);
+          if (fs < 11.95) small.push({ text: text.slice(0, 18), fs, cls: typeof el.className === "string" ? el.className.slice(0, 60) : "" });
+        }
+        const chip = document.querySelector(".chip");
+        return {
+          label: "${label}",
+          count: small.length,
+          sample: small.slice(0, 6),
+          coarse: matchMedia("(pointer: coarse)").matches,
+          metaVar: getComputedStyle(document.documentElement).getPropertyValue("--text-meta").trim(),
+          chipPx: chip ? parseFloat(getComputedStyle(chip).fontSize) : null,
+          metaPx: (() => { const el = document.querySelector(".text-meta"); return el ? parseFloat(getComputedStyle(el).fontSize) : null; })(),
+          overflow: Math.max(document.documentElement.scrollWidth - window.innerWidth, document.body.scrollWidth - window.innerWidth),
+        };
+      })()`);
+    const pcNotesSmall = await smallTextAt1440("notes");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.includes("闪卡")); tab?.click(); })()`);
+    await waitFor(`document.body.innerText.includes("闪卡工作区")`, "flashcards tab at 1440");
+    await sleep(350);
+    const pcCardsSmall = await smallTextAt1440("flashcards");
+    check(
+      "4b. PC 1440×900：笔记首页与闪卡页无小于 12px 的文字、无横向溢出，字号来自 --text-meta token（无粗指针兜底）",
+      pcNotesSmall.count === 0 && pcCardsSmall.count === 0
+        && pcNotesSmall.overflow <= 1 && pcCardsSmall.overflow <= 1
+        && pcNotesSmall.coarse === false && pcNotesSmall.metaVar === "12px"
+        && pcNotesSmall.metaPx === 12 && pcNotesSmall.chipPx === 12,
+      JSON.stringify({ pcNotesSmall, pcCardsSmall }),
+    );
+
+    // 5a (P2-1 / 第⑤条): clicking anywhere on a note card opens the inline editor,
+    // while icon buttons, tag chips and the delete confirm stay independent.
+    await evaluate(`(() => { const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`document.querySelector("#note-card-n2")`, "notes tab for card click");
+    await sleep(200);
+    const cardTitleClick = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      if (!card) return { ok: false };
+      const cursor = getComputedStyle(card).cursor;
+      card.querySelector("h3")?.click();
+      return { ok: true, cursor };
+    })()`);
+    await sleep(150);
+    const cardEditing = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      const titleInput = card?.querySelector("form input");
+      const submit = card ? [...card.querySelectorAll('button[type="submit"]')].find((b) => b.textContent.includes("保存修改")) : null;
+      const cancel = card ? [...card.querySelectorAll("button")].find((b) => b.textContent.trim() === "取消") : null;
+      const info = {
+        hasForm: Boolean(titleInput && submit),
+        title: titleInput?.value || "",
+        cursorWhileEditing: card ? getComputedStyle(card).cursor : "",
+      };
+      cancel?.click();
+      return info;
+    })()`);
+    await sleep(150);
+    const cardTagClick = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      const tagBtn = card ? [...card.querySelectorAll("button")].find((b) => b.textContent.trim() === "#高数") : null;
+      tagBtn?.click();
+      return { clicked: Boolean(tagBtn) };
+    })()`);
+    await sleep(150);
+    const cardTagResult = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      const filterBtn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "#高数" && !b.closest("#note-card-n2"));
+      const active = filterBtn ? filterBtn.className.includes("bg-amber-400/25") : false;
+      const tagBtn = card ? [...card.querySelectorAll("button")].find((b) => b.textContent.trim() === "#高数") : null;
+      tagBtn?.click();
+      return { hasForm: Boolean(card?.querySelector("form input")), filterActive: active };
+    })()`);
+    await sleep(150);
+    const cardIconClick = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      const editBtn = card?.querySelector('[aria-label="编辑笔记 短笔记：导数定义"]');
+      editBtn?.click();
+      return { clicked: Boolean(editBtn) };
+    })()`);
+    await sleep(150);
+    const cardIconOpen = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      const hasForm = Boolean(card?.querySelector("form input"));
+      card?.querySelector('[aria-label="编辑笔记 短笔记：导数定义"]')?.click();
+      return { hasForm };
+    })()`);
+    await sleep(150);
+    const cardIconClosed = await evaluate(`!document.querySelector("#note-card-n2 form input")`);
+    const cardDeleteClick = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      const delBtn = card?.querySelector('[aria-label="删除笔记 短笔记：导数定义"]');
+      delBtn?.click();
+      return { clicked: Boolean(delBtn) };
+    })()`);
+    await sleep(150);
+    const cardDeleteResult = await evaluate(`(() => {
+      const card = document.querySelector("#note-card-n2");
+      const confirmVisible = Boolean(card && card.innerText.includes("确认删除"));
+      const hasForm = Boolean(card?.querySelector("form input"));
+      card?.querySelector('[aria-label="删除笔记 短笔记：导数定义"]')?.click();
+      return { confirmVisible, hasForm };
+    })()`);
+    check(
+      "5a. 笔记卡片整卡可点：点标题进入编辑，图标/标签/删除确认互不误触",
+      cardTitleClick.ok && cardTitleClick.cursor === "pointer"
+        && cardEditing.hasForm && cardEditing.title === "短笔记：导数定义"
+        && cardEditing.cursorWhileEditing !== "pointer"
+        && cardTagClick.clicked && cardTagResult.filterActive && !cardTagResult.hasForm
+        && cardIconClick.clicked && cardIconOpen.hasForm && cardIconClosed
+        && cardDeleteClick.clicked && cardDeleteResult.confirmVisible && !cardDeleteResult.hasForm,
+      JSON.stringify({ cardTitleClick, cardEditing, cardTagClick, cardTagResult, cardIconClick, cardIconOpen, cardIconClosed, cardDeleteClick, cardDeleteResult }),
+    );
+
+    // 5b (P1-1 / 第⑤条): AI assistant tab before any model is configured — input is
+    // disabled, only two setup CTAs, example Q&A instead of a setup wall, and no
+    // raw `==` cloze syntax exposed on quick-prompt labels.
+    await evaluate(`(() => { const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.trim() === "AI 助教"); tab?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="ai-unconfigured"]')`, "ai unconfigured state");
+    await sleep(200);
+    const aiUnconfigured = await evaluate(`(() => {
+      const section = document.querySelector("section[aria-labelledby='ai-heading']");
+      const hero = document.querySelector('[data-testid="ai-unconfigured"]');
+      const input = document.querySelector('input[aria-label="向 AI 助教提问"]');
+      const sendBtn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "发送");
+      const quick = [...document.querySelectorAll("button")].filter((b) => ["出 3 道自测题", "提炼挖空要点", "总结易错点"].includes(b.textContent.trim()));
+      const text = section ? section.innerText : "";
+      return {
+        hero: Boolean(hero),
+        heroText: hero ? hero.innerText.replace(/\\s+/g, " ") : "",
+        examples: hero ? hero.querySelectorAll("li").length : 0,
+        inputDisabled: Boolean(input && input.disabled),
+        inputPlaceholder: input?.getAttribute("placeholder") || "",
+        sendDisabled: Boolean(sendBtn && sendBtn.disabled),
+        quickCount: quick.length,
+        quickAllDisabled: quick.length === 3 && quick.every((b) => b.disabled),
+        quickLabels: quick.map((b) => b.textContent.trim()),
+        hasSetupWall: text.includes("三步开始使用") || text.includes("先完成上方配置") || text.includes("当前模型："),
+        exposesClozeSyntax: text.includes("=="),
+        hasNewConversation: [...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "新对话"),
+      };
+    })()`);
+    check(
+      "5b. AI 未配置态：输入框禁用、只留两个配置 CTA、3 条示例问答，快捷标签不暴露 == 语法",
+      aiUnconfigured.hero && aiUnconfigured.examples === 3
+        && aiUnconfigured.heroText.includes("一键配置本地 Ollama") && aiUnconfigured.heroText.includes("我有网关地址")
+        && aiUnconfigured.inputDisabled && aiUnconfigured.inputPlaceholder.includes("配置模型后")
+        && aiUnconfigured.sendDisabled && aiUnconfigured.quickCount === 3 && aiUnconfigured.quickAllDisabled
+        && aiUnconfigured.quickLabels.includes("提炼挖空要点")
+        && !aiUnconfigured.hasSetupWall && !aiUnconfigured.exposesClozeSyntax
+        && !aiUnconfigured.hasNewConversation,
+      JSON.stringify(aiUnconfigured),
+    );
+
+    // 5c: the two CTAs prefill the form; saving switches to the normal ready state.
+    await evaluate(`document.querySelector('[data-testid="ai-setup-ollama"]')?.click()`);
+    await sleep(200);
+    const aiPresetOllama = await evaluate(`(() => {
+      const section = document.querySelector("section[aria-labelledby='ai-heading']");
+      const inputs = [...section.querySelectorAll("form input")];
+      const byPlaceholder = (p) => inputs.find((i) => (i.getAttribute("placeholder") || "").includes(p));
+      return {
+        name: byPlaceholder("配置名称")?.value || "",
+        model: byPlaceholder("模型名")?.value || "",
+        baseUrl: byPlaceholder("Base URL")?.value || "",
+        hint: section.innerText.includes("已填入本地 Ollama 默认配置"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="ai-setup-gateway"]')?.click()`);
+    await sleep(150);
+    const aiPresetGateway = await evaluate(`(() => {
+      const section = document.querySelector("section[aria-labelledby='ai-heading']");
+      const inputs = [...section.querySelectorAll("form input")];
+      const byPlaceholder = (p) => inputs.find((i) => (i.getAttribute("placeholder") || "").includes(p));
+      return {
+        name: byPlaceholder("配置名称")?.value || "",
+        baseUrl: byPlaceholder("Base URL")?.value || "",
+        hint: section.innerText.includes("已填入网关示例"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="ai-setup-ollama"]')?.click()`);
+    await sleep(150);
+    const aiSaveClick = await evaluate(`(() => {
+      const section = document.querySelector("section[aria-labelledby='ai-heading']");
+      const saveBtn = [...section.querySelectorAll("form button")].find((b) => b.textContent.trim() === "保存配置");
+      saveBtn?.click();
+      return { clicked: Boolean(saveBtn) };
+    })()`);
+    await waitFor(`!document.querySelector('[data-testid="ai-unconfigured"]')`, "ai configured state");
+    await sleep(250);
+    const aiConfigured = await evaluate(`(() => {
+      const section = document.querySelector("section[aria-labelledby='ai-heading']");
+      const input = document.querySelector('input[aria-label="向 AI 助教提问"]');
+      const sendBtn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "发送");
+      const quick = [...document.querySelectorAll("button")].filter((b) => ["出 3 道自测题", "提炼挖空要点", "总结易错点"].includes(b.textContent.trim()));
+      const select = section?.querySelector("select");
+      const text = section ? section.innerText : "";
+      return {
+        inputDisabled: Boolean(input && input.disabled),
+        inputPlaceholder: input?.getAttribute("placeholder") || "",
+        sendDisabledWhenEmpty: Boolean(sendBtn && sendBtn.disabled),
+        quickEnabled: quick.length === 3 && quick.every((b) => !b.disabled),
+        modelText: select ? select.options[select.selectedIndex]?.textContent || "" : "",
+        hasConfigBtn: [...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "配置模型 / 网关"),
+        hasNewConversation: [...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "新对话"),
+        hasModelBar: text.includes("当前模型：") && text.includes("测试连通性"),
+        callsSaved: window.__qaCalls.includes("save_ai_provider"),
+      };
+    })()`);
+    check(
+      "5c. AI 配置流程：两个 CTA 预填表单，保存后输入框恢复可用并显示当前模型",
+      aiPresetOllama.name === "本地 Ollama" && aiPresetOllama.model === "qwen2.5:7b"
+        && aiPresetOllama.baseUrl === "http://localhost:11434/v1" && aiPresetOllama.hint
+        && aiPresetGateway.name === "订阅兼容网关" && aiPresetGateway.baseUrl === "http://localhost:8080/v1" && aiPresetGateway.hint
+        && aiSaveClick.clicked
+        && !aiConfigured.inputDisabled && aiConfigured.inputPlaceholder.includes("例如")
+        && aiConfigured.sendDisabledWhenEmpty && aiConfigured.quickEnabled
+        && aiConfigured.modelText.includes("本地 Ollama") && aiConfigured.modelText.includes("qwen2.5:7b")
+        && aiConfigured.hasConfigBtn && aiConfigured.hasNewConversation && aiConfigured.hasModelBar
+        && aiConfigured.callsSaved,
+      JSON.stringify({ aiPresetOllama, aiPresetGateway, aiSaveClick, aiConfigured }),
+    );
+
+    // SG-04: Ctrl+K 检索的「其他命中」——闪卡 / 摘录 / 文档 / 批注，点击跳到对应工作区。
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`document.querySelector('#note-search-input')`, "note search input");
+    await evaluate(`(() => {
+      const input = document.querySelector('#note-search-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, '泰勒');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="search-extra-hits"]')`, "workspace extra hits");
+    const extra = await evaluate(`(() => {
+      const box = document.querySelector('[data-testid="search-extra-hits"]');
+      return {
+        text: (box?.innerText || "").replace(/\\s+/g, " ").trim(),
+        hasFlashcard: Boolean(box?.querySelector('[data-testid="search-extra-flashcard"]')),
+      };
+    })()`);
+    check(
+      "8a. 全库检索「其他命中」：闪卡 / 摘录 / 文档 / 批注，带类型与课程标签",
+      extra.hasFlashcard && extra.text.includes("其他命中") && extra.text.includes("闪卡")
+        && extra.text.includes("高等数学") && extra.text.includes("泰勒公式的展开点"),
+      JSON.stringify(extra),
+    );
+    await evaluate(`document.querySelector('[data-testid="search-extra-flashcard"]')?.click()`);
+    await sleep(450);
+    const jumped = await evaluate(`(() => {
+      const nav = document.querySelector('nav[aria-label="主工作区切换"]');
+      const active = nav ? [...nav.querySelectorAll('button')].find((b) => b.getAttribute("aria-current") === "page") : null;
+      return { active: active ? active.textContent.trim() : "", query: document.querySelector('#note-search-input')?.value ?? "gone" };
+    })()`);
+    check(
+      "8b. 点「其他命中」里的闪卡：切到闪卡工作区并清空搜索框",
+      jumped.active.startsWith("闪卡") && (jumped.query === "gone" || jumped.query === ""),
+      JSON.stringify(jumped),
+    );
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await sleep(300);
+
+    // SG-06: deadline checklist on the notes home (mock has one overdue + one due in 2 days).
+    await waitFor(`document.querySelector('[data-testid="deadline-strip"]')`, "deadline strip");
+    await waitFor(`document.querySelectorAll('[data-testid="deadline-item"]').length === 2`, "deadline rows");
+    const deadlineBoot = await evaluate(`(() => {
+      const strip = document.querySelector('[data-testid="deadline-strip"]');
+      const items = [...strip.querySelectorAll('[data-testid="deadline-item"]')];
+      return {
+        count: items.length,
+        text: strip.innerText.replace(/\\s+/g, " ").trim(),
+        firstBadge: items[0]?.querySelector('[data-testid="deadline-badge"]')?.textContent.trim() || "",
+        secondBadge: items[1]?.querySelector('[data-testid="deadline-badge"]')?.textContent.trim() || "",
+      };
+    })()`);
+    check(
+      "SG-06 首页截止事项条：逾期标红、3 天内标黄并显示相对文案",
+      deadlineBoot.count === 2 && deadlineBoot.text.includes("课程设计") && deadlineBoot.text.includes("第三章习题")
+        && deadlineBoot.firstBadge === "已逾期 1 天" && deadlineBoot.secondBadge === "2 天后截止",
+      JSON.stringify(deadlineBoot),
+    );
+
+    await evaluate(`document.querySelector('[data-testid="deadline-add-toggle"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="deadline-form"]')`, "deadline form");
+    const futureDate = await evaluate(`(() => { const d = new Date(); d.setDate(d.getDate() + 5); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); })()`);
+    await evaluate(`(() => {
+      const setValue = (el, value) => {
+        const proto = el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+        el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+      };
+      setValue(document.querySelector('[data-testid="deadline-title-input"]'), "期中考试");
+      setValue(document.querySelector('[data-testid="deadline-date-input"]'), ${JSON.stringify(futureDate)});
+      setValue(document.querySelector('[data-testid="deadline-course-select"]'), "c1");
+    })()`);
+    await sleep(80);
+    await evaluate(`document.querySelector('[data-testid="deadline-submit"]')?.click()`);
+    await waitFor(`[...document.querySelectorAll('[data-testid="deadline-item"]')].some((el) => el.innerText.includes("期中考试"))`, "new deadline row");
+    const deadlineAdded = await evaluate(`(() => {
+      const item = window.__qaState.deadlines.find((d) => d.title === "期中考试");
+      const row = [...document.querySelectorAll('[data-testid="deadline-item"]')].find((el) => el.innerText.includes("期中考试"));
+      return { saved: Boolean(item), courseId: item?.courseId || "", dueDate: item?.dueDate || "", badge: row?.querySelector('[data-testid="deadline-badge"]')?.textContent.trim() || "" };
+    })()`);
+    check(
+      "SG-06 新增截止事项：标题 / 课程 / 日期落库并显示「5 天后」",
+      deadlineAdded.saved && deadlineAdded.courseId === "c1" && deadlineAdded.dueDate === futureDate && deadlineAdded.badge === "5 天后",
+      JSON.stringify(deadlineAdded),
+    );
+
+    await evaluate(`(() => { const row = [...document.querySelectorAll('[data-testid="deadline-item"]')].find((el) => el.innerText.includes("第三章习题")); row?.querySelector('[data-testid="deadline-toggle"]')?.click(); })()`);
+    await waitFor(`![...document.querySelectorAll('[data-testid="deadline-item"]')].some((el) => el.innerText.includes("第三章习题"))`, "done deadline hidden from open list");
+    const deadlineDone = await evaluate(`(() => {
+      const strip = document.querySelector('[data-testid="deadline-strip"]');
+      const item = window.__qaState.deadlines.find((d) => d.id === "dl1");
+      return { done: Boolean(item?.done), text: strip.innerText.replace(/\\s+/g, " ") };
+    })()`);
+    check(
+      "SG-06 勾选完成后从未完成列表移除并出现「已完成」入口",
+      deadlineDone.done && deadlineDone.text.includes("已完成 (1)"),
+      JSON.stringify(deadlineDone),
+    );
+
+    await evaluate(`(() => { const row = [...document.querySelectorAll('[data-testid="deadline-item"]')].find((el) => el.innerText.includes("期中考试")); row?.querySelector('[data-testid="deadline-delete"]')?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="deadline-delete-confirm"]')`, "deadline delete confirm");
+    await evaluate(`document.querySelector('[data-testid="deadline-delete-confirm"]')?.click()`);
+    await waitFor(`![...document.querySelectorAll('[data-testid="deadline-item"]')].some((el) => el.innerText.includes("期中考试"))`, "deadline removed");
+    const deadlineDeleted = await evaluate(`window.__qaState.deadlines.some((d) => d.title === "期中考试")`);
+    check("SG-06 二次确认后删除截止事项", deadlineDeleted === false, String(deadlineDeleted));
+
+    // SG-05 + SG-07: mistake note with 错因 tag → 只看未掌握 → 生成闪卡.
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "写笔记"); btn?.click(); })()`);
+    await waitFor(`document.querySelector('#create-note-form')`, "create note form");
+    await evaluate(`(() => {
+      const form = document.querySelector('#create-note-form');
+      const setValue = (el, value) => {
+        const proto = el.tagName === "SELECT" ? HTMLSelectElement.prototype : el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+        el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+      };
+      const inputs = [...form.querySelectorAll("input")];
+      setValue(inputs[0], "错题：矩阵的秩求错");
+      setValue(form.querySelector("textarea"), "把行阶梯形的非零行数数错了，正确做法是先做初等行变换再数非零行。");
+      setValue(form.querySelectorAll("select")[1], "mistake");
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="mistake-reason-picker"]')`, "mistake reason picker");
+    await evaluate(`document.querySelector('[data-testid="mistake-reason-计算失误"]')?.click()`);
+    await sleep(80);
+    await evaluate(`document.querySelector('#create-note-form button[type="submit"]')?.click()`);
+    await waitFor(`[...document.querySelectorAll('article')].some((el) => el.innerText.includes("错题：矩阵的秩求错"))`, "mistake note card");
+    const mistakeCard = await evaluate(`(() => {
+      const note = window.__qaState.notes.find((n) => n.title === "错题：矩阵的秩求错");
+      const card = [...document.querySelectorAll("article")].find((el) => el.innerText.includes("错题：矩阵的秩求错"));
+      const mastery = card?.querySelector('[data-testid="mistake-mastery"]');
+      return { id: note?.id || "", tags: note?.tags || [], text: (card?.innerText || "").replace(/\\s+/g, " "), mastery: mastery?.textContent.trim() || "", state: mastery?.getAttribute("data-state") || "" };
+    })()`);
+    check(
+      "SG-05 错题笔记：保存错因标签，卡片显示「错因：计算失误」与「未掌握 · 尚无闪卡」",
+      mistakeCard.id && mistakeCard.tags.includes("错因：计算失误") && mistakeCard.text.includes("错因：计算失误")
+        && mistakeCard.mastery.includes("未掌握 · 尚无闪卡") && mistakeCard.state === "none",
+      JSON.stringify(mistakeCard),
+    );
+
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim().startsWith("错题 (")); btn?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="mistake-unmastered-toggle"]')`, "unmastered toggle");
+    await evaluate(`document.querySelector('[data-testid="mistake-unmastered-toggle"]')?.click()`);
+    await sleep(120);
+    const mistakeFilter = await evaluate(`(() => {
+      const toggle = document.querySelector('[data-testid="mistake-unmastered-toggle"]');
+      return {
+        pressed: toggle?.getAttribute("aria-pressed") || "",
+        label: toggle?.textContent.trim() || "",
+        visible: [...document.querySelectorAll('article')].some((el) => el.innerText.includes("错题：矩阵的秩求错")),
+      };
+    })()`);
+    check(
+      "SG-05 「错题」筛选下可切「只看未掌握 (1)」，未掌握错题保持可见",
+      mistakeFilter.pressed === "true" && mistakeFilter.label.includes("只看未掌握 (1)") && mistakeFilter.visible,
+      JSON.stringify(mistakeFilter),
+    );
+
+    await evaluate(`document.querySelector('[data-testid="note-to-flashcard-${mistakeCard.id}"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="flashcard-draft-dialog"]')`, "flashcard draft dialog");
+    const noteDraft = await evaluate(`(() => ({
+      front: document.querySelector('[data-testid="flashcard-draft-front"]')?.value || "",
+      back: document.querySelector('[data-testid="flashcard-draft-back"]')?.value || "",
+      source: document.querySelector('[data-testid="flashcard-draft-dialog"]')?.innerText.includes("笔记《错题：矩阵的秩求错》") || false,
+    }))()`);
+    check(
+      "SG-07 笔记生成闪卡：预览弹窗默认正面为标题、背面为正文",
+      noteDraft.front === "错题：矩阵的秩求错" && noteDraft.back.includes("正确做法是先做初等行变换") && noteDraft.source,
+      JSON.stringify(noteDraft),
+    );
+    await evaluate(`document.querySelector('[data-testid="flashcard-draft-save"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="flashcard-draft-dialog"]')`, "draft dialog closed");
+    await waitFor(`(() => { const card = [...document.querySelectorAll("article")].find((el) => el.innerText.includes("错题：矩阵的秩求错")); return card?.querySelector('[data-testid="mistake-mastery"]')?.getAttribute("data-state") === "learning"; })()`, "mistake mastery refreshed");
+    const noteToCard = await evaluate(`(() => {
+      const note = window.__qaState.notes.find((n) => n.title === "错题：矩阵的秩求错");
+      const card = window.__qaState.flashcards.find((c) => c.noteId === note?.id);
+      const mastery = [...document.querySelectorAll("article")].find((el) => el.innerText.includes("错题：矩阵的秩求错"))?.querySelector('[data-testid="mistake-mastery"]');
+      return { cardExists: Boolean(card), sourceType: card?.sourceType || "", front: card?.frontMd || "", mastery: mastery?.textContent.trim() || "" };
+    })()`);
+    check(
+      "SG-07 笔记生成闪卡：保存后落库（noteId 关联、manual），错题掌握状态变为「复习中 1 张」",
+      noteToCard.cardExists && noteToCard.sourceType === "manual" && noteToCard.front === "错题：矩阵的秩求错"
+        && noteToCard.mastery.includes("未掌握 · 复习中 1 张"),
+      JSON.stringify(noteToCard),
+    );
+
+    // SG-07: excerpt → flashcard from the document excerpt dialog.
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("阅读")); tab?.click(); })()`);
+    await waitFor(`document.querySelector('button[aria-label="查看摘录 线代讲义"]')`, "document excerpt button");
+    await evaluate(`document.querySelector('button[aria-label="查看摘录 线代讲义"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="excerpt-to-flashcard-e1"]')`, "excerpt flashcard button");
+    await evaluate(`document.querySelector('[data-testid="excerpt-to-flashcard-e1"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="flashcard-draft-dialog"]')`, "excerpt draft dialog");
+    const excerptDraft = await evaluate(`(() => ({
+      front: document.querySelector('[data-testid="flashcard-draft-front"]')?.value || "",
+      back: document.querySelector('[data-testid="flashcard-draft-back"]')?.value || "",
+      source: document.querySelector('[data-testid="flashcard-draft-dialog"]')?.innerText.includes("摘录 · 线代讲义 · 第 9 页") || false,
+    }))()`);
+    check(
+      "SG-07 摘录生成闪卡：默认正面取首句、背面为完整摘录并标注来源",
+      excerptDraft.front === "由复合映射的定义可知，线性变换是特殊的线性映射。"
+        && excerptDraft.back.includes("后面还有更多说明。") && excerptDraft.source,
+      JSON.stringify(excerptDraft),
+    );
+    await evaluate(`document.querySelector('[data-testid="flashcard-draft-save"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="flashcard-draft-dialog"]')`, "excerpt draft closed");
+    const excerptToCard = await evaluate(`(() => {
+      const card = window.__qaState.flashcards.find((c) => c.excerptId === "e1");
+      return { exists: Boolean(card), sourceType: card?.sourceType || "", back: card?.backMd || "" };
+    })()`);
+    check(
+      "SG-07 摘录生成闪卡：保存后落库（excerptId 关联、source_type=excerpt）",
+      excerptToCard.exists && excerptToCard.sourceType === "excerpt" && excerptToCard.back.includes("线性变换是特殊的线性映射"),
+      JSON.stringify(excerptToCard),
+    );
+    await evaluate(`document.querySelector('[data-testid="excerpt-dialog-close"]')?.click()`);
+    await sleep(150);
+
+    // SG-09: dark mode toggle (top bar + settings preference), persisted to localStorage.
+    await evaluate(`document.querySelector('[data-testid="theme-toggle"]')?.click()`);
+    await sleep(150);
+    const darkOn = await evaluate(`({
+      dark: document.documentElement.classList.contains("dark"),
+      stored: localStorage.getItem("noteforge:theme"),
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      textColor: getComputedStyle(document.body).color,
+    })`);
+    check(
+      "SG-09 顶栏主题按钮切到深色：html.dark 生效、配色翻转并写入本地偏好",
+      darkOn.dark && darkOn.stored === "dark" && darkOn.bodyBg === "rgb(20, 28, 43)" && darkOn.textColor === "rgb(242, 246, 251)",
+      JSON.stringify(darkOn),
+    );
+
+    // SG-08: enable reminder in 设置 → 偏好, set 00:00 so it is already due, banner appears; dismiss hides it.
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置"); btn?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="settings-tab-preferences"]')`, "preferences tab");
+    await evaluate(`document.querySelector('[data-testid="settings-tab-preferences"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="theme-panel"]')`, "theme panel");
+    const prefUi = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      return {
+        darkPressed: dialog?.querySelector('[data-testid="theme-mode-dark"]')?.getAttribute("aria-pressed") || "",
+        hasReminder: Boolean(dialog?.querySelector('[data-testid="reminder-panel"]')),
+        reminderChecked: dialog?.querySelector('[data-testid="reminder-enabled"]')?.checked ?? null,
+      };
+    })()`);
+    check(
+      "SG-09/SG-08 设置 → 偏好：深色选项处于选中态，含每日复习提醒面板",
+      prefUi.darkPressed === "true" && prefUi.hasReminder && prefUi.reminderChecked === false,
+      JSON.stringify(prefUi),
+    );
+    await evaluate(`(() => {
+      const box = document.querySelector('[data-testid="reminder-enabled"]');
+      box?.click();
+      const time = document.querySelector('[data-testid="reminder-time"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(time, "00:00");
+      time.dispatchEvent(new Event("input", { bubbles: true }));
+      time.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await sleep(200);
+    const reminderStored = await evaluate(`localStorage.getItem("noteforge:reminder")`);
+    await evaluate(`(() => { const dialog = document.querySelector('[role="dialog"][aria-modal="true"]'); const close = [...(dialog?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "关闭"); close?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="reminder-banner"]')`, "reminder banner");
+    const reminderUi = await evaluate(`(() => {
+      const banner = document.querySelector('[data-testid="reminder-banner"]');
+      return { text: (banner?.innerText || "").replace(/\\s+/g, " ").trim(), hasStart: Boolean(banner?.querySelector('[data-testid="reminder-start"]')), hasDismiss: Boolean(banner?.querySelector('[data-testid="reminder-dismiss"]')) };
+    })()`);
+    check(
+      "SG-08 到点且今日计划未完成：顶部出现提醒条（剩余张数 + 去复习 / 今天不再提醒）",
+      Boolean(reminderStored && reminderStored.includes("00:00")) && reminderUi.text.includes("到复习时间了") && reminderUi.text.includes("没完成")
+        && reminderUi.hasStart && reminderUi.hasDismiss,
+      JSON.stringify({ reminderStored, reminderUi }),
+    );
+    await evaluate(`document.querySelector('[data-testid="reminder-dismiss"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="reminder-banner"]')`, "reminder banner dismissed");
+    const dismissed = await evaluate(`(() => { const d = new Date(); const key = "noteforge:reminder-dismissed:" + d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); return localStorage.getItem(key); })()`);
+    check("SG-08 点「今天不再提醒」后提醒条消失并只忽略当天", dismissed === "1", String(dismissed));
+
+    // Back to light theme via settings preference.
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置"); btn?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="settings-tab-preferences"]')`, "preferences tab reopen");
+    await evaluate(`document.querySelector('[data-testid="settings-tab-preferences"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="theme-mode-light"]')`, "light option");
+    await evaluate(`document.querySelector('[data-testid="theme-mode-light"]')?.click()`);
+    await sleep(150);
+    const lightBack = await evaluate(`({ dark: document.documentElement.classList.contains("dark"), stored: localStorage.getItem("noteforge:theme") })`);
+    check("SG-09 设置里切回浅色：html.dark 移除并持久化 light", lightBack.dark === false && lightBack.stored === "light", JSON.stringify(lightBack));
+    await evaluate(`(() => { const dialog = document.querySelector('[role="dialog"][aria-modal="true"]'); const close = [...(dialog?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "关闭"); close?.click(); })()`);
+    await sleep(200);
+
+    // Harness bridge: queue panel, sending flashcards, MCP connect info, cancel.
+    await evaluate(`document.querySelector('[data-testid="harness-open-btn"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="harness-panel"]')`, "harness panel");
+    await sleep(250);
+    const harnessUi = await evaluate(`(() => {
+      const panel = document.querySelector('[data-testid="harness-panel"]');
+      const rows = [...(panel?.querySelectorAll('[data-testid="harness-task-row"]') || [])];
+      const doneRow = rows.find((row) => row.getAttribute("data-status") === "done");
+      const pendingRow = rows.find((row) => row.getAttribute("data-status") === "pending");
+      return {
+        badge: document.querySelector('[data-testid="harness-badge"]')?.textContent || "",
+        rows: rows.map((row) => row.getAttribute("data-status")),
+        doneText: doneRow?.innerText || "",
+        hasOpenNote: Boolean(doneRow?.querySelector('[data-testid="harness-open-note"]')),
+        pendingHasCancel: Boolean(pendingRow?.querySelector('[data-testid="harness-task-cancel"]')),
+      };
+    })()`);
+    check(
+      "H1 Harness 面板：顶栏徽标显示等待数，队列区分已完成/等待中并展示写回结果",
+      harnessUi.badge === "1" && harnessUi.rows.length === 2 && harnessUi.rows.includes("done") && harnessUi.rows.includes("pending")
+        && harnessUi.hasOpenNote && harnessUi.doneText.includes("矩阵的秩：解答") && harnessUi.doneText.includes("新增 2 张闪卡") && harnessUi.pendingHasCancel,
+      JSON.stringify(harnessUi),
+    );
+    await evaluate(`document.querySelector('[data-testid="harness-tab-flashcards"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="harness-card-checkbox"]')`, "harness flashcard list");
+    const cardCount = await evaluate(`document.querySelectorAll('[data-testid="harness-card-checkbox"]').length`);
+    await evaluate(`(() => {
+      document.querySelector('[data-testid="harness-card-checkbox"]')?.click();
+      const area = document.querySelector('[data-testid="harness-instruction"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(area, "补全背面推导");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await sleep(150);
+    await evaluate(`document.querySelector('[data-testid="harness-send-cards"]')?.click()`);
+    await waitFor(`window.__qaState.harnessTasks.length === 3`, "harness task created");
+    await waitFor(`document.querySelector('[data-testid="harness-task-list"]')`, "queue after send");
+    const createdTask = await evaluate(`(() => { const t = window.__qaState.harnessTasks[0]; return { title: t.title, questionMd: t.questionMd, flashcardCount: t.flashcardCount, status: t.status }; })()`);
+    check(
+      "H2 发送闪卡到待整理队列：勾选闪卡 + 补充要求生成任务并回到队列",
+      cardCount >= 6 && createdTask.status === "pending" && createdTask.flashcardCount === 1 && createdTask.questionMd === "补全背面推导" && createdTask.title.includes("整理 1 张闪卡"),
+      JSON.stringify({ cardCount, createdTask }),
+    );
+    await evaluate(`document.querySelector('[data-testid="harness-tab-connect"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="harness-copy-workbuddy"]')`, "harness connect tab");
+    const connectUi = await evaluate(`(() => {
+      const panel = document.querySelector('[data-testid="harness-panel"]');
+      const text = panel?.innerText || "";
+      return {
+        hasWorkbuddy: Boolean(panel?.querySelector('[data-testid="harness-copy-workbuddy"]')),
+        hasDsh: Boolean(panel?.querySelector('[data-testid="harness-copy-dsh"]')),
+        hasPrompt: Boolean(panel?.querySelector('[data-testid="harness-copy-prompt"]')),
+        hasExe: text.includes("noteforge-mcp.exe"),
+        hasTools: text.includes("save_markdown_note") && text.includes("create_flashcards") && text.includes("render_pdf_page"),
+        hasSelfTest: Boolean(panel?.querySelector('[data-testid="harness-self-test"]')),
+        hasHttpCard: Boolean(panel?.querySelector('[data-testid="harness-http-card"]')),
+      };
+    })()`);
+    check(
+      "H3 接入 Harness 页：展示 MCP 可执行文件、核心工具与 WorkBuddy / DeepSeek Harness 可复制配置",
+      connectUi.hasWorkbuddy && connectUi.hasDsh && connectUi.hasPrompt && connectUi.hasExe && connectUi.hasTools && connectUi.hasSelfTest && connectUi.hasHttpCard,
+      JSON.stringify(connectUi),
+    );
+    await evaluate(`document.querySelector('[data-testid="harness-http-toggle"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="harness-copy-http-gemini"]'))`, "http mcp configs after start");
+    await evaluate(`document.querySelector('[data-testid="harness-self-test"]')?.click()`);
+    await waitFor(`(document.querySelector('[data-testid="harness-self-test-result"]')?.innerText || "").length > 0`, "mcp self test result");
+    const httpUi = await evaluate(`(() => ({
+      selfTestText: document.querySelector('[data-testid="harness-self-test-result"]')?.innerText || "",
+      hasWb: Boolean(document.querySelector('[data-testid="harness-copy-http-workbuddy"]')),
+      hasGemini: Boolean(document.querySelector('[data-testid="harness-copy-http-gemini"]')),
+      hasClaude: Boolean(document.querySelector('[data-testid="harness-copy-http-claude"]')),
+    }))()`);
+    check(
+      "H3b MCP 自检与 Streamable HTTP：自检结果渲染，启动 HTTP 后展示 WorkBuddy / Gemini CLI / Claude Code 配置",
+      httpUi.selfTestText.includes("通过") && httpUi.hasWb && httpUi.hasGemini && httpUi.hasClaude,
+      JSON.stringify(httpUi),
+    );
+    await evaluate(`document.querySelector('[data-testid="harness-tab-queue"]')?.click()`);
+    await sleep(150);
+    await evaluate(`(() => { const buttons = [...document.querySelectorAll('[data-testid="harness-task-row"][data-status="pending"] [data-testid="harness-task-cancel"]')]; buttons[buttons.length - 1]?.click(); })()`);
+    await waitFor(`window.__qaState.harnessTasks.find((t) => t.id === "ht-pending")?.status === "canceled"`, "harness task canceled");
+    await sleep(300);
+    const canceledUi = await evaluate(`(() => {
+      const row = document.querySelector('[data-testid="harness-task-row"][data-status="canceled"]');
+      return { exists: Boolean(row), badge: document.querySelector('[data-testid="harness-badge"]')?.textContent || "" };
+    })()`);
+    check(
+      "H4 取消等待中的任务：状态变为已取消且顶栏等待数随之减少",
+      canceledUi.exists && canceledUi.badge === "1",
+      JSON.stringify(canceledUi),
+    );
+    await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "harness panel closed");
+
+    // Final: no runtime errors accumulated during the whole flow.
+    const finalErrors = await evaluate(`window.__qaErrors.slice()`);
+    check("7. 全流程无未捕获运行时报错", finalErrors.length === 0, JSON.stringify(finalErrors));
+
+    const invoked = await evaluate(`Array.from(new Set(window.__qaCalls))`);
+    console.log(`\nMocked IPC commands used: ${invoked.join(", ")}`);
+  } finally {
+    try {
+      cdp?.close();
+    } catch {
+      // ignore
+    }
+    browser.kill();
+    server.close();
+    await sleep(250);
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+
+  console.log(`\nQA smoke: ${results.length - failures.length}/${results.length} passed`);
+  if (failures.length > 0) {
+    process.exitCode = 1;
+  }
+}
+
+run().catch((err) => {
+  console.error("QA smoke crashed:", err);
+  process.exitCode = 1;
+});

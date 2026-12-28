@@ -1,0 +1,1083 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  api,
+  type Course,
+  type Flashcard,
+  type HarnessMcpInfo,
+  type HarnessTaskStatus,
+  type HarnessTaskSummary,
+  type McpHttpStatus,
+  type McpSelfTestReport,
+} from "../lib/api";
+import { buildMcpHttpBlocks } from "../lib/harness";
+import { errorDetail } from "../lib/format";
+import { CheckIcon, LoaderIcon, RefreshIcon, TrashIcon } from "./Icons";
+
+export type HarnessSection = "queue" | "flashcards" | "connect";
+
+interface HarnessPanelProps {
+  tasks: HarnessTaskSummary[];
+  courses: Course[];
+  selectedCourseId: string | null;
+  /** All cards (every course) available to send to the harness. */
+  flashcards: Flashcard[];
+  initialSection?: HarnessSection;
+  onRefresh: () => Promise<void> | void;
+  /** Called after queue mutations (send / cancel / delete) so the app refreshes counts. */
+  onChanged: () => void;
+  onOpenNote?: (noteId: string, courseId: string | null) => void;
+  onToast: (kind: "success" | "error" | "info", message: string) => void;
+  onClose: () => void;
+}
+
+const STATUS_META: Record<HarnessTaskStatus, { label: string; pill: string }> = {
+  pending: {
+    label: "等待 Harness",
+    pill: "border-amber-500/30 bg-amber-400/[0.14] text-amber-700",
+  },
+  running: {
+    label: "Harness 处理中",
+    pill: "border-sky-600/25 bg-sky-500/10 text-sky-700",
+  },
+  done: {
+    label: "已完成",
+    pill: "border-emerald-600/25 bg-emerald-500/10 text-emerald-700",
+  },
+  failed: {
+    label: "失败",
+    pill: "border-vermilion-500/30 bg-vermilion-500/10 text-vermilion-600",
+  },
+  canceled: {
+    label: "已取消",
+    pill: "border-ink-900/15 bg-ink-900/[0.05] text-ink-500",
+  },
+};
+
+const WORKER_PRESETS: Array<{ value: string; label: string }> = [
+  { value: "", label: "任意 Harness（不指定）" },
+  { value: "workbuddy", label: "WorkBuddy" },
+  { value: "claude-code", label: "Claude Code" },
+  { value: "gemini-cli", label: "Gemini CLI" },
+  { value: "codex", label: "Codex" },
+  { value: "cursor", label: "Cursor" },
+  { value: "__custom__", label: "自定义标识…" },
+];
+
+function formatWhen(iso: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // WebView clipboard permission can be missing; fall back to execCommand.
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Harness bridge: the student drops PDF pages / questions / flashcard lists
+ * into a local queue; any MCP-capable harness on this computer (WorkBuddy,
+ * DeepSeek Harness, …) pulls the queue over the bundled `noteforge-mcp`
+ * server and writes solved notes + flashcards straight back into NoteForge.
+ */
+export function HarnessPanel({
+  tasks,
+  courses,
+  selectedCourseId,
+  flashcards,
+  initialSection = "queue",
+  onRefresh,
+  onChanged,
+  onOpenNote,
+  onToast,
+  onClose,
+}: HarnessPanelProps) {
+  const [section, setSection] = useState<HarnessSection>(initialSection);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [instruction, setInstruction] = useState("");
+  const [targetWorkerPreset, setTargetWorkerPreset] = useState("");
+  const [customWorker, setCustomWorker] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const [mcpInfo, setMcpInfo] = useState<HarnessMcpInfo | null>(null);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [selfTesting, setSelfTesting] = useState(false);
+  const [selfTestResult, setSelfTestResult] = useState<McpSelfTestReport | null>(null);
+  const [selfTestError, setSelfTestError] = useState<string | null>(null);
+
+  const [httpStatus, setHttpStatus] = useState<McpHttpStatus | null>(null);
+  const [httpBusy, setHttpBusy] = useState(false);
+  const [httpError, setHttpError] = useState<string | null>(null);
+  const [httpPortInput, setHttpPortInput] = useState("8766");
+  const [httpAllowLan, setHttpAllowLan] = useState(false);
+
+  const courseNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const course of courses) map.set(course.id, course.name);
+    return map;
+  }, [courses]);
+
+  const sortedCards = useMemo(
+    () => [...flashcards].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [flashcards],
+  );
+
+  const openCount = tasks.filter((task) => task.status === "pending" || task.status === "running").length;
+  const doneCount = tasks.filter((task) => task.status === "done").length;
+
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await onRefresh();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [onRefresh]);
+
+  useEffect(() => {
+    void refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (section !== "connect" || mcpInfo) return;
+    let cancelled = false;
+    api
+      .harnessMcpInfo()
+      .then((info) => {
+        if (!cancelled) setMcpInfo(info);
+      })
+      .catch((error) => {
+        if (!cancelled) setMcpError(errorDetail(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, mcpInfo]);
+
+  useEffect(() => {
+    if (section !== "connect" || httpStatus) return;
+    let cancelled = false;
+    api
+      .getHarnessMcpHttpStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setHttpStatus(status);
+        setHttpPortInput(String(status.portSetting));
+        setHttpAllowLan(status.allowLan);
+      })
+      .catch(() => {
+        // HTTP status is optional on platforms that do not support it.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, httpStatus]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const handleCopy = async (key: string, text: string, label: string) => {
+    const ok = await copyText(text);
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1800);
+      onToast("success", `已复制${label}`);
+    } else {
+      onToast("error", "复制失败，请手动选中文本复制");
+    }
+  };
+
+  const handleCancel = async (task: HarnessTaskSummary) => {
+    if (busyId) return;
+    setBusyId(task.id);
+    try {
+      await api.cancelHarnessTask(task.id);
+      onToast("info", `已取消「${task.title}」`);
+      await onRefresh();
+      onChanged();
+    } catch (error) {
+      onToast("error", `取消失败：${errorDetail(error)}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (task: HarnessTaskSummary) => {
+    if (busyId) return;
+    if (confirmDeleteId !== task.id) {
+      setConfirmDeleteId(task.id);
+      window.setTimeout(
+        () => setConfirmDeleteId((current) => (current === task.id ? null : current)),
+        2600,
+      );
+      return;
+    }
+    setBusyId(task.id);
+    setConfirmDeleteId(null);
+    try {
+      await api.deleteHarnessTask(task.id);
+      onToast("info", "已删除任务记录");
+      await onRefresh();
+      onChanged();
+    } catch (error) {
+      onToast("error", `删除失败：${errorDetail(error)}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleCard = (cardId: string) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(cardId)) next.delete(cardId);
+      else next.add(cardId);
+      return next;
+    });
+  };
+
+  const allSelected = sortedCards.length > 0 && selectedIds.size === sortedCards.length;
+  const toggleAll = () => {
+    setSelectedIds(allSelected ? new Set() : new Set(sortedCards.map((card) => card.id)));
+  };
+
+  const handleSendCards = async () => {
+    if (sending) return;
+    const ids = sortedCards.filter((card) => selectedIds.has(card.id)).map((card) => card.id);
+    if (ids.length === 0) {
+      onToast("info", "先勾选要交给 Harness 整理的闪卡");
+      return;
+    }
+    setSending(true);
+    try {
+      const question = instruction.trim();
+      const targetWorker =
+        targetWorkerPreset === "__custom__"
+          ? customWorker.trim() || null
+          : targetWorkerPreset.trim() || null;
+      await api.createHarnessTask({
+        courseId: selectedCourseId,
+        title: question
+          ? `整理 ${ids.length} 张闪卡：${question.slice(0, 24)}`
+          : `整理 ${ids.length} 张闪卡`,
+        questionMd: question,
+        flashcardIds: ids,
+        targetWorker,
+      });
+      setSelectedIds(new Set());
+      setInstruction("");
+      onToast(
+        "success",
+        targetWorker
+          ? `已把 ${ids.length} 张闪卡指派给「${targetWorker}」`
+          : `已把 ${ids.length} 张闪卡放入待整理队列`,
+      );
+      setSection("queue");
+      await onRefresh();
+      onChanged();
+    } catch (error) {
+      onToast("error", `发送失败：${errorDetail(error)}`);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const renderQueue = () => {
+    if (tasks.length === 0) {
+      return (
+        <div className="rounded-2xl border border-dashed border-ink-900/15 bg-paper-100/60 px-4 py-6 text-center">
+          <p className="text-sm font-semibold text-ink-800">待整理队列是空的</p>
+          <p className="mx-auto mt-1.5 max-w-md text-meta leading-relaxed text-ink-500">
+            在阅读器点「交给 Harness」把当前页（含手写批注的整页截图）放进队列；在 AI 助教点「交给
+            Harness 整理」发送题目；或到「发送闪卡」勾选闪卡列表。然后在 WorkBuddy / DeepSeek
+            Harness 里说一句「帮我整理待整理任务」，解答笔记与闪卡会自动写回知枢。
+          </p>
+          <div className="mt-3 flex justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSection("flashcards")}
+              className="btn-ghost !px-3 !py-1.5 text-xs"
+            >
+              去发送闪卡
+            </button>
+            <button
+              type="button"
+              onClick={() => setSection("connect")}
+              className="btn-ghost !px-3 !py-1.5 text-xs"
+            >
+              查看接入方式
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <ul className="space-y-2" data-testid="harness-task-list">
+        {tasks.map((task) => {
+          const meta = STATUS_META[task.status] ?? STATUS_META.pending;
+          const open = task.status === "pending" || task.status === "running";
+          const courseName = task.courseId ? courseNameById.get(task.courseId) : null;
+          const noteTitle = task.result?.noteTitle ?? null;
+          const noteId = task.result?.noteId ?? task.noteId;
+          const cardsCreated = task.result?.cardsCreated ?? 0;
+          return (
+            <li
+              key={task.id}
+              data-testid="harness-task-row"
+              data-status={task.status}
+              className="rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2.5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      data-testid="harness-task-status"
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-meta font-semibold ${meta.pill}`}
+                    >
+                      {task.status === "running" && (
+                        <LoaderIcon className="h-3 w-3 animate-spin" />
+                      )}
+                      {meta.label}
+                    </span>
+                    <span className="truncate text-sm font-semibold text-ink-900">
+                      {task.title}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-ink-500">
+                    {courseName && <span>{courseName}</span>}
+                    {task.sourcePage != null && <span>第 {task.sourcePage} 页</span>}
+                    {task.capturePath && <span>含页面截图</span>}
+                    {task.flashcardCount > 0 && <span>{task.flashcardCount} 张闪卡</span>}
+                    {task.targetWorker && (
+                      <span className="rounded border border-violet-500/25 bg-violet-500/[0.08] px-1.5 py-0.5 font-medium text-violet-700">
+                        指定：{task.targetWorker}
+                      </span>
+                    )}
+                    {task.claimedBy && (
+                      <span className="rounded border border-ink-900/10 bg-paper-100 px-1.5 py-0.5 font-medium text-ink-600">
+                        处理：{task.claimedBy}
+                      </span>
+                    )}
+                    <span>{formatWhen(task.createdAt)}</span>
+                  </div>
+                  {task.questionMd.trim() && (
+                    <p className="mt-1 line-clamp-2 whitespace-pre-wrap break-words text-meta leading-relaxed text-ink-600">
+                      {task.questionMd.trim()}
+                    </p>
+                  )}
+                  {task.status === "done" && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta">
+                      {noteTitle ? (
+                        <button
+                          type="button"
+                          data-testid="harness-open-note"
+                          onClick={() => noteId && onOpenNote?.(noteId, task.courseId)}
+                          className="font-semibold text-ocean-700 underline decoration-ocean-500/40 underline-offset-2 hover:decoration-ocean-500"
+                        >
+                          解答笔记：{noteTitle}
+                        </button>
+                      ) : (
+                        <span className="text-ink-400">未写回笔记</span>
+                      )}
+                      <span className={cardsCreated > 0 ? "text-emerald-700" : "text-ink-400"}>
+                        新增 {cardsCreated} 张闪卡
+                      </span>
+                      {task.result?.summary && (
+                        <span className="text-ink-500">· {task.result.summary}</span>
+                      )}
+                    </div>
+                  )}
+                  {task.status === "failed" && task.error && (
+                    <p className="mt-1.5 rounded-lg border border-vermilion-500/20 bg-vermilion-500/10 px-2 py-1 text-meta text-vermilion-700">
+                      {task.error}
+                    </p>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {open && (
+                    <button
+                      type="button"
+                      data-testid="harness-task-cancel"
+                      disabled={busyId === task.id}
+                      onClick={() => void handleCancel(task)}
+                      className="rounded-lg border border-ink-900/10 px-2 py-1 text-meta font-semibold text-ink-600 hover:bg-ink-900/[0.04] disabled:opacity-50"
+                    >
+                      取消
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="harness-task-delete"
+                    disabled={busyId === task.id}
+                    onClick={() => void handleDelete(task)}
+                    title="删除任务记录（不会删除已写回的笔记与闪卡）"
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-meta font-semibold transition disabled:opacity-50 ${
+                      confirmDeleteId === task.id
+                        ? "border-vermilion-500/40 bg-vermilion-500/10 text-vermilion-700"
+                        : "border-ink-900/10 text-ink-500 hover:bg-ink-900/[0.04]"
+                    }`}
+                  >
+                    <TrashIcon className="h-3 w-3" />
+                    {confirmDeleteId === task.id ? "确认删除" : "删除"}
+                  </button>
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    );
+  };
+
+  const renderFlashcards = () => {
+    if (sortedCards.length === 0) {
+      return (
+        <div className="rounded-2xl border border-dashed border-ink-900/15 bg-paper-100/60 px-4 py-6 text-center text-meta text-ink-500">
+          还没有闪卡。先到「闪卡」标签新建几张，再回来发送给 Harness 补充背面或整理成体系。
+        </div>
+      );
+    }
+    return (
+      <div className="space-y-3">
+        <p className="text-meta leading-relaxed text-ink-500">
+          勾选需要 Harness 处理的闪卡（正面与当前背面会一起放进任务），可附一句整理要求，例如「补全背面推导并各出 1
+          张变式卡」。发送后在队列里等待 Harness 取走。
+        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            data-testid="harness-select-all"
+            onClick={toggleAll}
+            className="btn-ghost !px-3 !py-1.5 text-xs"
+          >
+            {allSelected ? "取消全选" : `全选（${sortedCards.length}）`}
+          </button>
+          <span className="text-meta text-ink-500">已选 {selectedIds.size} 张</span>
+        </div>
+        <ul
+          className="max-h-[38vh] space-y-1.5 overflow-y-auto pr-1"
+          data-testid="harness-flashcard-list"
+        >
+          {sortedCards.map((card) => {
+            const checked = selectedIds.has(card.id);
+            return (
+              <li key={card.id}>
+                <label
+                  className={`flex cursor-pointer items-start gap-2 rounded-xl border px-2.5 py-2 transition ${
+                    checked
+                      ? "border-ocean-500/40 bg-ocean-500/[0.07]"
+                      : "border-ink-900/10 bg-paper-50 hover:bg-ink-900/[0.03]"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="harness-card-checkbox"
+                    checked={checked}
+                    onChange={() => toggleCard(card.id)}
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-ocean-600"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-semibold text-ink-800">
+                      {card.frontMd}
+                    </span>
+                    <span className="mt-0.5 block truncate text-meta text-ink-500">
+                      {card.backMd}
+                    </span>
+                    <span className="mt-0.5 block text-meta text-ink-400">
+                      {courseNameById.get(card.courseId) ?? "未知课程"}
+                    </span>
+                  </span>
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="block">
+            <span className="text-meta font-bold text-ink-600">指定处理 Harness（可选）</span>
+            <select
+              data-testid="harness-target-worker"
+              value={targetWorkerPreset}
+              onChange={(event) => setTargetWorkerPreset(event.target.value)}
+              className="field mt-1 w-full text-xs"
+            >
+              {WORKER_PRESETS.map((preset) => (
+                <option key={preset.value || "any"} value={preset.value}>
+                  {preset.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {targetWorkerPreset === "__custom__" && (
+            <label className="block">
+              <span className="text-meta font-bold text-ink-600">自定义 worker_id</span>
+              <input
+                type="text"
+                value={customWorker}
+                onChange={(event) => setCustomWorker(event.target.value)}
+                maxLength={80}
+                placeholder="例如：deepseek-r1 / qoder / trae"
+                className="field mt-1 w-full text-xs"
+              />
+            </label>
+          )}
+        </div>
+        <label className="block">
+          <span className="text-meta font-bold text-ink-600">补充要求 / 题目（可选）</span>
+          <textarea
+            data-testid="harness-instruction"
+            value={instruction}
+            onChange={(event) => setInstruction(event.target.value)}
+            rows={2}
+            maxLength={4000}
+            className="field mt-1 w-full resize-y text-xs leading-relaxed"
+            placeholder="例如：补全每张卡的背面推导，并给每张卡各出 1 张变式题卡"
+          />
+        </label>
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            data-testid="harness-send-cards"
+            disabled={sending || selectedIds.size === 0}
+            onClick={() => void handleSendCards()}
+            className="btn-primary !px-4 !py-2 text-xs"
+          >
+            {sending && <LoaderIcon className="h-3.5 w-3.5 animate-spin" />}
+            {sending ? "发送中…" : `发送到待整理队列（${selectedIds.size}）`}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const handleSelfTest = async () => {
+    if (selfTesting) return;
+    setSelfTesting(true);
+    setSelfTestError(null);
+    try {
+      const report = await api.runHarnessMcpSelfTest();
+      setSelfTestResult(report);
+      onToast(report.ok ? "success" : "error", report.ok ? "MCP 自检通过" : "MCP 自检未通过，请查看详情");
+    } catch (error) {
+      setSelfTestError(errorDetail(error));
+    } finally {
+      setSelfTesting(false);
+    }
+  };
+
+  const httpPortValue = () => {
+    const parsed = Number.parseInt(httpPortInput.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 65535) return null;
+    return parsed;
+  };
+
+  const handleHttpToggle = async () => {
+    if (!httpStatus || httpBusy) return;
+    setHttpError(null);
+    if (!httpStatus.running) {
+      const port = httpPortValue();
+      if (port === null) {
+        setHttpError("端口需在 1024~65535 之间");
+        return;
+      }
+    }
+    setHttpBusy(true);
+    try {
+      const next = httpStatus.running
+        ? await api.stopHarnessMcpHttpServer()
+        : await api.startHarnessMcpHttpServer(httpPortValue(), httpAllowLan, false);
+      setHttpStatus(next);
+      setHttpPortInput(String(next.portSetting));
+      onToast("success", next.running ? `HTTP MCP 已启动：${next.url}` : "HTTP MCP 服务已停止");
+      setSelfTestResult(null);
+    } catch (error) {
+      setHttpError(errorDetail(error));
+    } finally {
+      setHttpBusy(false);
+    }
+  };
+
+  const handleHttpResetToken = async () => {
+    if (!httpStatus || httpBusy) return;
+    const port = httpPortValue() ?? httpStatus.portSetting;
+    setHttpBusy(true);
+    setHttpError(null);
+    try {
+      const next = httpStatus.running
+        ? await api.startHarnessMcpHttpServer(port, httpAllowLan, true)
+        : await api.startHarnessMcpHttpServer(port, httpAllowLan, true).then(() =>
+            api.stopHarnessMcpHttpServer(),
+          );
+      setHttpStatus(next);
+      setSelfTestResult(null);
+      onToast("success", "已重置 HTTP MCP 访问 Token（旧 Token 立即失效）");
+    } catch (error) {
+      setHttpError(errorDetail(error));
+    } finally {
+      setHttpBusy(false);
+    }
+  };
+
+  const renderConnect = () => {
+    // Android / mobile builds do not host the local stdio MCP server; they only
+    // queue tasks and relay them. Show a clear guide instead of desktop-only
+    // "noteforge-mcp not found" diagnostics and self-test controls.
+    if (httpStatus?.supported === false) {
+      return (
+        <div className="space-y-3" data-testid="harness-mobile-guide">
+          <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-3 text-meta leading-relaxed text-ink-700">
+            <p className="text-xs font-bold text-ink-800">移动端接入说明</p>
+            <p className="mt-1">
+              移动端负责发题与自动中继同步，本地 MCP 服务请在电脑端知枢的「Harness → 接入」开启与配置。
+            </p>
+            <p className="mt-1 text-ink-500">
+              在手机 / 平板上把题目、页面截图或闪卡放进待整理队列，会自动同步到电脑；电脑上的
+              WorkBuddy / DeepSeek Harness 领取任务后写回的解答笔记与闪卡会再同步回本设备。
+            </p>
+          </div>
+          {mcpInfo?.promptExample && (
+            <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-ink-800">对 Harness 说的一句话</p>
+                  <p className="mt-1 text-meta leading-relaxed text-ink-600">{mcpInfo.promptExample}</p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="harness-copy-prompt"
+                  onClick={() => void handleCopy("prompt", mcpInfo.promptExample, "指令")}
+                  className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+                >
+                  {copiedKey === "prompt" ? <CheckIcon className="h-3 w-3" /> : null}
+                  {copiedKey === "prompt" ? "已复制" : "复制"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+    if (mcpError) {
+      return (
+        <p className="rounded-lg border border-vermilion-500/20 bg-vermilion-500/10 px-3 py-2 text-xs text-vermilion-700">
+          读取 MCP 接入信息失败：{mcpError}
+        </p>
+      );
+    }
+    if (!mcpInfo) {
+      return (
+        <p className="flex items-center gap-2 text-meta text-ink-500">
+          <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> 正在读取 MCP 接入信息…
+        </p>
+      );
+    }
+    const blocks: Array<{ key: string; title: string; hint: string; code: string }> = [
+      {
+        key: "workbuddy",
+        title: "WorkBuddy（~/.workbuddy-ai/mcp.json）",
+        hint: "把下面的 noteforge 条目合并进 mcpServers（已有其它服务时只取 \"noteforge\" 这一项），保存后重启 WorkBuddy 或重新连接 MCP。",
+        code: mcpInfo.workbuddyConfig,
+      },
+      {
+        key: "dsh",
+        title: "DeepSeek Harness（~/.dsh/profiles/<profile>/cordis.patch.yml）",
+        hint: "写入对应 profile 的 cordis.patch.yml（如 headless profile），再用该 profile 启动 dsh。",
+        code: mcpInfo.dshConfig,
+      },
+    ];
+    const httpBlocks =
+      httpStatus?.running && httpStatus.token
+        ? (() => {
+            const built = buildMcpHttpBlocks(httpStatus);
+            return [
+              {
+                key: "http-workbuddy",
+                title: "远程 HTTP · WorkBuddy（mcp.json，可填其它电脑上的知枢地址）",
+                hint: "支持 Streamable HTTP 的客户端直接填 URL + Bearer Token；不要与其它 noteforge stdio 条目重复同名。",
+                code: built.workbuddyHttp,
+              },
+              {
+                key: "http-gemini",
+                title: "远程 HTTP · Gemini CLI（~/.gemini/settings.json）",
+                hint: "Gemini CLI 使用 httpUrl 字段接入 MCP；启动 gemini 后用 /mcp 确认 noteforge 已连接。",
+                code: built.geminiCli,
+              },
+              {
+                key: "http-claude",
+                title: "远程 HTTP · Claude Code（终端执行）",
+                hint: "在终端运行该命令把知枢注册为远程 HTTP MCP 服务。",
+                code: built.claudeCodeCommand,
+              },
+              {
+                key: "http-cursor",
+                title: "远程 HTTP · Cursor / 通用 MCP 客户端（mcp.json）",
+                hint: "放入 .cursor/mcp.json 或支持 Streamable HTTP 的客户端配置即可；多端并行时可在提示词里写明 worker_id 匹配任务。",
+                code: built.cursorHttp,
+              },
+              {
+                key: "http-codex",
+                title: "远程 HTTP · Codex CLI（~/.codex/config.toml）",
+                hint: "追加到 Codex 的 config.toml 后重启即可直接调用知枢 MCP。",
+                code: built.codexToml,
+              },
+            ];
+          })()
+        : [];
+    return (
+      <div className="space-y-4">
+        <div className="rounded-xl border border-ink-900/10 bg-paper-100/70 px-3 py-2.5 text-meta leading-relaxed text-ink-600">
+          <p className="font-semibold text-ink-800">本地 MCP 服务：noteforge-study（stdio）</p>
+          <p className="mt-1 break-all">
+            可执行文件：
+            <code className="rounded bg-ink-900/[0.06] px-1">{mcpInfo.mcpExe}</code>{" "}
+            {mcpInfo.mcpExeExists ? (
+              <span className="text-emerald-700">已就绪</span>
+            ) : (
+              <span className="text-vermilion-600">
+                未找到——请先构建 noteforge-mcp（src-tauri/target/release/noteforge-mcp.exe）
+              </span>
+            )}
+          </p>
+          <p className="mt-1 break-all">
+            数据目录：<code className="rounded bg-ink-900/[0.06] px-1">{mcpInfo.dataDir}</code>
+          </p>
+          <p className="mt-1.5 flex flex-wrap gap-1">
+            {mcpInfo.tools.map((tool) => (
+              <span
+                key={tool}
+                className="rounded-md border border-ink-900/10 bg-paper-50 px-1.5 py-0.5 font-mono text-meta text-ink-600"
+              >
+                {tool}
+              </span>
+            ))}
+          </p>
+          <p className="mt-1.5 text-meta text-ink-500">
+            平板投递的任务与题目截图会通过「WebDAV 云端 / 局域网」自动中继到电脑队列；harness 领取后独占 15 分钟租约，写回的笔记、闪卡和完成状态再同步回平板。
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2.5" data-testid="harness-self-test-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-bold text-ink-800">MCP 服务自检</p>
+              <p className="mt-0.5 text-meta text-ink-500">
+                实际拉起 noteforge-mcp 跑一次 initialize、tools/list 与 list_bookshelf（HTTP 开启时一并验证 HTTP 鉴权与调用）。
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="harness-self-test"
+              disabled={selfTesting}
+              onClick={() => void handleSelfTest()}
+              className="btn-primary !px-3 !py-1.5 text-xs"
+            >
+              {selfTesting && <LoaderIcon className="h-3.5 w-3.5 animate-spin" />}
+              {selfTesting ? "自检中…" : "一键自检 MCP"}
+            </button>
+          </div>
+          {selfTestError && (
+            <p className="mt-2 text-meta text-vermilion-600">{selfTestError}</p>
+          )}
+          {selfTestResult && (
+            <div
+              data-testid="harness-self-test-result"
+              className={`mt-2 rounded-lg px-2.5 py-2 text-meta leading-relaxed ${
+                selfTestResult.ok
+                  ? "bg-emerald-500/10 text-emerald-800"
+                  : "bg-vermilion-500/10 text-vermilion-700"
+              }`}
+            >
+              <p className="font-semibold">
+                {selfTestResult.ok ? "自检通过" : "自检未通过"} · stdio{" "}
+                {selfTestResult.stdioOk ? `正常（${selfTestResult.latencyMs} ms）` : "失败"}
+                {selfTestResult.httpChecked
+                  ? ` · HTTP ${selfTestResult.httpOk ? "正常" : "异常"}`
+                  : " · HTTP 未开启（已跳过）"}
+              </p>
+              {selfTestResult.serverName && (
+                <p className="mt-0.5">
+                  服务：{selfTestResult.serverName}（协议 {selfTestResult.protocolVersion}）· 工具 {selfTestResult.toolCount} 个
+                  {selfTestResult.bookshelfCount !== null ? ` · 书架 ${selfTestResult.bookshelfCount} 门课程` : ""}
+                </p>
+              )}
+              {selfTestResult.httpDetail && <p className="mt-0.5">{selfTestResult.httpDetail}</p>}
+              {selfTestResult.error && <p className="mt-0.5">{selfTestResult.error}</p>}
+            </div>
+          )}
+        </div>
+
+        {httpStatus?.supported && (
+          <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.04] px-3 py-2.5" data-testid="harness-http-card">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-ink-800">
+                  Streamable HTTP 远程接入{" "}
+                  <span className={httpStatus.running ? "text-emerald-700" : "text-ink-500"}>
+                    {httpStatus.running ? "运行中" : "未开启"}
+                  </span>
+                </p>
+                <p className="mt-0.5 text-meta text-ink-500">
+                  让不在同一台电脑上的 harness（如另一台机器上的 Gemini CLI / WorkBuddy）通过网络连入本机知枢。无需 API Key，用的是 harness 自带的模型额度。
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="harness-http-toggle"
+                disabled={httpBusy}
+                onClick={() => void handleHttpToggle()}
+                className={httpStatus.running ? "btn-ghost !px-3 !py-1.5 text-xs" : "btn-primary !px-3 !py-1.5 text-xs"}
+              >
+                {httpBusy && <LoaderIcon className="h-3.5 w-3.5 animate-spin" />}
+                {httpStatus.running ? "停止服务" : "启动 HTTP 服务"}
+              </button>
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-3 text-meta text-ink-600">
+              <label className="flex items-center gap-1.5">
+                <span>端口</span>
+                <input
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  data-testid="harness-http-port"
+                  value={httpPortInput}
+                  disabled={httpStatus.running || httpBusy}
+                  onChange={(e) => setHttpPortInput(e.target.value)}
+                  className="field w-20 !px-2 !py-1 text-xs"
+                />
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  data-testid="harness-http-allow-lan"
+                  checked={httpAllowLan}
+                  disabled={httpStatus.running || httpBusy}
+                  onChange={(e) => setHttpAllowLan(e.target.checked)}
+                />
+                允许局域网其它设备连接（监听 0.0.0.0，带 Token 鉴权）
+              </label>
+            </div>
+
+            {httpStatus.running && (
+              <div className="mt-2 space-y-1 text-meta text-ink-600">
+                <p className="break-all">
+                  接入地址：<code className="rounded bg-ink-900/[0.06] px-1">{httpStatus.url}</code>{" "}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy("http-url", httpStatus.url, "接入地址")}
+                    className="text-ocean-700 underline"
+                  >
+                    复制
+                  </button>
+                </p>
+                <p className="break-all">
+                  访问 Token：<code className="rounded bg-ink-900/[0.06] px-1">{httpStatus.token}</code>{" "}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy("http-token", httpStatus.token, "访问 Token")}
+                    className="text-ocean-700 underline"
+                  >
+                    复制 Token
+                  </button>
+                  {" · "}
+                  <button
+                    type="button"
+                    data-testid="harness-http-reset-token"
+                    disabled={httpBusy}
+                    onClick={() => void handleHttpResetToken()}
+                    className="text-vermilion-700 underline"
+                  >
+                    重置 Token
+                  </button>
+                </p>
+              </div>
+            )}
+            {httpError && <p className="mt-2 text-meta text-vermilion-600">{httpError}</p>}
+          </div>
+        )}
+
+        {httpBlocks.map((block) => (
+          <div key={block.key} className="rounded-xl border border-ocean-500/25 bg-paper-50 px-3 py-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-ink-800">{block.title}</p>
+                <p className="mt-0.5 text-meta leading-relaxed text-ink-500">{block.hint}</p>
+              </div>
+              <button
+                type="button"
+                data-testid={`harness-copy-${block.key}`}
+                onClick={() => void handleCopy(block.key, block.code, block.title)}
+                className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+              >
+                {copiedKey === block.key ? <CheckIcon className="h-3 w-3" /> : null}
+                {copiedKey === block.key ? "已复制" : "复制"}
+              </button>
+            </div>
+            <pre className="mt-2 max-h-56 overflow-auto rounded-lg bg-ink-900/[0.06] px-2.5 py-2 font-mono text-meta leading-relaxed text-ink-700">
+              <code className="whitespace-pre">{block.code}</code>
+            </pre>
+          </div>
+        ))}
+
+        <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-ink-800">对 Harness 说的一句话</p>
+              <p className="mt-1 text-meta leading-relaxed text-ink-600">{mcpInfo.promptExample}</p>
+            </div>
+            <button
+              type="button"
+              data-testid="harness-copy-prompt"
+              onClick={() => void handleCopy("prompt", mcpInfo.promptExample, "指令")}
+              className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+            >
+              {copiedKey === "prompt" ? <CheckIcon className="h-3 w-3" /> : null}
+              {copiedKey === "prompt" ? "已复制" : "复制"}
+            </button>
+          </div>
+        </div>
+
+        {blocks.map((block) => (
+          <div key={block.key} className="rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-ink-800">{block.title}</p>
+                <p className="mt-0.5 text-meta leading-relaxed text-ink-500">{block.hint}</p>
+              </div>
+              <button
+                type="button"
+                data-testid={`harness-copy-${block.key}`}
+                onClick={() => void handleCopy(block.key, block.code, block.title)}
+                className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+              >
+                {copiedKey === block.key ? <CheckIcon className="h-3 w-3" /> : null}
+                {copiedKey === block.key ? "已复制" : "复制"}
+              </button>
+            </div>
+            <pre className="mt-2 max-h-56 overflow-auto rounded-lg bg-ink-900/[0.06] px-2.5 py-2 font-mono text-meta leading-relaxed text-ink-700">
+              <code className="whitespace-pre">{block.code}</code>
+            </pre>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink-900/40 p-3 backdrop-blur-sm sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="harness-panel-title"
+        data-testid="harness-panel"
+        className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border border-ink-900/10 bg-paper-50 shadow-card"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-ink-900/10 px-4 py-3 sm:px-5">
+          <div className="min-w-0">
+            <h3 id="harness-panel-title" className="font-display text-base font-bold text-ink-900">
+              交给 Harness 整理
+            </h3>
+            <p className="mt-0.5 text-meta leading-relaxed text-ink-500">
+              把题目 / 页面截图 / 闪卡列表放进队列（平板与电脑自动同步），电脑上的 WorkBuddy、Gemini CLI
+              等 MCP 客户端领取后写回解答笔记与闪卡。
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="harness-close"
+            onClick={onClose}
+            className="min-h-[32px] shrink-0 rounded-lg px-2.5 text-xs font-semibold text-ink-500 hover:bg-ink-900/[0.06]"
+          >
+            关闭
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-900/10 px-4 py-2 sm:px-5">
+          <div className="flex gap-1 rounded-xl bg-ink-900/[0.05] p-0.5" role="tablist">
+            {(
+              [
+                { id: "queue", label: `待整理队列${openCount > 0 ? ` (${openCount})` : ""}` },
+                { id: "flashcards", label: "发送闪卡" },
+                { id: "connect", label: "接入 Harness" },
+              ] as Array<{ id: HarnessSection; label: string }>
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={section === tab.id}
+                data-testid={`harness-tab-${tab.id}`}
+                onClick={() => setSection(tab.id)}
+                className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                  section === tab.id
+                    ? "bg-paper-50 text-ink-900 shadow-sm"
+                    : "text-ink-500 hover:text-ink-800"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2 text-meta text-ink-500">
+            <span>
+              共 {tasks.length} 条 · 已完成 {doneCount}
+            </span>
+            <button
+              type="button"
+              data-testid="harness-refresh"
+              onClick={() => void refresh()}
+              disabled={refreshing}
+              title="刷新队列"
+              className="inline-flex items-center gap-1 rounded-lg border border-ink-900/10 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-600 hover:bg-ink-900/[0.04] disabled:opacity-50"
+            >
+              <RefreshIcon className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+              刷新
+            </button>
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 sm:px-5">
+          {section === "queue" && renderQueue()}
+          {section === "flashcards" && renderFlashcards()}
+          {section === "connect" && renderConnect()}
+        </div>
+      </div>
+    </div>
+  );
+}

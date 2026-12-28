@@ -1,0 +1,373 @@
+-- NoteForge / 知枢 — schema v8
+-- Harness cross-device relay + claim leases:
+-- 1) harness_tasks gains capture metadata (content-addressed PNG relay) and
+--    claim lease fields so multiple harnesses do not re-process the same task.
+-- 2) sync_changes CHECK constraint is widened with 'harness_task' and change
+--    triggers + backfill are added so WebDAV v2 feeds carry queue changes.
+
+ALTER TABLE harness_tasks ADD COLUMN capture_file_name TEXT;
+ALTER TABLE harness_tasks ADD COLUMN capture_sha256 TEXT;
+ALTER TABLE harness_tasks ADD COLUMN claimed_by TEXT;
+ALTER TABLE harness_tasks ADD COLUMN lease_expires_at TEXT;
+
+-- Rebuild sync_changes without renaming the original table (renaming would
+-- rewrite existing triggers on other tables to point at the old table name).
+CREATE TABLE sync_changes_new (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id    TEXT NOT NULL,
+    entity_type  TEXT NOT NULL CHECK (entity_type IN ('course', 'note', 'flashcard', 'document', 'excerpt', 'annotation', 'review_log', 'harness_task')),
+    entity_id    TEXT NOT NULL,
+    op           TEXT NOT NULL CHECK (op IN ('upsert', 'purge')),
+    hlc          TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+INSERT INTO sync_changes_new (seq, device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT seq, device_id, entity_type, entity_id, op, hlc, created_at FROM sync_changes;
+DROP TRIGGER IF EXISTS sync_courses_ai;
+DROP TRIGGER IF EXISTS sync_courses_au;
+DROP TRIGGER IF EXISTS sync_courses_ad;
+DROP TRIGGER IF EXISTS sync_notes_ai;
+DROP TRIGGER IF EXISTS sync_notes_au;
+DROP TRIGGER IF EXISTS sync_notes_ad;
+DROP TRIGGER IF EXISTS sync_flashcards_ai;
+DROP TRIGGER IF EXISTS sync_flashcards_au;
+DROP TRIGGER IF EXISTS sync_flashcards_ad;
+DROP TRIGGER IF EXISTS sync_documents_ai;
+DROP TRIGGER IF EXISTS sync_documents_au;
+DROP TRIGGER IF EXISTS sync_documents_ad;
+DROP TRIGGER IF EXISTS sync_excerpts_ai;
+DROP TRIGGER IF EXISTS sync_excerpts_au;
+DROP TRIGGER IF EXISTS sync_excerpts_ad;
+DROP TRIGGER IF EXISTS sync_annotations_ai;
+DROP TRIGGER IF EXISTS sync_annotations_au;
+DROP TRIGGER IF EXISTS sync_annotations_ad;
+DROP TRIGGER IF EXISTS sync_review_logs_ai;
+DROP TRIGGER IF EXISTS sync_review_logs_au;
+DROP TRIGGER IF EXISTS sync_review_logs_ad;
+-- Also drop triggers added by later migrations (0010) that reference
+-- sync_changes, so replaying this migration on a rewound schema never trips
+-- over a stale trigger during the table rename below.
+DROP TRIGGER IF EXISTS sync_deadlines_ai;
+DROP TRIGGER IF EXISTS sync_deadlines_au;
+DROP TRIGGER IF EXISTS sync_deadlines_ad;
+DROP TABLE sync_changes;
+ALTER TABLE sync_changes_new RENAME TO sync_changes;
+CREATE INDEX IF NOT EXISTS idx_sync_changes_entity ON sync_changes (entity_type, entity_id, seq DESC);
+
+-- Recreate the 21 base triggers dropped above so they point at the rebuilt table.
+CREATE TRIGGER IF NOT EXISTS sync_courses_ai AFTER INSERT ON courses
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'course', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_courses_au AFTER UPDATE ON courses
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'course', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_courses_ad AFTER DELETE ON courses
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'course' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'course', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_notes_ai AFTER INSERT ON notes
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'note', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_notes_au AFTER UPDATE ON notes
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'note', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_notes_ad AFTER DELETE ON notes
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'note' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'note', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_flashcards_ai AFTER INSERT ON flashcards
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'flashcard', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_flashcards_au AFTER UPDATE ON flashcards
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'flashcard', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_flashcards_ad AFTER DELETE ON flashcards
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'flashcard' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'flashcard', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_documents_ai AFTER INSERT ON documents
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'document', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_documents_au AFTER UPDATE ON documents
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'document', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_documents_ad AFTER DELETE ON documents
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'document' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'document', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_excerpts_ai AFTER INSERT ON excerpts
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'excerpt', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_excerpts_au AFTER UPDATE ON excerpts
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'excerpt', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_excerpts_ad AFTER DELETE ON excerpts
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'excerpt' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'excerpt', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_annotations_ai AFTER INSERT ON annotations
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'annotation', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_annotations_au AFTER UPDATE ON annotations
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'annotation', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_annotations_ad AFTER DELETE ON annotations
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'annotation' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'annotation', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_review_logs_ai AFTER INSERT ON card_review_logs
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'review_log', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_review_logs_au AFTER UPDATE ON card_review_logs
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'review_log', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_review_logs_ad AFTER DELETE ON card_review_logs
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'review_log' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'review_log', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+-- Backfill existing tasks with fresh seq values so peers with advanced cursors
+-- still receive pre-existing tasks from this device's feed.
+INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'harness_task', id, 'upsert',
+       printf('%020d-%010d-%s',
+              MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+              CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER) + rowid,
+              (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM harness_tasks;
+
+CREATE TRIGGER IF NOT EXISTS sync_harness_tasks_ai AFTER INSERT ON harness_tasks
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'harness_task', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_harness_tasks_au AFTER UPDATE ON harness_tasks
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'harness_task', NEW.id, 'upsert',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;
+
+CREATE TRIGGER IF NOT EXISTS sync_harness_tasks_ad AFTER DELETE ON harness_tasks
+WHEN COALESCE((SELECT value FROM app_settings WHERE key = 'sync_suppress'), '0') <> '1'
+BEGIN
+    UPDATE app_settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_local_counter';
+    DELETE FROM sync_changes WHERE entity_type = 'harness_task' AND entity_id = OLD.id;
+    INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+    SELECT (SELECT value FROM app_settings WHERE key = 'sync_device_id'), 'harness_task', OLD.id, 'purge',
+           printf('%020d-%010d-%s',
+                  MAX(CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST((SELECT value FROM app_settings WHERE key = 'sync_hlc_floor') AS INTEGER)),
+                  CAST((SELECT value FROM app_settings WHERE key = 'sync_local_counter') AS INTEGER),
+                  (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
+           strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+END;

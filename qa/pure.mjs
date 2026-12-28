@@ -1,0 +1,486 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { aiAnswerNoteTitle, distillAiFlashcardAnswer, isLocalModelEndpoint } from "../src/lib/format.ts";
+import { sanitizePdfText } from "../src/lib/pdfText.ts";
+import {
+  daysUntilDue,
+  describeDeadline,
+  formatDeadlineDate,
+  sortDeadlines,
+} from "../src/lib/deadlines.ts";
+import {
+  dismissReminderForDay,
+  normalizeReminderSettings,
+  normalizeReminderTime,
+  shouldShowReminder,
+} from "../src/lib/reminder.ts";
+import {
+  mistakeMastery,
+  mistakeReasonOf,
+  mistakeReasonTag,
+  splitMistakeTags,
+  toggleMistakeReason,
+} from "../src/lib/mistake.ts";
+import {
+  cleanDraftBody,
+  draftFlashcardFromExcerpt,
+  draftFlashcardFromNote,
+  firstSentence,
+} from "../src/lib/flashcardDrafts.ts";
+import { normalizeThemeMode, resolveThemeMode } from "../src/lib/theme.ts";
+import { computeStudyStats } from "../src/lib/studyStats.ts";
+import {
+  buildMcpHttpBlocks,
+  countOpenHarnessTasks,
+  describeHarnessCompletion,
+  harnessTaskSignature,
+  parseDocWikilink,
+} from "../src/lib/harness.ts";
+
+// Load the pure preview helpers from NotePanel.tsx (TSX/React cannot be imported directly).
+const notePanelSource = readFileSync(new URL("../src/components/NotePanel.tsx", import.meta.url), "utf8");
+const pureBlock = notePanelSource
+  .split("// ---- preview-markdown-pure:start ----")[1]
+  .split("// ---- preview-markdown-pure:end ----")[0];
+const { buildPreviewMarkdown, previewMarkdown } = await import(
+  `data:text/javascript;charset=utf-8,${encodeURIComponent(stripTypeScriptTypes(pureBlock))}`
+);
+
+// Load the pure inline-unescape helpers from MathRichText.tsx (TSX/React cannot be imported directly).
+const mathRichTextSource = readFileSync(new URL("../src/components/MathRichText.tsx", import.meta.url), "utf8");
+const unescapeBlock = mathRichTextSource
+  .split("// ---- richtext-unescape-pure:start ----")[1]
+  .split("// ---- richtext-unescape-pure:end ----")[0];
+const { unescapeMarkdownInline, RICH_TEXT_INLINE_TOKENS } = await import(
+  `data:text/javascript;charset=utf-8,${encodeURIComponent(stripTypeScriptTypes(unescapeBlock))}`
+);
+
+const checks = [];
+function check(name, fn) {
+  try {
+    fn();
+    checks.push({ name, ok: true });
+    console.log(`  PASS  ${name}`);
+  } catch (error) {
+    checks.push({ name, ok: false });
+    console.log(`  FAIL  ${name} — ${error.message}`);
+  }
+}
+
+// NF-056: AI answer → note title
+check("NF-056 取首个标题，去掉 ## 标记", () => {
+  const title = aiAnswerNoteTitle("## 一句话解释\n矩阵的秩是矩阵中线性无关的行（或列）的最大数量。");
+  assert.equal(title, "AI 解答：一句话解释");
+  assert.ok(!title.includes("#"));
+});
+
+check("NF-056 无标题时取首句纯文本并去掉加粗 / 列表 / 公式标记", () => {
+  const md = "**矩阵的秩**是矩阵中线性无关的行（或列）的最大数量。求法如下：\n- 行化简\n- 数非零行";
+  assert.equal(aiAnswerNoteTitle(md), "AI 解答：矩阵的秩是矩阵中线性无关的行（或列）的最大数量。");
+});
+
+check("NF-056 超长首句在逗号处断开并带省略号，不保留 ## 或裸截断", () => {
+  const md = "## 矩阵的秩\n\n矩阵的秩是矩阵中线性无关的行（或列）的最大数量，也就是非零子式的最高阶数。";
+  const title = aiAnswerNoteTitle(md);
+  assert.equal(title, "AI 解答：矩阵的秩");
+  const bodyTitle = aiAnswerNoteTitle(md.split("\n\n")[1]);
+  assert.ok(bodyTitle.endsWith("…"), bodyTitle);
+  assert.ok(!bodyTitle.includes("##"));
+  assert.ok(bodyTitle.includes("最大数量"), bodyTitle);
+});
+
+check("NF-056 空回答兜底", () => {
+  assert.equal(aiAnswerNoteTitle("   \n##   \n"), "AI 解答：回答");
+  assert.equal(aiAnswerNoteTitle("```\ncode only\n```"), "AI 解答：code only");
+});
+
+check("NF-074 通用标题「题目」不作为笔记标题，改用正文首句", () => {
+  const md = "## 题目\n\n求矩阵 A = [[2,1,0],[0,2,0],[0,0,3]] 的特征值与特征向量，并判断 A 是否可对角化。请给出完整解题步骤。\n\n### 1. 求特征值\n略";
+  const title = aiAnswerNoteTitle(md, "AI 解答：", 48);
+  assert.ok(!title.includes("题目"), title);
+  assert.ok(title.includes("求矩阵"), title);
+  assert.ok(title.endsWith("…"), title);
+  assert.ok(!title.includes("##"), title);
+  // Real headings keep working as titles.
+  assert.equal(aiAnswerNoteTitle("## 一句话解释\n矩阵的秩是线性无关的行（或列）的最大数量。"), "AI 解答：一句话解释");
+});
+
+check("NF-074 题干被独立公式块拆成多行时跳过公式块并拼成完整标题", () => {
+  const md =
+    "## 题目\n\n求矩阵  \n\\[\nA=\\begin{pmatrix}\n2&1&0\\\\\n0&2&0\\\\\n0&0&3\n\\end{pmatrix}\n\\]\n的特征值与特征向量，并判断 \\(A\\) 是否可对角化。\n\n## 1. 求特征值\n略";
+  const title = aiAnswerNoteTitle(md, "AI 解答：", 48);
+  assert.equal(title, "AI 解答：求矩阵的特征值与特征向量，并判断 A 是否可对角化。");
+  assert.ok(!title.includes("\\"), title);
+  assert.ok(!title.includes("题目"), title);
+  // A real heading followed by a formula block is still the title.
+  assert.equal(aiAnswerNoteTitle("## 解题思路\n\n\\[\nx=2\n\\]\n\n所以 x=2 是唯一解。"), "AI 解答：解题思路");
+});
+
+// NF-058: AI answer → flashcard draft
+check("NF-058 默认背面提炼「一句话解释 / 要点」小节", () => {
+  const md = "## 一句话解释\n矩阵的秩是线性无关的行向量的最大个数。\n\n## 求法\n1. 行化简\n2. 数非零行\n\n## 参考答案\n略";
+  const back = distillAiFlashcardAnswer(md);
+  assert.equal(back, "矩阵的秩是线性无关的行向量的最大个数。");
+  assert.ok(!back.includes("##"));
+});
+
+check("NF-058 无关键小节时取首段正文，跳过标题与代码块", () => {
+  const md = "### 方法\n\n行化简后数非零行，就是矩阵的秩。\n\n## 例子\n继续说明。";
+  assert.equal(distillAiFlashcardAnswer(md), "行化简后数非零行，就是矩阵的秩。");
+});
+
+check("NF-058 默认背面不带上小节末尾的分隔线 ---", () => {
+  const md = "## 一句话理解矩阵的秩\n矩阵的秩是线性无关行向量的最大个数。\n\n---\n\n## 自测题\n求 r(A)。";
+  assert.equal(distillAiFlashcardAnswer(md), "矩阵的秩是线性无关行向量的最大个数。");
+});
+
+check("NF-058 超长小节在句末截断", () => {
+  const sentence = "矩阵的秩等于行阶梯形中非零行的个数。".repeat(20);
+  const back = distillAiFlashcardAnswer(`## 要点\n${sentence}`);
+  assert.ok(back.length <= 220, String(back.length));
+  assert.ok(back.endsWith("。"), back.slice(-8));
+});
+
+check("NF-075 提炼闪卡背面不截断公式块：结论为整段公式时保留完整公式", () => {
+  const md =
+    "## 题目\n略\n\n## 结论\n\n\\[\n\\boxed{\n\\begin{aligned}\n&\\text{特征值： } \\lambda=2 \\text{（代数重数 }2\\text{）},\\quad \\lambda=3 \\text{（代数重数 }1\\text{）};\\\\[4pt]\n&\\lambda=2 \\text{ 的特征向量： } c\\begin{pmatrix}1\\\\0\\\\0\\end{pmatrix},\\quad c\\neq 0;\\\\[4pt]\n&\\lambda=3 \\text{ 的特征向量： } c\\begin{pmatrix}0\\\\0\\\\1\\end{pmatrix},\\quad c\\neq 0;\\\\[4pt]\n&\\text{因为 } \\lambda=2 \\text{ 的几何重数 }1<2=\\text{代数重数，所以 }A\\text{ 不可对角化。}\n\\end{aligned}\n}\n\\]\n\n事实上，\\(A\\) 中含有一个 Jordan 块。";
+  const back = distillAiFlashcardAnswer(md);
+  assert.ok(back.startsWith("\\["), back.slice(0, 12));
+  assert.ok(back.endsWith("\\]"), back.slice(-12));
+  assert.ok(back.includes("\\end{aligned}"), back.slice(-40));
+  assert.ok(back.includes("不可对角化"), back.slice(-40));
+  assert.ok(!back.includes("Jordan"), back.slice(-30));
+  // Prose followed by a formula: the cut lands before the formula, never inside it.
+  const mixed = "## 结论\n" + "这是一段很长的结论文字。".repeat(30) + "\n\\[\nx=1\n\\]";
+  const m = distillAiFlashcardAnswer(mixed);
+  assert.ok(!m.includes("\\["), m.slice(-20));
+  assert.ok(m.endsWith("。"), m.slice(-8));
+});
+
+check("NF-076 无关键小节时闪卡背面优先取结论/boxed 总结，而非开头的「设 A=…」", () => {
+  const md =
+    "设 \\(A=\\begin{pmatrix}2&1&0\\\\0&2&0\\\\0&0&3\\end{pmatrix}\\).\n\n## 1. 求特征值\n\n计算得特征值为 2,2,3。\n\n## 3. 判断是否可对角化\n\n因此矩阵 \\(A\\) **不可对角化**。\n\n\\[\n\\boxed{\n\\begin{aligned}\n&\\text{特征值： }2,2,3;\\\\\n&A\\text{ 不可对角化。}\n\\end{aligned}\n}\n\\]\n\n补充：含有 2 阶若尔当块。";
+  const back = distillAiFlashcardAnswer(md);
+  assert.ok(back.startsWith("\\["), back.slice(0, 12));
+  assert.ok(back.endsWith("\\]"), back.slice(-12));
+  assert.ok(back.includes("不可对角化"), back.slice(-30));
+  assert.ok(!back.includes("若尔当"), back.slice(-30));
+  // Without a boxed summary the last concluding paragraph wins.
+  const noBox = "设 \\(x=1\\)。\n\n## 步骤\n\n代入计算。\n\n因此 \\(x=2\\) 是唯一解。\n\n补充：另一种方法略。";
+  assert.equal(distillAiFlashcardAnswer(noBox), "因此 \\(x=2\\) 是唯一解。");
+});
+
+check("NF-077 隐私提示按实际 Base URL 判断是否本机模型", () => {
+  assert.equal(isLocalModelEndpoint("ollama", "http://localhost:11434/v1"), true);
+  assert.equal(isLocalModelEndpoint("ollama", "http://127.0.0.1:11434/v1"), true);
+  assert.equal(isLocalModelEndpoint("ollama", "http://[::1]:11434/v1"), true);
+  assert.equal(isLocalModelEndpoint("ollama", "https://api.deepseek.com"), false);
+  assert.equal(isLocalModelEndpoint("openai_compatible", "http://localhost:8080/v1"), false);
+  assert.equal(isLocalModelEndpoint("ollama", "not a url"), false);
+});
+
+// NF-062: PDF text sanitisation
+check("NF-062 摘要清洗 PUA（BMP 与补充平面）、控制字符与零宽字符", () => {
+  const raw = "矩阵的秩\u{A3AC}线性无关 \u{E000}\u{100000}\u{100000}第三节 向量组的秩 ８１ \u{100000}\u{200B}\u{0007}\u{FFFD}";
+  assert.equal(sanitizePdfText(raw), "矩阵的秩，线性无关 第三节 向量组的秩 ８１");
+});
+
+check("NF-062 折叠连续空白与换行", () => {
+  assert.equal(sanitizePdfText("  矩阵的秩  \n\n  线性无关\t个数  "), "矩阵的秩 线性无关 个数");
+});
+
+
+// SG-06: deadline relative labels and ordering
+check("SG-06 截止日相对文案：逾期 / 今天 / 明天 / 3 天内 / 以后 / 已完成", () => {
+  const now = new Date(2026, 11, 26, 21, 0, 0);
+  assert.deepEqual(describeDeadline({ dueDate: "2026-12-25", done: false }, now), { relative: "已逾期 1 天", tone: "overdue", days: -1 });
+  assert.deepEqual(describeDeadline({ dueDate: "2026-12-26", done: false }, now), { relative: "今天截止", tone: "today", days: 0 });
+  assert.deepEqual(describeDeadline({ dueDate: "2026-12-27", done: false }, now), { relative: "明天截止", tone: "soon", days: 1 });
+  assert.deepEqual(describeDeadline({ dueDate: "2026-12-29", done: false }, now), { relative: "3 天后截止", tone: "soon", days: 3 });
+  assert.equal(describeDeadline({ dueDate: "2026-12-30", done: false }, now).tone, "normal");
+  assert.equal(describeDeadline({ dueDate: "2026-12-25", done: true }, now).tone, "done");
+  assert.equal(daysUntilDue("2026-02-30", now), null);
+  assert.equal(formatDeadlineDate("2026-12-28"), "12月28日");
+});
+
+check("SG-06 截止事项排序：未完成按日期升序在前，已完成在后", () => {
+  const sorted = sortDeadlines([
+    { id: "done", done: true, dueDate: "2026-12-01", createdAt: "2026-12-01T00:00:00Z" },
+    { id: "late", done: false, dueDate: "2027-01-10", createdAt: "2026-12-01T00:00:00Z" },
+    { id: "soon", done: false, dueDate: "2026-12-28", createdAt: "2026-12-02T00:00:00Z" },
+  ]);
+  assert.deepEqual(sorted.map((d) => d.id), ["soon", "late", "done"]);
+});
+
+// SG-08: reminder decision table
+check("SG-08 复习提醒：未开启 / 已忽略 / 计划完成 / 未到点都不提醒，到点且有余量才提醒", () => {
+  const now = new Date(2026, 11, 26, 20, 30, 0);
+  const base = { settings: { enabled: true, time: "20:00" }, now, todayPlan: 10, todayRemaining: 4, dismissed: false };
+  assert.deepEqual(shouldShowReminder(base), { show: true, remaining: 4, reason: "due" });
+  assert.equal(shouldShowReminder({ ...base, settings: { enabled: false, time: "20:00" } }).reason, "disabled");
+  assert.equal(shouldShowReminder({ ...base, dismissed: true }).reason, "dismissed");
+  assert.equal(shouldShowReminder({ ...base, todayRemaining: 0 }).reason, "done");
+  assert.equal(shouldShowReminder({ ...base, now: new Date(2026, 11, 26, 19, 59, 0) }).reason, "early");
+  assert.equal(shouldShowReminder({ ...base, settings: { enabled: true, time: "21:00" } }).reason, "early");
+});
+
+check("SG-08 提醒设置规范化：非法时间回退 20:00，enabled 仅显式 true 生效", () => {
+  assert.equal(normalizeReminderTime("7:00"), "20:00");
+  assert.equal(normalizeReminderTime("24:00"), "20:00");
+  assert.equal(normalizeReminderTime(" 07:05 "), "07:05");
+  assert.deepEqual(normalizeReminderSettings({ enabled: "yes", time: "99:99" }), { enabled: false, time: "20:00" });
+  assert.deepEqual(normalizeReminderSettings(null), { enabled: false, time: "20:00" });
+  assert.equal(typeof dismissReminderForDay, "function");
+});
+
+// SG-05: mistake reasons stored as prefixed tags
+check("SG-05 错因标签：错因：前缀解析、拆分与切换，不影响普通标签", () => {
+  assert.equal(mistakeReasonTag("概念不清"), "错因：概念不清");
+  assert.equal(mistakeReasonOf("错因：计算失误"), "计算失误");
+  assert.equal(mistakeReasonOf("错因："), null);
+  assert.equal(mistakeReasonOf("高数"), null);
+  const split = splitMistakeTags(["高数", "错因：概念不清", "期末", "错因：审题偏差"]);
+  assert.deepEqual(split.reasons, ["概念不清", "审题偏差"]);
+  assert.deepEqual(split.other, ["高数", "期末"]);
+  const toggled = toggleMistakeReason(["高数", "错因：概念不清"], "计算失误");
+  assert.deepEqual(toggled, ["高数", "错因：概念不清", "错因：计算失误"]);
+  assert.deepEqual(toggleMistakeReason(toggled, "概念不清"), ["高数", "错因：计算失误"]);
+});
+
+check("SG-05 错题掌握状态：无闪卡 / 复习中 / 全部进入复习为已掌握", () => {
+  const cards = [
+    { id: "c1", noteId: "m1", state: 0 },
+    { id: "c2", noteId: "m1", state: 2 },
+    { id: "c3", noteId: "m2", state: 2 },
+    { id: "c4", noteId: null, state: 0 },
+  ];
+  assert.deepEqual(mistakeMastery("m1", cards), { state: "learning", cardCount: 2 });
+  assert.deepEqual(mistakeMastery("m2", cards), { state: "mastered", cardCount: 1 });
+  assert.deepEqual(mistakeMastery("m3", cards), { state: "none", cardCount: 0 });
+});
+
+// SG-07: default flashcard drafts
+check("SG-07 摘录转闪卡默认草稿：正面取首句，背面保留全文并清掉截图与 OCR 前缀", () => {
+  const draft = draftFlashcardFromExcerpt({
+    title: "线性代数",
+    pageNumber: 9,
+    contentText: "> 图内文字（OCR）：由复合映射的定义可知，线性变换是特殊的线性映射。后面还有更多说明。\n![第 9 页](noteforge-clip://clip-1.png)",
+  });
+  assert.equal(draft.frontMd, "由复合映射的定义可知，线性变换是特殊的线性映射。");
+  assert.ok(draft.backMd.startsWith("由复合映射的定义可知"));
+  assert.ok(!draft.backMd.includes("noteforge-clip"));
+  assert.ok(!draft.backMd.includes("图内文字"));
+  const empty = draftFlashcardFromExcerpt({ title: "线代", pageNumber: 3, contentText: "![x](noteforge-clip://a.png)" });
+  assert.equal(empty.frontMd, "线代 · 第 3 页");
+  assert.equal(empty.backMd, "");
+});
+
+check("SG-07 笔记转闪卡默认草稿：正面取标题、背面取清理后的正文", () => {
+  const draft = draftFlashcardFromNote({ title: "矩阵的秩", contentMd: "## 定义\n\n矩阵的秩是线性无关行向量的最大个数。\n\n![截图](noteforge-clip://x.png)" });
+  assert.equal(draft.frontMd, "矩阵的秩");
+  assert.ok(draft.backMd.includes("矩阵的秩是线性无关行向量的最大个数。"));
+  assert.ok(!draft.backMd.includes("noteforge-clip"));
+  assert.equal(draftFlashcardFromNote({ title: "未命名笔记", contentMd: "第一句话说明问题。第二句。" }).frontMd, "第一句话说明问题。");
+  assert.equal(firstSentence("短句没有句号"), "短句没有句号");
+  assert.equal(cleanDraftBody("a\n\n\n\nb"), "a\n\nb");
+});
+
+// SG-09: theme mode resolution
+check("SG-09 主题模式：未知值回退 light，system 跟随系统", () => {
+  assert.equal(normalizeThemeMode("dark"), "dark");
+  assert.equal(normalizeThemeMode("sepia"), "light");
+  assert.equal(resolveThemeMode("system", true), "dark");
+  assert.equal(resolveThemeMode("system", false), "light");
+  assert.equal(resolveThemeMode("light", true), "light");
+  assert.equal(resolveThemeMode("dark", false), "dark");
+});
+
+// Harness bridge: doc page wikilinks + queue helpers
+check("H-01 parseDocWikilink 解析 doc:<id>#<page>|<label> 并回退默认标签", () => {
+  assert.deepEqual(parseDocWikilink("doc:d1#12|高数讲义 · 第 12 页"), {
+    docId: "d1",
+    page: 12,
+    label: "高数讲义 · 第 12 页",
+  });
+  assert.deepEqual(parseDocWikilink("doc:d1#12"), { docId: "d1", page: 12, label: "原题 · 第 12 页" });
+  assert.deepEqual(parseDocWikilink("doc:d1"), { docId: "d1", page: null, label: "原题" });
+  assert.equal(parseDocWikilink("doc:#3|第 3 页"), null);
+  assert.equal(parseDocWikilink("矩阵的秩"), null);
+});
+
+check("H-02 harnessTaskSignature 对状态 / 笔记 / 闪卡 / 错误变化敏感", () => {
+  const base = { id: "t1", status: "running", noteId: null, result: null, error: null };
+  const done = { id: "t1", status: "done", noteId: "n1", result: { noteTitle: "解答", cardsCreated: 2 }, error: null };
+  assert.notEqual(harnessTaskSignature(base), harnessTaskSignature(done));
+  assert.notEqual(
+    harnessTaskSignature(done),
+    harnessTaskSignature({ ...done, result: { noteTitle: "解答", cardsCreated: 3 } }),
+  );
+  assert.notEqual(harnessTaskSignature(done), harnessTaskSignature({ ...done, error: "超时" }));
+  assert.equal(harnessTaskSignature(done), harnessTaskSignature({ ...done }));
+});
+
+check("H-03 countOpenHarnessTasks 只统计等待中 / 处理中", () => {
+  assert.equal(
+    countOpenHarnessTasks([{ status: "pending" }, { status: "running" }, { status: "done" }, { status: "failed" }, { status: "canceled" }]),
+    2,
+  );
+  assert.equal(countOpenHarnessTasks([]), 0);
+});
+
+check("H-04 describeHarnessCompletion 汇总写回的笔记与闪卡", () => {
+  assert.equal(
+    describeHarnessCompletion({ title: "第 9 页", result: { noteTitle: "矩阵的秩：解答", cardsCreated: 2 } }),
+    "Harness 已完成「第 9 页」：笔记「矩阵的秩：解答」、2 张闪卡已写回",
+  );
+  assert.equal(describeHarnessCompletion({ title: "第 9 页", result: { cardsCreated: 1 } }), "Harness 已完成「第 9 页」：1 张闪卡已写回");
+  assert.equal(describeHarnessCompletion({ title: "第 9 页", result: null }), "Harness 已完成「第 9 页」");
+});
+
+check("H-05 buildMcpHttpBlocks 生成带 Bearer 鉴权的 WorkBuddy / Gemini CLI / Claude Code 配置", () => {
+  const blocks = buildMcpHttpBlocks({ running: true, url: "http://192.168.1.20:8766/mcp", token: "tok-abc" });
+  const wb = JSON.parse(blocks.workbuddyHttp);
+  assert.equal(wb.mcpServers.noteforge.type, "http");
+  assert.equal(wb.mcpServers.noteforge.url, "http://192.168.1.20:8766/mcp");
+  assert.equal(wb.mcpServers.noteforge.headers.Authorization, "Bearer tok-abc");
+  const gem = JSON.parse(blocks.geminiCli);
+  assert.equal(gem.mcpServers.noteforge.httpUrl, "http://192.168.1.20:8766/mcp");
+  assert.equal(gem.mcpServers.noteforge.headers.Authorization, "Bearer tok-abc");
+  assert.equal(gem.mcpServers.noteforge.url, undefined);
+  assert.ok(blocks.claudeCodeCommand.includes("--transport http noteforge http://192.168.1.20:8766/mcp"));
+  assert.ok(blocks.claudeCodeCommand.includes('Authorization: Bearer tok-abc'));
+});
+
+check("今日看板单课范围：未设 examDate 的课程不串入其他课程考试，dueNow 仅计该课卡片", () => {
+  const now = new Date(2026, 11, 28, 12, 0, 0);
+  const math = { id: "c-math", name: "高等数学", status: "active", examDate: null };
+  const algebra = { id: "c-algebra", name: "线性代数", status: "active", examDate: "2026-12-30" };
+  const card = (id, courseId, due, extra = {}) => ({
+    id,
+    courseId,
+    due,
+    reps: 0,
+    lapses: 0,
+    difficulty: 0,
+    lastReview: null,
+    ...extra,
+  });
+  const scopedCards = [
+    card("a1", "c-math", null),
+    card("a2", "c-math", "2026-12-27T00:00:00"),
+    card("a3", "c-math", "2027-01-10T00:00:00"),
+  ];
+  const otherCards = [card("b1", "c-algebra", null), card("b2", "c-algebra", null)];
+
+  const scoped = computeStudyStats(scopedCards, [math], null, now, 30);
+  assert.equal(scoped.nextExam, null);
+  assert.equal(scoped.dueNow, 2);
+  assert.equal(scoped.totalCards, 3);
+  assert.equal(scoped.weakestCourse, null);
+
+  const all = computeStudyStats([...scopedCards, ...otherCards], [math, algebra], null, now, 30);
+  assert.equal(all.nextExam?.courseId, "c-algebra");
+  assert.equal(all.dueNow, 4);
+});
+
+check("预览截断不切断表格单元格内的行内公式（$ 成对闭合）", () => {
+  const head = "线性代数讲义整理：行列式展开与根的判定需要逐项核对。".repeat(6);
+  const tableHead = "\n| 题号 | 结论 | 说明 |\n| --- | --- | --- |\n| P2 例1.1 | ";
+  const formula = "$x=-\\tfrac{1}{4}$";
+  // 让默认 280 字切点落在单元格公式内部
+  const pad = "补".repeat(Math.max(0, 280 - (head.length + tableHead.length) - 3));
+  const markdown = `${head}${tableHead}${pad}${formula} | 对照 $x=2$ |\n| P3 | 续行内容 | 后续 |\n`;
+  assert.ok(280 > head.length + tableHead.length + pad.length);
+  assert.ok(280 < head.length + tableHead.length + pad.length + formula.length);
+  const result = buildPreviewMarkdown(markdown);
+  assert.equal(result.truncated, true);
+  for (const line of result.text.split("\n")) {
+    assert.equal((line.match(/(?<!\\)\$/g) ?? []).length % 2, 0, `行内公式未闭合：${line}`);
+  }
+  assert.ok(!/x=-\\tfrac14/.test(result.text));
+  assert.ok(result.text.includes("| --- | --- | --- |"));
+  assert.ok(result.text.endsWith("\n…"));
+});
+
+check("预览截断不切断块级矩阵公式（$$ 成对闭合）", () => {
+  const base = "矩阵求逆与行列式推导，按第一行展开并合并同类项。";
+  const head = base.repeat(5) + "字".repeat(Math.max(0, 250 - base.repeat(5).length));
+  const matrix =
+    "\n$$\nA = \\begin{pmatrix}\n1 & 2 & 3 \\\\\n4 & 5 & 6 \\\\\n7 & 8 & 9\n\\end{pmatrix},\\quad |A| = 0\n$$\n";
+  const markdown = `${head}${matrix}后续推导与结论说明。其余行继续展开。`;
+  assert.ok(280 >= head.length && 280 < head.length + matrix.length);
+  const result = buildPreviewMarkdown(markdown);
+  assert.equal(result.truncated, true);
+  assert.equal((result.text.match(/\$\$/g) ?? []).length % 2, 0, `$$ 未闭合：${result.text}`);
+  assert.equal(result.text.includes("\\begin{pmatrix}"), result.text.includes("\\end{pmatrix}"));
+  assert.ok(result.text.includes("\\end{pmatrix}"));
+});
+
+check("buildPreviewMarkdown / previewMarkdown 正确回报 truncated 与省略号", () => {
+  const short = "短笔记：$x=1$ 与 [[练习]]。";
+  assert.deepEqual(buildPreviewMarkdown(short), { text: short, truncated: false });
+  assert.equal(previewMarkdown(short), short);
+  const long = "完整内容。".repeat(80);
+  const result = buildPreviewMarkdown(long);
+  assert.equal(result.truncated, true);
+  assert.ok(result.text.endsWith("…"));
+  assert.equal(previewMarkdown(long), result.text);
+});
+
+check("预览截断兜底：超大首个公式块不返回空串且围栏自动补闭合", () => {
+  const hugeFormula = `$$\nM = \\begin{pmatrix}\n${"1 & 2 & 3 \\\\\n".repeat(90)}\\end{pmatrix}\n$$\n后续正文。`;
+  const fallback = buildPreviewMarkdown(hugeFormula);
+  assert.equal(fallback.truncated, true);
+  assert.ok(fallback.text.length > 0);
+  assert.equal((fallback.text.match(/\$\$/g) ?? []).length % 2, 0);
+  const fenced = `${"段落说明文字。".repeat(25)}\n\`\`\`ts\n${"const value = 42;\n".repeat(30)}\`\`\`\n结尾`;
+  const fencedPreview = buildPreviewMarkdown(fenced);
+  assert.equal(fencedPreview.text.split("\n").filter((l) => /^\s*```/.test(l)).length % 2, 0);
+  assert.ok(fencedPreview.text.endsWith("\n…"));
+});
+
+check("预览截断不在 wikilink / 挖空 / 图片内部硬切", () => {
+  const head = "知识点整理：".repeat(40);
+  const wiki = "[[线性代数/第二章：行列式与矩阵求逆]]";
+  const cloze = "==行列式为零当且仅当矩阵不可逆==";
+  const image = "![题图](data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)";
+  for (const token of [wiki, cloze, image]) {
+    const result = buildPreviewMarkdown(`${head}${token}\n后续内容。`, 255);
+    assert.equal(result.truncated, true);
+    assert.ok(result.text.includes(token), `${token} 被硬切：${result.text}`);
+  }
+});
+
+check("MathRichText 纯文本反转义 CommonMark 标点，不影响普通中文与 a_1", () => {
+  assert.equal(unescapeMarkdownInline("\\_\\_①\\_\\_"), "__①__");
+  assert.equal(unescapeMarkdownInline("\\$100"), "$100");
+  assert.equal(unescapeMarkdownInline("\\*重点\\* \\#标题 \\|列\\|"), "*重点* #标题 |列|");
+  assert.equal(unescapeMarkdownInline("普通中文与 a_1、b_2 不变"), "普通中文与 a_1、b_2 不变");
+  assert.equal(
+    "普通中文与 a_1、b_2 不变".split(RICH_TEXT_INLINE_TOKENS).filter(Boolean).join(""),
+    "普通中文与 a_1、b_2 不变",
+  );
+});
+
+check("MathRichText 公式正则不被转义 \\$ 误触发，且不破坏公式/行内代码内部反斜杠", () => {
+  assert.deepEqual("\\$100".split(RICH_TEXT_INLINE_TOKENS).filter(Boolean), ["\\$", "100"]);
+  const inlineMath = String.raw`$x=\frac{1}{2}$`;
+  const displayMath = String.raw`\[\tfrac{1}{2}\\]`;
+  const inlineParenMath = String.raw`\(a_1 + b_2\)`;
+  const formulaBlock = String.raw`$$\begin{pmatrix}1 & 2 \\ 3 & 4\end{pmatrix}$$`;
+  const code = "`\\_\\_`";
+  const tokens = `\\$100 与 ${inlineMath} 及 ${displayMath}、${inlineParenMath}、${formulaBlock} 和 ${code}`
+    .split(RICH_TEXT_INLINE_TOKENS)
+    .filter(Boolean);
+  assert.ok(tokens.includes("\\$"), "转义的 $ 应留在纯文本 token 中");
+  assert.ok(tokens.includes(inlineMath), "行内公式应完整保留");
+  assert.ok(tokens.includes(displayMath), "块级公式应完整保留");
+  assert.ok(tokens.includes(inlineParenMath), "\\(...\\) 公式应完整保留");
+  assert.ok(tokens.includes(formulaBlock), "$$...$$ 公式应完整保留");
+  assert.ok(tokens.includes(code), "行内代码应完整保留");
+});
+
+const failed = checks.filter((item) => !item.ok);
+console.log(`\n${checks.length - failed.length}/${checks.length} pure checks passed.`);
+if (failed.length > 0) process.exit(1);
