@@ -746,6 +746,47 @@ pub fn clear_page_annotations(
         .with_conn(|conn| documents::clear_page_annotations(conn, &document_id, page_number))
 }
 
+/// Reads an Android native ink JSON file (`<data_dir>/noteforge_ink/<safeDoc>_continuous.json`
+/// for PDFs or `<safeDoc>_p<page>.json` for scratchbooks) so the desktop reader can
+/// overlay tablet handwriting on top of the document.
+#[tauri::command]
+pub fn read_native_ink_strokes(
+    state: State<'_, AppState>,
+    document_id: String,
+    page_number: Option<i64>,
+) -> AppResult<Option<String>> {
+    let safe_doc: String = document_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_doc.is_empty() {
+        return Ok(None);
+    }
+    let suffix = match page_number {
+        Some(p) if p >= 1 => format!("p{p}"),
+        _ => "continuous".to_string(),
+    };
+    let data_dir = state
+        .db
+        .path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let path = data_dir
+        .join("noteforge_ink")
+        .join(format!("{safe_doc}_{suffix}.json"));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    Ok(Some(raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::percent_decode;

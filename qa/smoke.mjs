@@ -563,6 +563,68 @@ async function run() {
     })`);
     check("1. 启动加载笔记列表且无运行时报错", boot.hasLong && boot.hasShort && boot.errors.length === 0 && boot.coarse, JSON.stringify(boot));
 
+    // v1.1.1 首屏新手引导：仅首次启动展示，4 步可前进 / 后退 / 跳步，随时可跳过。
+    await waitFor(`document.querySelector('[data-testid="onboarding-modal"]')`, "first-run onboarding");
+    const onboardingStep1 = await evaluate(`(() => {
+      const m = document.querySelector('[data-testid="onboarding-modal"]');
+      const norm = (v) => (v || "").replace(/\\s+/g, " ").trim();
+      return {
+        isDialog: m?.getAttribute("role") === "dialog" && m?.getAttribute("aria-modal") === "true",
+        indicator: norm(m?.querySelector('[data-testid="onboarding-step-indicator"]')?.innerText),
+        title: norm(m?.querySelector('[data-testid="onboarding-title"]')?.innerText),
+        hasSkip: Boolean(m?.querySelector('[data-testid="onboarding-skip"]')),
+        hasNext: Boolean(m?.querySelector('[data-testid="onboarding-next"]')),
+        hasPrev: Boolean(m?.querySelector('[data-testid="onboarding-prev"]')),
+        dots: m?.querySelectorAll('[data-testid^="onboarding-dot-"]').length || 0,
+        fontSmall: (() => {
+          const r = m?.querySelector('[data-testid="onboarding-step-indicator"]');
+          return r ? parseFloat(getComputedStyle(r).fontSize) : 0;
+        })(),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="onboarding-next"]')?.click()`);
+    await sleep(120);
+    const onboardingStep2 = await evaluate(`(() => {
+      const m = document.querySelector('[data-testid="onboarding-modal"]');
+      const norm = (v) => (v || "").replace(/\\s+/g, " ").trim();
+      return {
+        indicator: norm(m?.querySelector('[data-testid="onboarding-step-indicator"]')?.innerText),
+        title: norm(m?.querySelector('[data-testid="onboarding-title"]')?.innerText),
+        hasPrev: Boolean(m?.querySelector('[data-testid="onboarding-prev"]')),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="onboarding-prev"]')?.click()`);
+    await sleep(120);
+    const onboardingBackTitle = await evaluate(`(document.querySelector('[data-testid="onboarding-title"]')?.innerText || "").replace(/\\s+/g, " ").trim()`);
+    await evaluate(`document.querySelector('[data-testid="onboarding-dot-3"]')?.click()`);
+    await sleep(120);
+    const onboardingLast = await evaluate(`(() => {
+      const m = document.querySelector('[data-testid="onboarding-modal"]');
+      const norm = (v) => (v || "").replace(/\\s+/g, " ").trim();
+      return {
+        indicator: norm(m?.querySelector('[data-testid="onboarding-step-indicator"]')?.innerText),
+        title: norm(m?.querySelector('[data-testid="onboarding-title"]')?.innerText),
+        nextText: norm(m?.querySelector('[data-testid="onboarding-next"]')?.innerText),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="onboarding-skip"]')?.click()`);
+    await sleep(180);
+    const onboardingClosed = await evaluate(`({
+      gone: !document.querySelector('[data-testid="onboarding-modal"]'),
+      stored: localStorage.getItem("noteforge:onboarding:v1"),
+    })`);
+    check(
+      "v1.1.1 首屏新手引导：首次启动展示 4 步卡片（建课导入 → 划词截图手写 → 闪卡 FSRS → AI 与 Harness），可前进/后退/跳步/跳过",
+      onboardingStep1.isDialog && onboardingStep1.indicator === "第 1 / 4 步"
+        && onboardingStep1.title === "新建课程与导入 PDF" && onboardingStep1.hasSkip && onboardingStep1.hasNext
+        && !onboardingStep1.hasPrev && onboardingStep1.dots === 4 && onboardingStep1.fontSmall >= 12
+        && onboardingStep2.indicator === "第 2 / 4 步" && onboardingStep2.title === "划词 / 截图 / 手写记笔记" && onboardingStep2.hasPrev
+        && onboardingBackTitle === onboardingStep1.title
+        && onboardingLast.indicator === "第 4 / 4 步" && onboardingLast.title === "AI 助教与 MCP Harness" && onboardingLast.nextText === "开始使用"
+        && onboardingClosed.gone && onboardingClosed.stored === "1",
+      JSON.stringify({ onboardingStep1, onboardingStep2, onboardingBackTitle, onboardingLast, onboardingClosed }),
+    );
+
     // 1b. P1-2（第③条）: 首页「今日」反馈条 — 今天到期 / 今日已复习 / 连续天数 /
     // 最弱课程，纯前端聚合 FSRS 字段；点按钮直达沉浸复习，评一张后回首页数字即时更新。
     await waitFor(`document.querySelector('[data-testid="today-due"]')`, "today bar");
@@ -1638,6 +1700,48 @@ async function run() {
     const deadlineDeleted = await evaluate(`window.__qaState.deadlines.some((d) => d.title === "期中考试")`);
     check("SG-06 二次确认后删除截止事项", deadlineDeleted === false, String(deadlineDeleted));
 
+    // v1.1.1 双击删除键快捷删除：第一次点击点亮确认态，2 秒内再点同一个删除按钮直接删除。
+    await evaluate(`document.querySelector('[data-testid="deadline-add-toggle"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="deadline-form"]')`, "deadline form for double delete");
+    await evaluate(`(() => {
+      const setValue = (el, value) => {
+        const proto = el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+        el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+      };
+      setValue(document.querySelector('[data-testid="deadline-title-input"]'), "双击删除测试");
+      setValue(document.querySelector('[data-testid="deadline-date-input"]'), ${JSON.stringify(futureDate)});
+    })()`);
+    await sleep(80);
+    await evaluate(`document.querySelector('[data-testid="deadline-submit"]')?.click()`);
+    await waitFor(`[...document.querySelectorAll('[data-testid="deadline-item"]')].some((el) => el.innerText.includes("双击删除测试"))`, "double-click deadline row");
+    await evaluate(`(() => { const row = [...document.querySelectorAll('[data-testid="deadline-item"]')].find((el) => el.innerText.includes("双击删除测试")); row?.querySelector('[data-testid="deadline-delete"]')?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="deadline-delete-confirm"]')`, "first click arms deadline delete");
+    const doubleClickArmed = await evaluate(`(() => {
+      const row = [...document.querySelectorAll('[data-testid="deadline-item"]')].find((el) => el.innerText.includes("双击删除测试"));
+      const del = row?.querySelector('[data-testid="deadline-delete"]');
+      return {
+        stillThere: Boolean(row),
+        hasConfirm: Boolean(row?.querySelector('[data-testid="deadline-delete-confirm"]')),
+        expanded: del?.getAttribute("aria-expanded") || "",
+        title: del?.getAttribute("title") || "",
+      };
+    })()`);
+    await evaluate(`(() => { const row = [...document.querySelectorAll('[data-testid="deadline-item"]')].find((el) => el.innerText.includes("双击删除测试")); row?.querySelector('[data-testid="deadline-delete"]')?.click(); })()`);
+    await waitFor(`![...document.querySelectorAll('[data-testid="deadline-item"]')].some((el) => el.innerText.includes("双击删除测试"))`, "deadline removed by second click");
+    const doubleClickDone = await evaluate(`({
+      removed: !window.__qaState.deadlines.some((d) => d.title === "双击删除测试"),
+      confirmGone: !document.querySelector('[data-testid="deadline-delete-confirm"]'),
+      toast: [...document.querySelectorAll('[role="status"]')].some((el) => el.textContent.includes("截止事项")),
+    })`);
+    check(
+      "v1.1.1 双击删除键：首击点亮确认态（不删除），2 秒内再点同一按钮直接删除并保留提示",
+      doubleClickArmed.stillThere && doubleClickArmed.hasConfirm && doubleClickArmed.expanded === "true"
+        && doubleClickArmed.title.includes("再点一次直接删除")
+        && doubleClickDone.removed && doubleClickDone.confirmGone,
+      JSON.stringify({ doubleClickArmed, doubleClickDone }),
+    );
+
     // SG-05 + SG-07: mistake note with 错因 tag → 只看未掌握 → 生成闪卡.
     await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "写笔记"); btn?.click(); })()`);
     await waitFor(`document.querySelector('#create-note-form')`, "create note form");
@@ -1782,6 +1886,115 @@ async function run() {
       prefUi.darkPressed === "true" && prefUi.hasReminder && prefUi.reminderChecked === false,
       JSON.stringify(prefUi),
     );
+
+    // v1.1.1 全局字号：设置 → 偏好 三档切换，写入 localStorage 与 html[data-font-scale]，
+    // 切换后仍满足 ≥12px 与无横向溢出。
+    const fontScaleUi = await evaluate(`(() => {
+      const panel = document.querySelector("#settings-panel-preferences");
+      const btns = ["standard", "large", "xlarge"].map((key) => panel?.querySelector('[data-testid="font-scale-' + key + '"]'));
+      const labels = btns.map((b) => (b?.innerText || "").trim());
+      const snapshot = () => {
+        const root = document.documentElement;
+        const meta = document.querySelector("#settings-panel-preferences .text-meta") || document.querySelector(".text-meta");
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let small = 0;
+        let node;
+        while ((node = walker.nextNode())) {
+          const text = (node.textContent || "").trim();
+          if (!text) continue;
+          const el = node.parentElement;
+          if (!el) continue;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden") continue;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (el.closest('[aria-hidden="true"]')) continue;
+          if (parseFloat(cs.fontSize) < 11.95) small += 1;
+        }
+        return {
+          attr: root.dataset.fontScale || "",
+          stored: localStorage.getItem("noteforge:font-scale"),
+          metaVar: getComputedStyle(root).getPropertyValue("--text-meta").trim(),
+          metaPx: meta ? parseFloat(getComputedStyle(meta).fontSize) : null,
+          overflow: Math.max(root.scrollWidth - innerWidth, document.body.scrollWidth - innerWidth),
+          small,
+        };
+      };
+      const result = {
+        labels,
+        hasGroup: Boolean(panel?.querySelector('[role="group"][aria-labelledby="settings-font-scale-heading"]')),
+        initialPressed: btns[0]?.getAttribute("aria-pressed") || "",
+        initial: snapshot(),
+      };
+      btns[1]?.click();
+      return result;
+    })()`);
+    await sleep(180);
+    const fontLarge = await evaluate(`(() => {
+      const root = document.documentElement;
+      const meta = document.querySelector("#settings-panel-preferences .text-meta") || document.querySelector(".text-meta");
+      return {
+        attr: root.dataset.fontScale || "",
+        stored: localStorage.getItem("noteforge:font-scale"),
+        metaVar: getComputedStyle(root).getPropertyValue("--text-meta").trim(),
+        metaPx: meta ? parseFloat(getComputedStyle(meta).fontSize) : null,
+        pressed: document.querySelector('[data-testid="font-scale-large"]')?.getAttribute("aria-pressed") || "",
+        overflow: Math.max(root.scrollWidth - innerWidth, document.body.scrollWidth - innerWidth),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="font-scale-xlarge"]')?.click()`);
+    await sleep(180);
+    const fontXlarge = await evaluate(`(() => {
+      const root = document.documentElement;
+      const meta = document.querySelector("#settings-panel-preferences .text-meta") || document.querySelector(".text-meta");
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let small = 0;
+      let node;
+      while ((node = walker.nextNode())) {
+        const text = (node.textContent || "").trim();
+        if (!text) continue;
+        const el = node.parentElement;
+        if (!el) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (el.closest('[aria-hidden="true"]')) continue;
+        if (parseFloat(cs.fontSize) < 11.95) small += 1;
+      }
+      return {
+        attr: root.dataset.fontScale || "",
+        stored: localStorage.getItem("noteforge:font-scale"),
+        metaVar: getComputedStyle(root).getPropertyValue("--text-meta").trim(),
+        metaPx: meta ? parseFloat(getComputedStyle(meta).fontSize) : null,
+        overflow: Math.max(root.scrollWidth - innerWidth, document.body.scrollWidth - innerWidth),
+        small,
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="font-scale-standard"]')?.click()`);
+    await sleep(180);
+    const fontBack = await evaluate(`(() => {
+      const root = document.documentElement;
+      const meta = document.querySelector("#settings-panel-preferences .text-meta") || document.querySelector(".text-meta");
+      return {
+        attr: root.dataset.fontScale || "",
+        stored: localStorage.getItem("noteforge:font-scale"),
+        metaVar: getComputedStyle(root).getPropertyValue("--text-meta").trim(),
+        metaPx: meta ? parseFloat(getComputedStyle(meta).fontSize) : null,
+      };
+    })()`);
+    check(
+      "v1.1.1 全局字号：设置 → 偏好 标准 / 偏大 / 超大切换生效并持久化，768 无横向溢出且文字仍 ≥12px",
+      JSON.stringify(fontScaleUi.labels) === JSON.stringify(["标准", "偏大", "超大"])
+        && fontScaleUi.hasGroup && fontScaleUi.initialPressed === "true"
+        && fontScaleUi.initial.attr === "standard" && fontScaleUi.initial.metaVar === "12px" && fontScaleUi.initial.metaPx === 12
+        && fontLarge.attr === "large" && fontLarge.stored === "large" && fontLarge.metaVar === "13px" && fontLarge.metaPx === 13
+        && fontLarge.pressed === "true" && fontLarge.overflow <= 1
+        && fontXlarge.attr === "xlarge" && fontXlarge.stored === "xlarge" && fontXlarge.metaVar === "15px"
+        && fontXlarge.metaPx === 15 && fontXlarge.overflow <= 1 && fontXlarge.small === 0
+        && fontBack.attr === "standard" && fontBack.stored === "standard" && fontBack.metaVar === "12px" && fontBack.metaPx === 12,
+      JSON.stringify({ fontScaleUi, fontLarge, fontXlarge, fontBack }),
+    );
     await evaluate(`(() => {
       const box = document.querySelector('[data-testid="reminder-enabled"]');
       box?.click();
@@ -1819,6 +2032,43 @@ async function run() {
     await sleep(150);
     const lightBack = await evaluate(`({ dark: document.documentElement.classList.contains("dark"), stored: localStorage.getItem("noteforge:theme") })`);
     check("SG-09 设置里切回浅色：html.dark 移除并持久化 light", lightBack.dark === false && lightBack.stored === "light", JSON.stringify(lightBack));
+
+    // v1.1.1 新手引导可从 设置 → 偏好 重新打开，并在完成（开始使用）后再次关闭。
+    const replayEntry = await evaluate(`(() => {
+      const panel = document.querySelector("#settings-panel-preferences");
+      return {
+        hasPanel: Boolean(panel?.querySelector('[data-testid="onboarding-panel"]')),
+        hasReplay: Boolean(panel?.querySelector('[data-testid="replay-onboarding"]')),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="replay-onboarding"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="onboarding-modal"]')`, "onboarding reopened from preferences");
+    const replayOpened = await evaluate(`(() => {
+      const m = document.querySelector('[data-testid="onboarding-modal"]');
+      return {
+        settingsClosed: !document.querySelector('[data-testid="settings-modal"]'),
+        indicator: (m?.querySelector('[data-testid="onboarding-step-indicator"]')?.innerText || "").replace(/\\s+/g, " ").trim(),
+        title: (m?.querySelector('[data-testid="onboarding-title"]')?.innerText || "").replace(/\\s+/g, " ").trim(),
+        storedBeforeFinish: localStorage.getItem("noteforge:onboarding:v1"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="onboarding-dot-3"]')?.click()`);
+    await sleep(120);
+    const replayLastNext = await evaluate(`(document.querySelector('[data-testid="onboarding-next"]')?.innerText || "").trim()`);
+    await evaluate(`document.querySelector('[data-testid="onboarding-next"]')?.click()`);
+    await sleep(180);
+    const replayFinished = await evaluate(`({
+      gone: !document.querySelector('[data-testid="onboarding-modal"]'),
+      stored: localStorage.getItem("noteforge:onboarding:v1"),
+    })`);
+    check(
+      "v1.1.1 新手引导可重新打开：设置 → 偏好入口关闭设置并回到第 1 步，「开始使用」完成并保持已读标记",
+      replayEntry.hasPanel && replayEntry.hasReplay
+        && replayOpened.settingsClosed && replayOpened.indicator === "第 1 / 4 步" && replayOpened.title === "新建课程与导入 PDF"
+        && replayOpened.storedBeforeFinish === "1" && replayLastNext === "开始使用"
+        && replayFinished.gone && replayFinished.stored === "1",
+      JSON.stringify({ replayEntry, replayOpened, replayLastNext, replayFinished }),
+    );
     await evaluate(`(() => { const dialog = document.querySelector('[role="dialog"][aria-modal="true"]'); const close = [...(dialog?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "关闭"); close?.click(); })()`);
     await sleep(200);
 
@@ -1916,6 +2166,123 @@ async function run() {
     );
     await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
     await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "harness panel closed");
+
+    // v1.1.1 字号持久化：设置 → 偏好 切到超大后刷新页面，首帧前即以超大档渲染，无溢出且 ≥12px。
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置")); btn?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="settings-modal"]')`, "settings for font persistence");
+    await evaluate(`document.querySelector('[data-testid="settings-tab-preferences"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="font-scale-xlarge"]')`, "font scale option for persistence");
+    await evaluate(`document.querySelector('[data-testid="font-scale-xlarge"]')?.click()`);
+    await sleep(150);
+    await evaluate(`(() => { const dialog = document.querySelector('[data-testid="settings-modal"]'); const close = [...(dialog?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "关闭"); close?.click(); })()`);
+    await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, "settings closed before reload");
+    await cdp.send("Page.navigate", { url });
+    await waitFor(
+      `document.body && document.body.innerText.includes("长笔记：泰勒公式") && document.documentElement.dataset.fontScale === "xlarge"`,
+      "reload with persisted xlarge font scale",
+    );
+    await sleep(300);
+    const fontReloaded = await evaluate(`(() => {
+      const root = document.documentElement;
+      const meta = document.querySelector(".text-meta");
+      const chip = document.querySelector(".chip");
+      return {
+        attr: root.dataset.fontScale || "",
+        stored: localStorage.getItem("noteforge:font-scale"),
+        metaVar: getComputedStyle(root).getPropertyValue("--text-meta").trim(),
+        metaPx: meta ? parseFloat(getComputedStyle(meta).fontSize) : null,
+        chipPx: chip ? parseFloat(getComputedStyle(chip).fontSize) : null,
+        overflow: Math.max(root.scrollWidth - innerWidth, document.body.scrollWidth - innerWidth),
+        onboardingStaysClosed: !document.querySelector('[data-testid="onboarding-modal"]'),
+      };
+    })()`);
+    // Restore standard scale so the test profile is left on defaults.
+    await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置")); btn?.click(); })()`);
+    await waitFor(`document.querySelector('[data-testid="settings-modal"]')`, "settings to reset font scale");
+    await evaluate(`document.querySelector('[data-testid="settings-tab-preferences"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="font-scale-standard"]')`, "standard font option");
+    await evaluate(`document.querySelector('[data-testid="font-scale-standard"]')?.click()`);
+    await sleep(120);
+    const fontReset = await evaluate(`({ attr: document.documentElement.dataset.fontScale || "", stored: localStorage.getItem("noteforge:font-scale") })`);
+    await evaluate(`(() => { const dialog = document.querySelector('[data-testid="settings-modal"]'); const close = [...(dialog?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "关闭"); close?.click(); })()`);
+    await sleep(150);
+    check(
+      "v1.1.1 字号持久化：刷新后首帧即按超大档应用（无需再点设置），已读引导不重复弹出，可切回标准",
+      fontReloaded.attr === "xlarge" && fontReloaded.stored === "xlarge"
+        && fontReloaded.metaVar === "15px" && fontReloaded.metaPx === 15 && fontReloaded.chipPx === 15
+        && fontReloaded.overflow <= 1 && fontReloaded.onboardingStaysClosed
+        && fontReset.attr === "standard" && fontReset.stored === "standard",
+      JSON.stringify({ fontReloaded, fontReset }),
+    );
+
+    // 平板反馈修复：顶栏「课程空间」入口 + 抽屉遮罩必须盖住内容区（含卡片上的「查找/划词模式」按钮）。
+    // Switch back to the emulated tablet viewport (768 coarse → overlay sidebar).
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: true });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await cdp.send("Page.navigate", { url });
+    await waitFor(`document.body && document.body.innerText.includes("长笔记：泰勒公式")`, "tablet reload before drawer check");
+    await sleep(250);
+    await evaluate(`(() => {
+      window.NoteForgeNative = window.NoteForgeNative || { openInkWithPdf: () => {} };
+      const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.includes("阅读"));
+      tab?.click();
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="open-reader-d1"]')`, "documents tab with reader entry");
+    // Normalise drawer state first: earlier tests may have left the overlay open.
+    if (await evaluate(`Boolean(document.querySelector('[data-testid="sidebar-backdrop"]'))`)) {
+      await evaluate(`document.querySelector('[data-testid="sidebar-backdrop"]')?.click()`);
+      await waitFor(`!document.querySelector('[data-testid="sidebar-backdrop"]')`, "drawer closed before layer check");
+    }
+    const sidebarClosedBefore = await evaluate(`!document.querySelector('[data-testid="sidebar-backdrop"]')`);
+    await evaluate(`document.querySelector('[data-testid="sidebar-toggle"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="sidebar-backdrop"]')`, "course drawer backdrop");
+    await sleep(120);
+    const drawerLayer = await evaluate(`(() => {
+      const header = document.querySelector("header");
+      const toggle = document.querySelector('[data-testid="sidebar-toggle"]');
+      const entry = document.querySelector('[data-testid="open-reader-d1"]');
+      const er = entry.getBoundingClientRect();
+      const cx = er.left + er.width / 2;
+      const cy = er.top + er.height / 2;
+      const topEl = document.elementFromPoint(cx, cy);
+      const entryCovered = !topEl || !entry.contains(topEl);
+      const topElLabel = topEl ? (topEl.getAttribute("data-testid") || topEl.tagName) : "";
+      const hitIsOverlay = Boolean(topEl && (topEl.closest('[data-testid="sidebar-backdrop"]') || topEl.closest("aside")));
+      const toggleText = (toggle?.textContent || "").trim();
+      const headerText = (header?.textContent || "").replace(/\\s+/g, " ").trim();
+      const aside = document.querySelector("aside");
+      const ar = aside?.getBoundingClientRect();
+      return {
+        overlay: matchMedia("(pointer: coarse)").matches || innerWidth < 1280,
+        toggleText,
+        headerHasWordmark: headerText.includes("NoteForge"),
+        entryCovered,
+        hitIsOverlay,
+        topElLabel,
+        asideOnTop: Boolean(ar && ar.left === 0 && ar.width > 200 && ar.height > 200),
+        docTitle: document.body.innerText.includes("线代讲义"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="sidebar-backdrop"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="sidebar-backdrop"]')`, "drawer closed via backdrop");
+    await evaluate(`(() => {
+      delete window.NoteForgeNative;
+      const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.includes("笔记"));
+      tab?.click();
+    })()`);
+    await sleep(120);
+    check(
+      "v1.1.1 平板修正：顶栏显示「课程空间」入口（去掉 NoteForge 字样），抽屉遮罩盖住卡片「查找/划词模式」按钮，点遮罩关闭",
+      sidebarClosedBefore
+        && drawerLayer.overlay
+        && drawerLayer.toggleText.includes("课程空间")
+        && drawerLayer.headerHasWordmark === false
+        && drawerLayer.entryCovered
+        && drawerLayer.hitIsOverlay
+        && drawerLayer.asideOnTop
+        && drawerLayer.docTitle,
+      JSON.stringify({ sidebarClosedBefore, drawerLayer }),
+    );
 
     // Final: no runtime errors accumulated during the whole flow.
     const finalErrors = await evaluate(`window.__qaErrors.slice()`);

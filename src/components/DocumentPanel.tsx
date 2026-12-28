@@ -18,6 +18,7 @@ import {
 import { ClipImage, clipFileNameFromPath, clipMarkdownSrc } from "./ClipImage";
 import { FlashcardDraftModal } from "./FlashcardDraftModal";
 import { draftFlashcardFromExcerpt } from "../lib/flashcardDrafts";
+import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 // The reader (pdf.js ≈ 500 kB) is only needed once a document is opened.
 const DocumentReader = lazy(() =>
   import("./DocumentReader").then((module) => ({ default: module.DocumentReader })),
@@ -197,7 +198,6 @@ export function DocumentPanel({
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [scratchOpen, setScratchOpen] = useState(false);
@@ -206,11 +206,11 @@ export function DocumentPanel({
   const [excerptDoc, setExcerptDoc] = useState<DocumentItem | null>(null);
   const [excerptItems, setExcerptItems] = useState<ExcerptItem[]>([]);
   const [excerptLoading, setExcerptLoading] = useState(false);
-  const [excerptConfirmId, setExcerptConfirmId] = useState<string | null>(null);
   const [excerptDeletingId, setExcerptDeletingId] = useState<string | null>(null);
   const [flashcardExcerpt, setFlashcardExcerpt] = useState<ExcerptItem | null>(null);
 
   const handleDeleteExcerptItem = async (id: string) => {
+    if (excerptDeletingId) return;
     setExcerptDeletingId(id);
     const ok = await onDeleteExcerpt(id);
     setExcerptDeletingId(null);
@@ -219,6 +219,13 @@ export function DocumentPanel({
       setExcerptConfirmId(null);
     }
   };
+
+  // v1.1.1: clicking the same delete button twice within 2 s deletes directly.
+  const {
+    confirmingId: excerptConfirmId,
+    setConfirmingId: setExcerptConfirmId,
+    requestDelete: requestDeleteExcerpt,
+  } = useDoubleConfirmDelete((id) => void handleDeleteExcerptItem(id));
 
   const openExcerptsFor = async (doc: DocumentItem) => {
     setExcerptDoc(doc);
@@ -405,6 +412,12 @@ export function DocumentPanel({
       setDeletingId(null);
     }
   };
+
+  // v1.1.1: clicking the same trash button twice within 2 s deletes directly.
+  const { confirmingId, setConfirmingId, requestDelete } = useDoubleConfirmDelete((id) => {
+    const doc = documents.find((item) => item.id === id);
+    if (doc) void handleDelete(doc);
+  });
 
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -849,9 +862,13 @@ export function DocumentPanel({
                     <button
                       type="button"
                       aria-label={`删除资料 ${doc.title}`}
+                      aria-expanded={confirming}
+                      title={confirming ? "2 秒内再点一次直接删除" : "删除资料"}
                       disabled={deleting}
-                      onClick={() => setConfirmingId(confirming ? null : doc.id)}
-                      className="inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg p-2 text-ink-400 transition hover:bg-vermilion-500/10 hover:text-vermilion-600"
+                      onClick={() => requestDelete(doc.id)}
+                      className={`inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg p-2 transition hover:bg-vermilion-500/10 hover:text-vermilion-600 ${
+                        confirming ? "bg-vermilion-500/10 text-vermilion-600" : "text-ink-400"
+                      }`}
                     >
                       <TrashIcon className="h-4 w-4" />
                     </button>
@@ -1021,7 +1038,7 @@ export function DocumentPanel({
                           转为笔记
                         </button>
                       )}
-                      {excerptConfirmId === exc.id ? (
+                      {excerptConfirmId === exc.id && (
                         <span className="flex items-center gap-1.5">
                           <button
                             type="button"
@@ -1040,15 +1057,21 @@ export function DocumentPanel({
                             取消
                           </button>
                         </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setExcerptConfirmId(exc.id)}
-                          className="text-ink-400 hover:text-red-600"
-                        >
-                          删除
-                        </button>
                       )}
+                      <button
+                        type="button"
+                        aria-expanded={excerptConfirmId === exc.id}
+                        title={excerptConfirmId === exc.id ? "2 秒内再点一次直接删除" : "删除摘录"}
+                        disabled={excerptDeletingId === exc.id}
+                        onClick={() => requestDeleteExcerpt(exc.id)}
+                        className={`font-semibold disabled:opacity-50 ${
+                          excerptConfirmId === exc.id
+                            ? "text-red-600"
+                            : "text-ink-400 hover:text-red-600"
+                        }`}
+                      >
+                        删除
+                      </button>
                       </div>
                     </div>
                     {exc.excerptType === "image_crop" && exc.imagePath && (

@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import type { Course, CourseStatus, CreateCourseInput } from "../lib/api";
 import { COURSE_COLORS, STATUS_META } from "../lib/format";
+import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import {
   BookOpenIcon,
   CheckIcon,
@@ -86,16 +87,32 @@ export function CoursePanel({
   const [submitting, setSubmitting] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [cyclingIds, setCyclingIds] = useState<string[]>([]);
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Keep form closed on empty state so onboarding CTA is immediately visible.
+
+  const handleDelete = async (course: Course) => {
+    if (deletingId) return;
+    setDeletingId(course.id);
+    try {
+      await onDelete(course);
+    } finally {
+      setDeletingId(null);
+      setConfirmingId(null);
+    }
+  };
+
+  // v1.1.1: clicking the same trash button twice within 2 s deletes directly.
+  const { confirmingId, setConfirmingId, requestDelete } = useDoubleConfirmDelete((id) => {
+    const course = courses.find((item) => item.id === id);
+    if (course) void handleDelete(course);
+  });
 
   useEffect(() => {
     if (confirmingId && !courses.some((course) => course.id === confirmingId)) {
       setConfirmingId(null);
     }
-  }, [courses, confirmingId]);
+  }, [courses, confirmingId, setConfirmingId]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -145,17 +162,6 @@ export function CoursePanel({
       await onCycleStatus(course);
     } finally {
       setCyclingIds((ids) => ids.filter((id) => id !== course.id));
-    }
-  };
-
-  const handleDelete = async (course: Course) => {
-    if (deletingId) return;
-    setDeletingId(course.id);
-    try {
-      await onDelete(course);
-    } finally {
-      setDeletingId(null);
-      setConfirmingId(null);
     }
   };
 
@@ -426,7 +432,8 @@ export function CoursePanel({
                       type="button"
                       aria-label={`删除课程 ${course.name}`}
                       aria-expanded={confirming}
-                      onClick={() => setConfirmingId(confirming ? null : course.id)}
+                      title={confirming ? "2 秒内再点一次直接删除" : "删除课程"}
+                      onClick={() => requestDelete(course.id)}
                       className={`icon-btn pointer-events-auto shrink-0 transition-opacity ${
                         confirming
                           ? "bg-vermilion-500/10 !text-vermilion-600 opacity-100"
@@ -467,6 +474,9 @@ export function CoursePanel({
                   <div className="pointer-events-auto relative z-10 mx-2 mb-2 flex animate-fade-up flex-wrap items-center justify-between gap-2 rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-xs">
                     <span className="leading-relaxed text-ink-600">
                       删除「{course.name}」将同时移除其下 {course.noteCount} 篇笔记，以及关联的资料文档、摘录、手写批注、闪卡与复习日志（删除后可通过提示栏撤销）。
+                      <span className="block text-meta text-ink-400">
+                        提示：2 秒内再点一次右上角删除按钮可直接删除。
+                      </span>
                     </span>
                     <span className="ml-auto flex shrink-0 gap-1.5">
                       <button

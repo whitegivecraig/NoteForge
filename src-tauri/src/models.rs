@@ -592,6 +592,33 @@ pub struct SyncDeadlineRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SyncAiProviderRow {
+    pub id: String,
+    pub name: String,
+    pub provider_type: String,
+    pub base_url: String,
+    pub model: String,
+    /// Raw API key (empty/null for keyless providers such as local Ollama).
+    /// Carried in the sync bundle so a second device can use the same provider
+    /// without retyping it; each device stores it in its own encrypted secret store.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_extra_json")]
+    pub extra_json: String,
+    #[serde(default)]
+    pub is_default: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+}
+
+fn default_extra_json() -> String {
+    "{}".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncBundle {
     pub schema_version: i64,
     pub exported_at: String,
@@ -611,6 +638,9 @@ pub struct SyncBundle {
     /// Older bundles (before deadline sync) omit this field; default to empty.
     #[serde(default)]
     pub deadlines: Vec<SyncDeadlineRow>,
+    /// AI provider configs (endpoint / model / key) synced across devices.
+    #[serde(default)]
+    pub ai_providers: Vec<SyncAiProviderRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -664,6 +694,11 @@ pub struct WebDavSyncReport {
     pub clip_files_uploaded: usize,
     #[serde(default)]
     pub clip_files_downloaded: usize,
+    /// Native tablet ink JSON files (`noteforge_ink/*.json`) uploaded to / downloaded from ink/.
+    #[serde(default)]
+    pub ink_files_uploaded: usize,
+    #[serde(default)]
+    pub ink_files_downloaded: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

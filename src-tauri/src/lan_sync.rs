@@ -6,7 +6,11 @@
 //! WebDAV account or manual "export / import JSON" round-trip required.
 //!
 //! Security model (v0.3.9+): the hub is OFF by default and only starts when the
-//! user explicitly enables it for the current session. While running, every
+//! user explicitly enables it (with a risk notice). Once started and not stopped
+//! again, the preference is remembered (`app_settings.lan_hub_enabled = '1'`) so
+//! the next desktop launch resumes the hub with the same pairing code; otherwise
+//! a simple PC restart makes tablet sync fail with "connection refused". While
+//! running, every
 //! `/noteforge/*` request must present the one-time 6-digit pairing code (sent
 //! either as `X-NoteForge-Pairing` or as the password of HTTP Basic auth, which
 //! is what the Android client already sends). Only `/health` and `OPTIONS` are
@@ -32,6 +36,8 @@ use crate::db::{sync, sync_v2, Database};
 use crate::models::{SyncBundle, SyncMergeReport};
 
 pub const DEFAULT_LAN_PORT: u16 = 8765;
+/// app_settings key remembering that the user left the LAN hub enabled.
+const LAN_HUB_ENABLED_KEY: &str = "lan_hub_enabled";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,6 +212,7 @@ pub fn start_lan_sync(
     }
     match launch_lan_sync(app, Arc::clone(&app_state.db)) {
         Ok((info, server)) => {
+            set_hub_enabled(&app_state.db, true);
             guard.info = info.clone();
             guard.server = Some(server);
             info
@@ -216,6 +223,67 @@ pub fn start_lan_sync(
             info
         }
     }
+}
+
+/// Whether the user left the LAN hub enabled (persisted preference; first run
+/// has no row and therefore returns false).
+pub fn hub_enabled(db: &Database) -> bool {
+    db.with_conn(|conn| {
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![LAN_HUB_ENABLED_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() == Some("1"))
+    })
+    .unwrap_or(false)
+}
+
+/// Resumes the LAN hub at desktop startup only if the user previously started
+/// it and never stopped it. First-run stays OFF (explicit opt-in + pairing code).
+pub fn auto_start_if_enabled(app: AppHandle, state: &LanSyncState, db: &Arc<Database>) {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return;
+    }
+    if !hub_enabled(db) {
+        return;
+    }
+    let mut guard = match state.inner.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if guard.info.running {
+        return;
+    }
+    match launch_lan_sync(app, Arc::clone(db)) {
+        Ok((info, server)) => {
+            guard.info = info;
+            guard.server = Some(server);
+        }
+        Err(info) => {
+            eprintln!(
+                "[noteforge] LAN hub auto-resume failed: {}",
+                info.error.as_deref().unwrap_or("unknown error")
+            );
+            guard.info = info;
+            guard.server = None;
+        }
+    }
+}
+
+pub fn set_hub_enabled(db: &Database, enabled: bool) {
+    let now = crate::db::repo::now_iso();
+    let _ = db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![LAN_HUB_ENABLED_KEY, if enabled { "1" } else { "0" }, now],
+        )?;
+        Ok(())
+    });
 }
 
 /// 重置配对码：生成新的 6 位码并持久化；服务运行中则用新码重启（已配对的平板需重新输入一次）。
@@ -255,9 +323,14 @@ pub fn reset_lan_pairing_code(
     }
 }
 
-/// Stops the running LAN hub (the persisted pairing code stays the same for next start).
+/// Stops the running LAN hub (the persisted pairing code stays the same for next
+/// start) and remembers that the user wants it off, so boot won't auto-resume it.
 #[tauri::command]
-pub fn stop_lan_sync(state: tauri::State<'_, LanSyncState>) -> LanSyncInfo {
+pub fn stop_lan_sync(
+    state: tauri::State<'_, LanSyncState>,
+    app_state: tauri::State<'_, crate::AppState>,
+) -> LanSyncInfo {
+    set_hub_enabled(&app_state.db, false);
     let mut guard = match state.inner.lock() {
         Ok(guard) => guard,
         Err(_) => return LanSyncInfo::stopped(Some("读取局域网同步状态失败".into())),
@@ -300,7 +373,8 @@ fn lan_urls(port: u16) -> Vec<String> {
 }
 
 /// Starts the built-in LAN hub on `0.0.0.0:8765` (or `NOTEFORGE_LAN_PORT`).
-/// Only called from the explicit `start_lan_sync` Tauri command — never at boot.
+/// Called from the explicit `start_lan_sync` command and, if the user left the
+/// hub enabled last session, from `auto_start_if_enabled` at boot.
 pub fn launch_lan_sync(app: AppHandle, db: Arc<Database>) -> Result<(LanSyncInfo, LanServer), LanSyncInfo> {
     let port = std::env::var("NOTEFORGE_LAN_PORT")
         .ok()

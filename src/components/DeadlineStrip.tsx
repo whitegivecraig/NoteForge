@@ -8,6 +8,7 @@ import {
   type DeadlineTone,
 } from "../lib/deadlines";
 import { CalendarIcon, CheckIcon, LoaderIcon, PlusIcon, TrashIcon, XIcon } from "./Icons";
+import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 
 interface DeadlineStripProps {
   courses: Course[];
@@ -48,7 +49,6 @@ export function DeadlineStrip({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
 
@@ -125,6 +125,16 @@ export function DeadlineStrip({
     }
   };
 
+  // v1.1.1: clicking the same delete button twice within 2 s deletes directly.
+  const {
+    confirmingId: confirmDeleteId,
+    setConfirmingId: setConfirmDeleteId,
+    requestDelete,
+  } = useDoubleConfirmDelete((id) => {
+    const item = deadlines.find((entry) => entry.id === id);
+    if (item) void handleDelete(item);
+  });
+
   const renderRow = (item: Deadline, isDone: boolean) => {
     const badge = describeDeadline(item, now);
     const course = courseName(item.courseId);
@@ -174,7 +184,7 @@ export function DeadlineStrip({
         >
           {badge.relative}
         </span>
-        {confirmDeleteId === item.id ? (
+        {confirmDeleteId === item.id && (
           <span className="flex shrink-0 items-center gap-1">
             <button
               type="button"
@@ -195,19 +205,27 @@ export function DeadlineStrip({
               <XIcon className="h-3.5 w-3.5" />
             </button>
           </span>
-        ) : (
-          <button
-            type="button"
-            data-testid="deadline-delete"
-            aria-label={`删除截止事项 ${item.title}`}
-            title="删除"
-            disabled={busy}
-            onClick={() => setConfirmDeleteId(item.id)}
-            className="grid h-7 w-7 shrink-0 place-items-center rounded-lg text-ink-400 transition hover:bg-vermilion-500/10 hover:text-vermilion-600 disabled:opacity-50"
-          >
-            <TrashIcon className="h-3.5 w-3.5" />
-          </button>
         )}
+        <button
+          type="button"
+          data-testid="deadline-delete"
+          aria-label={
+            confirmDeleteId === item.id
+              ? `再次点击确认删除 ${item.title}`
+              : `删除截止事项 ${item.title}`
+          }
+          aria-expanded={confirmDeleteId === item.id}
+          title={confirmDeleteId === item.id ? "2 秒内再点一次直接删除" : "删除"}
+          disabled={busy}
+          onClick={() => requestDelete(item.id)}
+          className={`grid h-7 w-7 shrink-0 place-items-center rounded-lg transition disabled:opacity-50 ${
+            confirmDeleteId === item.id
+              ? "bg-vermilion-500/15 text-vermilion-600"
+              : "text-ink-400 hover:bg-vermilion-500/10 hover:text-vermilion-600"
+          }`}
+        >
+          <TrashIcon className="h-3.5 w-3.5" />
+        </button>
       </li>
     );
   };

@@ -8,6 +8,7 @@ import {
 } from "react";
 import { api, type AnnotationItem, type AnnotationType } from "../lib/api";
 import { errorMessage } from "../lib/format";
+import type { MappedNativeStroke } from "../lib/nativeInk";
 import { EraserIcon, LoaderIcon, PenLineIcon, TrashIcon } from "./Icons";
 
 // ---------------------------------------------------------------------------
@@ -163,6 +164,8 @@ export interface HandwritingCanvasProps {
   };
   /** Double-tap pen/eraser toggle; when omitted the canvas toggles its local mode. */
   onToggleEraser?: () => void;
+  /** Read-only strokes projected from Android native ink (`noteforge_ink/*.json`). */
+  readonlyStrokes?: MappedNativeStroke[];
 }
 
 export function HandwritingCanvas({
@@ -179,6 +182,7 @@ export function HandwritingCanvas({
   hideChrome = false,
   externalTool,
   onToggleEraser,
+  readonlyStrokes,
 }: HandwritingCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveStrokeRef = useRef<DrawableStroke | null>(null);
@@ -274,6 +278,24 @@ export function HandwritingCanvas({
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    // Draw synced Android native ink first so desktop strokes layer cleanly on top
+    // and both are captured together by composePagePng (clips & Harness).
+    if (readonlyStrokes && readonlyStrokes.length > 0) {
+      for (const ns of readonlyStrokes) {
+        drawStroke(
+          ctx,
+          {
+            points: ns.points,
+            width: Math.max(1, ns.widthRatio * cssWidth),
+          },
+          ns.color,
+          strokeAlpha(ns.annoType),
+          cssWidth,
+          cssHeight,
+        );
+      }
+    }
+
     for (const stroke of drawables) {
       drawStroke(
         ctx,
@@ -296,7 +318,7 @@ export function HandwritingCanvas({
         cssHeight,
       );
     }
-  }, [drawables, cssWidth, cssHeight]);
+  }, [readonlyStrokes, drawables, cssWidth, cssHeight]);
 
   // Keep the backing store in sync with the CSS size / device pixel ratio.
   useEffect(() => {

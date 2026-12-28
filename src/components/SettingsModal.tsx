@@ -16,6 +16,7 @@ import { RecycleBinPanel } from "./RecycleBinPanel";
 import { PreferencesPanel } from "./PreferencesPanel";
 import type { ReminderSettings } from "../lib/reminder";
 import type { ThemeMode } from "../lib/theme";
+import type { FontScale } from "../lib/fontScale";
 import { XIcon } from "./Icons";
 
 type SettingsGroupId = "sync" | "backup" | "data" | "preferences" | "diagnostics";
@@ -24,7 +25,7 @@ const GROUPS: { id: SettingsGroupId; label: string; hint: string }[] = [
   { id: "sync", label: "同步", hint: "局域网直连 · WebDAV · 冲突处理" },
   { id: "backup", label: "备份与导出", hint: "完整备份 · Markdown · 开放格式" },
   { id: "data", label: "数据与回收站", hint: "删掉的笔记、闪卡、摘录和文档" },
-  { id: "preferences", label: "偏好", hint: "外观主题 · 每日复习提醒" },
+  { id: "preferences", label: "偏好", hint: "外观主题 · 字号 · 提醒 · 新手引导" },
   { id: "diagnostics", label: "诊断", hint: "存储位置 · 读写自检 · 环境信息" },
 ];
 
@@ -58,8 +59,11 @@ interface SettingsModalProps {
   backfillingOcr?: boolean;
   themeMode: ThemeMode;
   onThemeModeChange: (mode: ThemeMode) => void;
+  fontScale: FontScale;
+  onFontScaleChange: (scale: FontScale) => void;
   reminder: ReminderSettings;
   onReminderChange: (settings: ReminderSettings) => void;
+  onReplayOnboarding: () => void;
 }
 
 export function SettingsModal({
@@ -92,8 +96,11 @@ export function SettingsModal({
   backfillingOcr = false,
   themeMode,
   onThemeModeChange,
+  fontScale,
+  onFontScaleChange,
   reminder,
   onReminderChange,
+  onReplayOnboarding,
 }: SettingsModalProps) {
   const [active, setActive] = useState<SettingsGroupId>("sync");
 
@@ -233,8 +240,11 @@ export function SettingsModal({
               <PreferencesPanel
                 themeMode={themeMode}
                 onThemeModeChange={onThemeModeChange}
+                fontScale={fontScale}
+                onFontScaleChange={onFontScaleChange}
                 reminder={reminder}
                 onReminderChange={onReminderChange}
+                onReplayOnboarding={onReplayOnboarding}
               />
             </div>
 

@@ -14,6 +14,7 @@ import {
   RefreshIcon,
 } from "./components/Icons";
 import { NotePanel } from "./components/NotePanel";
+import { OnboardingModal } from "./components/OnboardingModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { Toast, type ToastMessage } from "./components/Toast";
 import { TopBar, type WorkspaceTab } from "./components/TopBar";
@@ -65,6 +66,8 @@ import {
   type ResolvedTheme,
   type ThemeMode,
 } from "./lib/theme";
+import { readFontScale, saveFontScale, type FontScale } from "./lib/fontScale";
+import { isOnboardingDone, markOnboardingDone } from "./lib/onboarding";
 import {
   dismissReminderForDay,
   isReminderDismissedForDay,
@@ -96,12 +99,14 @@ export default function App() {
   const [notes, setNotes] = useState<Note[]>([]);
   const [notesLoading, setNotesLoading] = useState(true);
   const [notesRefreshKey, setNotesRefreshKey] = useState(0);
+  const [aiRefreshKey, setAiRefreshKey] = useState(0);
   const [flashcardsRefreshKey, setFlashcardsRefreshKey] = useState(0);
   const [documentsRefreshKey, setDocumentsRefreshKey] = useState(0);
   const bumpAll = useCallback(() => {
     setNotesRefreshKey((key) => key + 1);
     setFlashcardsRefreshKey((key) => key + 1);
     setDocumentsRefreshKey((key) => key + 1);
+    setAiRefreshKey((key) => key + 1);
   }, []);
   const notesCourseRef = useRef<string | null | undefined>(undefined);
   const flashcardsScopeRef = useRef<string | undefined>(undefined);
@@ -162,6 +167,10 @@ export default function App() {
   );
   // SG-08 daily review reminder (local-only, in-app banner).
   const [reminder, setReminder] = useState<ReminderSettings>(() => readReminderSettings());
+  // v1.1.1 global font scale (local-only) — initial attribute already set by main.tsx.
+  const [fontScale, setFontScale] = useState<FontScale>(() => readFontScale());
+  // v1.1.1 first-run onboarding — shown once, reopenable from 设置 → 偏好.
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !isOnboardingDone());
   const [reminderNow, setReminderNow] = useState<number>(() => Date.now());
   const [reminderDismissNonce, setReminderDismissNonce] = useState(0);
   // SG-06 deadline checklist (local table).
@@ -1039,6 +1048,20 @@ export default function App() {
     setReminderNow(Date.now());
   }, []);
 
+  const handleFontScaleChange = useCallback((scale: FontScale) => {
+    setFontScale(saveFontScale(scale));
+  }, []);
+
+  const handleCloseOnboarding = useCallback(() => {
+    markOnboardingDone();
+    setOnboardingOpen(false);
+  }, []);
+
+  const handleReplayOnboarding = useCallback(() => {
+    setToolsOpen(false);
+    setOnboardingOpen(true);
+  }, []);
+
   // SG-08: tick every 30 s so the banner appears once the chosen time passes.
   useEffect(() => {
     const timer = window.setInterval(() => setReminderNow(Date.now()), 30_000);
@@ -1860,6 +1883,7 @@ export default function App() {
         }}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
+        compactSidebar={sidebarOverlay}
         splitMode={splitMode}
         onToggleSplitMode={() => setSplitMode((v) => !v)}
         onOpenTools={() => setToolsOpen(true)}
@@ -1930,15 +1954,16 @@ export default function App() {
             {sidebarOverlay && (
               <div
                 aria-hidden="true"
+                data-testid="sidebar-backdrop"
                 onClick={() => setSidebarOpen(false)}
-                className="fixed inset-0 z-10 bg-ink-900/25 backdrop-blur-[1px]"
+                className="fixed inset-0 z-[35] bg-ink-900/50 backdrop-blur-sm"
               />
             )}
             <aside
               aria-label="课程侧边栏"
               className={
                 sidebarOverlay
-                  ? "absolute inset-y-0 left-0 z-20 w-80 shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/95 p-3 backdrop-blur-md"
+                  ? "fixed inset-y-0 left-0 z-40 w-80 max-w-[85vw] shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/95 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl backdrop-blur-md"
                   : "w-80 shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/70 p-4"
               }
             >
@@ -2066,6 +2091,7 @@ export default function App() {
                       courses={courses}
                       selectedCourseId={selectedCourseId}
                       platform={info?.platform}
+                      refreshKey={aiRefreshKey}
                       onSaveAsNote={async (courseId, title, contentMd) => {
                         const ok = await handleCreateNote({
                           courseId,
@@ -2162,6 +2188,7 @@ export default function App() {
                 courses={courses}
                 selectedCourseId={selectedCourseId}
                 platform={info?.platform}
+                refreshKey={aiRefreshKey}
                 onSaveAsNote={async (courseId, title, contentMd) => {
                   const ok = await handleCreateNote({
                     courseId,
@@ -2219,8 +2246,11 @@ export default function App() {
           onChanged={handleDataChanged}
           themeMode={themeMode}
           onThemeModeChange={handleThemeModeChange}
+          fontScale={fontScale}
+          onFontScaleChange={handleFontScaleChange}
           reminder={reminder}
           onReminderChange={handleReminderChange}
+          onReplayOnboarding={handleReplayOnboarding}
         />
       )}
 
@@ -2240,6 +2270,8 @@ export default function App() {
           onClose={() => setHarnessOpen(false)}
         />
       )}
+
+      {onboardingOpen && <OnboardingModal onClose={handleCloseOnboarding} />}
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>

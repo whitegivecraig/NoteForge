@@ -48,7 +48,7 @@
 │   ├── components/             # 笔记、PDF 阅读/手写、闪卡、AI 助教、Harness、同步中心
 │   └── lib/                    # Tauri IPC 封装、FSRS/学习统计、WebDAV 同步、封面与预览
 ├── src-tauri/                  # Rust + Tauri v2 后端
-│   ├── migrations/             # SQLite Schema 迁移（0001 ~ 0010）
+│   ├── migrations/             # SQLite Schema 迁移（0001 ~ 0011）
 │   ├── src/
 │   │   ├── bin/noteforge-mcp.rs # 独立 MCP stdio 服务入口
 │   │   ├── mcp_server.rs       # MCP 核心协议（stdio + Streamable HTTP）
@@ -121,28 +121,62 @@ cd src-tauri/gen/android && ./gradlew assembleArm64Debug -x rustBuildArm64Debug
 
 ## 接入外部 MCP Harness
 
-在客户端的 `mcp.json` 中添加 `noteforge`（也可在知枢右上角「Harness → 接入 Harness」一键复制本机配置或启用 Streamable HTTP）：
+MCP 代码已随仓库开源（`src-tauri/src/mcp_server.rs` + `src-tauri/src/bin/noteforge-mcp.rs`）；[GitHub Releases](../../releases) 的发布附件里同时提供：
+
+- `noteforge-mcp.exe`（Windows 独立 stdio MCP 服务，可直接下载使用）；
+- `NoteForge_*_x64-setup.exe` / `.msi` 安装包（安装目录与 `noteforge.exe` 同目录自带 `noteforge-mcp.exe`）。
+
+### 方式一：stdio（本地 Harness 直接启动）
+
+默认数据目录：Windows 为 `%APPDATA%\com.noteforge.zhishu`（`NOTEFORGE_DATA_DIR` 可覆盖）。在客户端 `mcp.json` 中加入 `noteforge`：
 
 ```json
 {
   "mcpServers": {
     "noteforge": {
       "type": "stdio",
-      "command": "/path/to/noteforge-mcp",
+      "command": "C:\\Users\\<你>\\AppData\\Local\\NoteForge\\noteforge-mcp.exe",
       "args": [],
       "env": {
-        "NOTEFORGE_DATA_DIR": "/path/to/com.noteforge.zhishu"
+        "NOTEFORGE_DATA_DIR": "C:\\Users\\<你>\\AppData\\Roaming\\com.noteforge.zhishu"
       }
     }
   }
 }
 ```
 
+其他客户端等价写法（路径换成实际位置）：
+
+```bash
+# Claude Code
+claude mcp add noteforge --env NOTEFORGE_DATA_DIR="%APPDATA%\\com.noteforge.zhishu" -- "C:\\Path\\To\\noteforge-mcp.exe"
+
+# Codex CLI（~/.codex/config.toml）
+[mcp_servers.noteforge]
+command = "C:\\Path\\To\\noteforge-mcp.exe"
+env = { NOTEFORGE_DATA_DIR = "C:\\Users\\<你>\\AppData\\Roaming\\com.noteforge.zhishu" }
+```
+
+### 方式二：Streamable HTTP（跨设备 / 远程 Harness）
+
+在知枢桌面端「Harness → 接入 Harness」开启 Streamable HTTP 服务（默认 `127.0.0.1:8766`，可设端口/局域网开放/访问 Token），客户端填 `http://<电脑IP>:8766/mcp` + `Authorization: Bearer <token>`：
+
+- **Gemini CLI** `~/.gemini/settings.json`：`mcpServers.noteforge.httpUrl = "http://127.0.0.1:8766/mcp"` + `headers.Authorization`
+- **Claude Code**：`claude mcp add --transport http noteforge http://127.0.0.1:8766/mcp --header "Authorization: Bearer <token>"`
+- **Cursor / 通用 MCP 客户端**：`{"mcpServers":{"noteforge":{"url":"http://127.0.0.1:8766/mcp","headers":{"Authorization":"Bearer <token>"}}}}`
+- **Codex CLI** `~/.codex/config.toml`：`[mcp_servers.noteforge]` `url = "http://127.0.0.1:8766/mcp"` + `http_headers = { Authorization = "Bearer <token>" }`
+
+> 在知枢「Harness → 接入 Harness」页可以直接一键复制本机实际路径/端口/Token 的完整配置，并点「一键自检 MCP」实测 `initialize` / `tools/list` / `list_bookshelf`。
+
+### 提供的 MCP 工具（11 个）
+
+`list_bookshelf`、`get_course_context`、`search_notes`、`read_note`、`get_pending_study_tasks`、`claim_study_task`（15 分钟原子租约，防多端重复抢单）、`render_pdf_page`（含原图与本页已有笔记）、`save_markdown_note`（`create` / `append` / `replace`）、`create_flashcards`、`complete_study_task`、`fail_study_task`。
+
 ---
 
 ## 当前已知限制（初版坦诚说明）
 
-- **手写层跨端互通**：Android 原生画布笔迹（`noteforge_ink/*.json`）与桌面 WebView 手写批注（SQLite `annotations`）目前分开存储，双向同步已支持各自同步，但暂未互相渲染叠加。
+- **手写层跨端互通**：Android 原生画布笔迹（`noteforge_ink/*.json`）与桌面 WebView 手写批注（SQLite `annotations`）目前分开存储，双向同步已支持各自同步，并可在桌面端阅读 PDF 时叠加显示；平板侧查看桌面手写层仍以同步回传的渲染图为准。
 - **离线 OCR 平台范围**：离线本地 OCR 依赖 Windows WinRT OCR（`Windows.Media.Ocr`），Android 端请使用视觉模型或 Harness 看图解题。
 - **Android 正式版签名**：仓库内默认仅配置 Debug 签名用于本地真机安装；发布正式版请自行配置 `keystore` 与签名参数。
 - **安全策略**：桌面端 `tauri.conf.json` 当前 `csp` 为 `null`（便于兼容本地 KaTeX/PDF Worker/WebDAV），后续版本将逐步收紧。

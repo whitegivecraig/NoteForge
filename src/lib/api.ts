@@ -336,6 +336,9 @@ export interface WebDavSyncReport {
   /** 读者截图（clips/clip-*.png）本地上传 / 云端下载数量（不受「仅同步文字」开关影响）。 */
   clipFilesUploaded?: number;
   clipFilesDownloaded?: number;
+  /** 平板原生手写笔迹（noteforge_ink/*.json）本地上传 / 云端下载数量（不受「仅同步文字」开关影响）。 */
+  inkFilesUploaded?: number;
+  inkFilesDownloaded?: number;
 }
 
 export interface AttachmentTransferResult {
@@ -785,6 +788,11 @@ export const api = {
   deleteAnnotation: (id: string) => invoke<void>("delete_annotation", { id }),
   clearPageAnnotations: (documentId: string, pageNumber: number) =>
     invoke<void>("clear_page_annotations", { documentId, pageNumber }),
+  readNativeInkStrokes: (documentId: string, pageNumber?: number | null) =>
+    invoke<string | null>("read_native_ink_strokes", {
+      documentId,
+      pageNumber: pageNumber ?? null,
+    }),
 
   ocrImageLocal: (imagePath: string) => invoke<string>("ocr_image_local", { imagePath }),
   ocrClipText: (imagePath: string) => invoke<string>("ocr_clip_text", { imagePath }),

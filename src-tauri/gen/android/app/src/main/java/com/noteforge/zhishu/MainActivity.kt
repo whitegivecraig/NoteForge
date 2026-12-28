@@ -318,7 +318,7 @@ class MainActivity : TauriActivity() {
             throw err
           } catch (err: Exception) {
             val raw = err.message ?: "网络异常"
-            throw IllegalStateException("无法连接电脑端同步服务：请确认两台设备在同一 Wi-Fi、电脑端 NoteForge 正在运行且防火墙允许访问（$raw）")
+            throw IllegalStateException("无法连接电脑端同步服务：请确认两台设备在同一 Wi-Fi、电脑端 NoteForge 正在运行、已在电脑端「设置 → 同步 → 局域网直连同步」里开启同步服务，且防火墙允许访问（$raw）")
           }
 
           // 2. Collect library file names from BOTH local and remote bundles plus local files

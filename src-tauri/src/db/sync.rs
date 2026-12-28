@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -6,10 +6,11 @@ use crate::db::migrations;
 use crate::db::repo::{in_savepoint, now_iso};
 use crate::error::AppResult;
 use crate::models::{
-    SyncAnnotationRow, SyncBundle, SyncCardReviewLogRow, SyncCourseRow, SyncDeadlineRow,
-    SyncDocumentRow, SyncExcerptRow, SyncFlashcardRow, SyncHarnessTaskRow, SyncMergeReport,
-    SyncNoteRow,
+    SyncAiProviderRow, SyncAnnotationRow, SyncBundle, SyncCardReviewLogRow, SyncCourseRow,
+    SyncDeadlineRow, SyncDocumentRow, SyncExcerptRow, SyncFlashcardRow, SyncHarnessTaskRow,
+    SyncMergeReport, SyncNoteRow,
 };
+use crate::secrets;
 
 pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<SyncBundle> {
     let since_filter = since.map(str::trim).filter(|s| !s.is_empty());
@@ -278,6 +279,43 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
         deadlines.push(row?);
     }
 
+    let db_path = connection_db_path(conn);
+    let mut ai_providers = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, name, provider_type, base_url, model, extra_json, is_default,
+                created_at, updated_at, deleted_at
+           FROM ai_providers
+          WHERE (?1 IS NULL OR updated_at >= ?1)
+          ORDER BY updated_at ASC",
+    )?;
+    let provider_rows: Vec<SyncAiProviderRow> = stmt
+        .query_map(params![since_filter], |r| {
+            Ok(SyncAiProviderRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                provider_type: r.get(2)?,
+                base_url: r.get(3)?,
+                model: r.get(4)?,
+                api_key: None,
+                extra_json: r.get(5)?,
+                is_default: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+                deleted_at: r.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for mut row in provider_rows {
+        // API keys live in the per-device encrypted secret store; attach the
+        // plaintext only for the wire so the peer can store it in its own store.
+        if let Some(path) = db_path.as_deref() {
+            if row.deleted_at.is_none() {
+                row.api_key = secrets::get_provider_secret(path, &row.id).unwrap_or(None);
+            }
+        }
+        ai_providers.push(row);
+    }
+
     Ok(SyncBundle {
         schema_version: migrations::current_version(conn)?,
         exported_at: now_iso(),
@@ -291,7 +329,20 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
         annotations,
         harness_tasks,
         deadlines,
+        ai_providers,
     })
+}
+
+/// Resolves the main database file path from `PRAGMA database_list`
+/// (`None` for in-memory test connections, where secrets are not persisted).
+fn connection_db_path(conn: &Connection) -> Option<PathBuf> {
+    let mut stmt = conn.prepare("PRAGMA database_list").ok()?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(2))
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|p| !p.trim().is_empty());
+    rows.map(PathBuf::from)
 }
 
 /// Merges a remote sync bundle using Last-Write-Wins (LWW) on `updated_at`
@@ -321,7 +372,13 @@ pub fn import_sync_bundle_with_library(
         changed_rows: 0,
     };
 
+    let db_path = connection_db_path(conn);
+    // (provider_id, Some(key) to store, None to delete)
+    let mut secret_actions: Vec<(String, Option<String>)> = Vec::new();
     in_savepoint(conn, "sp_import_sync", |tx| {
+        // AI provider secrets are applied to the local encrypted store after the
+        // savepoint commits (file writes are not rolled back with SQLite).
+        secret_actions.clear();
         // Suppress v2 change-log triggers: imported rows are remote changes, not
         // new local writes. Reset before leaving the savepoint (and it rolls back
         // automatically on error).
@@ -764,6 +821,80 @@ pub fn import_sync_bundle_with_library(
             }
         }
 
+        // AI providers (BYOK endpoints + keys): LWW on updated_at, same rules
+        // as the other tables. The raw key travels in the bundle and is stored
+        // in this device's own secret store after the merge commits.
+        for p in &bundle.ai_providers {
+            let local_ts: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT updated_at, deleted_at FROM ai_providers WHERE id = ?1",
+                    params![p.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let incoming_key = p
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string);
+            let masked_ref = incoming_key
+                .as_deref()
+                .map(|k| secrets::encode_key_ref(&secrets::mask_api_key(k)));
+            let extra_json = if p.extra_json.trim().is_empty() {
+                "{}"
+            } else {
+                p.extra_json.as_str()
+            };
+            let is_default = if p.is_default != 0 && p.deleted_at.is_none() { 1 } else { 0 };
+            let accepted = match &local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO ai_providers (id, name, provider_type, base_url, model, api_key_ref,
+                                                   extra_json, is_default, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            p.id, p.name, p.provider_type, p.base_url, p.model, masked_ref,
+                            extra_json, is_default, p.created_at, p.updated_at, p.deleted_at
+                        ],
+                    )?;
+                    true
+                }
+                Some((ts, _)) if p.updated_at > *ts => {
+                    tx.execute(
+                        "UPDATE ai_providers
+                            SET name = ?2, provider_type = ?3, base_url = ?4, model = ?5,
+                                api_key_ref = COALESCE(?6, api_key_ref), extra_json = ?7,
+                                is_default = ?8, updated_at = ?9, deleted_at = ?10
+                          WHERE id = ?1",
+                        params![
+                            p.id, p.name, p.provider_type, p.base_url, p.model, masked_ref,
+                            extra_json, is_default, p.updated_at, p.deleted_at
+                        ],
+                    )?;
+                    true
+                }
+                Some(_) => false,
+            };
+            if !accepted {
+                continue;
+            }
+            if p.deleted_at.is_some() {
+                secret_actions.push((p.id.clone(), None));
+                continue;
+            }
+            if is_default == 1 {
+                tx.execute(
+                    "UPDATE ai_providers SET is_default = 0
+                      WHERE id <> ?1 AND is_default <> 0 AND deleted_at IS NULL",
+                    params![p.id],
+                )?;
+            }
+            if let Some(key) = incoming_key {
+                secret_actions.push((p.id.clone(), Some(key)));
+            }
+        }
+
         report.changed_rows = tx.total_changes().saturating_sub(rows_before) as usize;
         if report.notes_inserted > 0 || report.notes_updated > 0 {
             tx.execute("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')", [])?;
@@ -774,6 +905,19 @@ pub fn import_sync_bundle_with_library(
         )?;
         Ok(())
     })?;
+
+    if let Some(path) = db_path.as_deref() {
+        for (provider_id, key) in &secret_actions {
+            match key {
+                Some(k) => {
+                    let _ = secrets::set_provider_secret(path, provider_id, k);
+                }
+                None => {
+                    let _ = secrets::delete_provider_secret(path, provider_id);
+                }
+            }
+        }
+    }
 
     Ok(report)
 }

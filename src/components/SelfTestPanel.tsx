@@ -1004,15 +1004,15 @@ export function SyncSettingsPanel({
         <div className="mt-2 rounded-lg border border-ink-900/[0.07] bg-paper-50/70 px-2.5 py-2 text-meta leading-relaxed text-ink-600">
           {platform === "android" ? (
             <>
-              在电脑上打开 NoteForge，到「设置 → 同步」点「开启局域网同步」，点下方「搜索电脑」或把电脑上显示的地址（如{" "}
+              在电脑上打开 NoteForge，到「设置 → 同步」点「开启局域网同步」（电脑端会记住开启状态，以后重启 NoteForge 自动恢复，不用每次手动开），点下方「搜索电脑」或把电脑上显示的地址（如{" "}
               <code className="rounded bg-ink-900/[0.06] px-1 font-mono">http://192.168.1.20:8765</code>
-              ）填进局域网地址栏，并填入电脑上显示的 6 位配对码。电脑重启后配对码保持不变，只需输入一次；局域网同步与下方 WebDAV 云存储互不覆盖，可同时使用。
+              ）填进局域网地址栏，并填入电脑上显示的 6 位配对码。配对码只需输入一次；局域网同步与下方 WebDAV 云存储互不覆盖，可同时使用。
             </>
           ) : lanInfo ? (
             lanInfo.running ? (
               <>
                 <p>
-                  电脑端同步服务已开启（仅本次运行有效，关闭软件或点「停止服务」即关闭）。平板地址填：
+                  电脑端同步服务已开启（已记住开启状态：下次启动 NoteForge 会自动恢复，保持配对码不变；点「停止服务」后才会关闭且不再自动恢复）。平板地址填：
                   <code className="ml-1 rounded bg-ocean-500/10 px-1.5 py-0.5 font-mono text-meta font-semibold text-ocean-800">
                     {lanInfo.urls[0] ?? `http://127.0.0.1:${lanInfo.port}`}
                   </code>
@@ -1075,13 +1075,13 @@ export function SyncSettingsPanel({
                   </div>
                 </div>
                 <p className="mt-1.5">
-                  在平板同步设置的地址栏填上面的地址，把配对码填进「密码 / 配对码」栏。没有配对码的设备读不到、也改不了你的笔记；同步内容走明文 HTTP，仅限可信 Wi-Fi。若平板连不上，请检查 Windows 防火墙是否允许 NoteForge 的专用网络入站。
+                  在平板同步设置的地址栏填上面的地址，把配对码填进「密码 / 配对码」栏。没有配对码的设备读不到、也改不了你的笔记；同步内容走明文 HTTP，仅限可信 Wi-Fi。同步内容除课程、笔记、闪卡、PDF 与手写笔迹外，还包含「AI 助教」的模型配置（Base URL、模型名与 API Key）——在电脑上配好一次，平板同步后即可直接使用，无需两端重复输入；API Key 会经此通道传给配对的设备，请只在可信 Wi-Fi 下开启。若平板连不上，请检查 Windows 防火墙是否允许 NoteForge 的专用网络入站，以及本卡片是否显示「已开启」。
                 </p>
               </>
             ) : (
               <div>
                 <p>
-                  默认关闭，软件启动时不会监听任何端口。需要和平板在同一 Wi-Fi 下互传笔记、闪卡、PDF 附件与手写笔迹时再临时开启；也可以用下方 WebDAV。
+                  默认关闭，软件首次启动时不会监听任何端口。需要和平板在同一 Wi-Fi 下互传笔记、闪卡、PDF 附件、手写笔迹与 AI 模型配置时再开启；开启后会被记住（下次启动自动恢复，可随时点「停止服务」），也可以用下方 WebDAV。
                 </p>
                 <button
                   type="button"
@@ -1109,10 +1109,10 @@ export function SyncSettingsPanel({
               <p className="font-semibold">开启前请确认网络环境</p>
               <ul className="mt-1 space-y-0.5">
                 <li>
-                  · 开启后，这台电脑会在 {lanInfo?.port ?? 8765} 端口启动同步服务，同一 Wi-Fi / 同一网段的设备都能连到它。
+                  · 开启后，这台电脑会在 {lanInfo?.port ?? 8765} 端口启动同步服务，同一 Wi-Fi / 同一网段的设备都能连到它；关闭软件后下次启动会自动恢复该服务，直到你点「停止服务」。
                 </li>
                 <li>
-                  · 读取和写入数据都必须出示 6 位配对码（本机保存，重启后沿用；可点「重置配对码」换新），但同步内容走明文 HTTP。
+                  · 读取和写入数据都必须出示 6 位配对码（本机保存，重启后沿用；可点「重置配对码」换新），但同步内容走明文 HTTP，AI 模型配置里的 API Key 也会随同步传给配对设备。
                 </li>
                 <li>· 只在家里等可信 Wi-Fi 使用，不要在公共 Wi-Fi 上开启；不用时点「停止服务」。</li>
               </ul>

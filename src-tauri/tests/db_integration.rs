@@ -4130,3 +4130,110 @@ fn clip_name_reference_scanning_covers_notes_excerpts_and_rejects_unsafe_names()
     })
     .unwrap();
 }
+
+#[test]
+fn ai_provider_configs_sync_across_devices_with_api_key() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("nf-ai-sync-{}", Uuid::new_v4()));
+    fs::create_dir_all(root.join("pc")).unwrap();
+    fs::create_dir_all(root.join("pad")).unwrap();
+    let pc_path = root.join("pc").join("noteforge.db");
+    let pad_path = root.join("pad").join("noteforge.db");
+    let pc = Database::open(&pc_path).expect("open pc");
+    let pad = Database::open(&pad_path).expect("open pad");
+
+    // PC: configure a provider and store its key in the local secret store.
+    pc.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO ai_providers (id, name, provider_type, base_url, model, api_key_ref, extra_json, is_default, created_at, updated_at)
+             VALUES ('prov-1', 'DeepSeek', 'openai_compatible', 'https://api.deepseek.com/v1', 'deepseek-chat', 'secret://sk-***', '{}', 1,
+                     '2026-12-28T08:00:00.000Z', '2026-12-28T08:00:00.000Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    noteforge_lib::secrets::set_provider_secret(&pc_path, "prov-1", "sk-live-pc-key").unwrap();
+
+    // Triggers log the insert into sync_changes as an ai_provider upsert and
+    // the exported bundle carries the plaintext key for the peer.
+    pc.with_conn(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sync_changes WHERE entity_type = 'ai_provider' AND entity_id = 'prov-1' AND op = 'upsert'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1, "insert trigger must log ai_provider upsert");
+        let bundle = sync::export_sync_bundle(conn, None)?;
+        assert_eq!(bundle.ai_providers.len(), 1);
+        assert_eq!(bundle.ai_providers[0].api_key.as_deref(), Some("sk-live-pc-key"));
+        Ok(())
+    })
+    .unwrap();
+
+    // WebDAV-feed style transfer: feed bundle keeps ai_providers, peer merges
+    // the row and stores the key in its own per-device secret store.
+    let feed = pc.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let report = pad.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed, None)).unwrap();
+    assert!(report.merge.changed_rows > 0);
+    pad.with_conn(|conn| {
+        let (name, model, is_default): (String, String, i64) = conn.query_row(
+            "SELECT name, model, is_default FROM ai_providers WHERE id = 'prov-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!((name.as_str(), model.as_str(), is_default), ("DeepSeek", "deepseek-chat", 1));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        noteforge_lib::secrets::get_provider_secret(&pad_path, "prov-1").unwrap().as_deref(),
+        Some("sk-live-pc-key"),
+        "peer must be able to use the synced key without retyping it"
+    );
+
+    // LAN-bundle style full export/merge is idempotent (no rows rewritten).
+    let pc_bundle = pc.with_conn(|conn| sync::export_sync_bundle(conn, None)).unwrap();
+    let again = pad.with_conn(|conn| sync::import_sync_bundle(conn, &pc_bundle)).unwrap();
+    assert_eq!(again.changed_rows, 0);
+
+    // Deleting the provider on PC is logged, and the tombstone clears the
+    // peer's row + secret key.
+    pc.with_conn(|conn| {
+        conn.execute(
+            "UPDATE ai_providers SET deleted_at = '2026-12-29T00:00:00.000Z', updated_at = '2026-12-29T00:00:00.000Z' WHERE id = 'prov-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    noteforge_lib::secrets::delete_provider_secret(&pc_path, "prov-1").unwrap();
+    let bundle2 = pc.with_conn(|conn| sync::export_sync_bundle(conn, None)).unwrap();
+    assert_eq!(bundle2.ai_providers[0].api_key, None, "deleted providers never export keys");
+    pad.with_conn(|conn| sync::import_sync_bundle(conn, &bundle2)).unwrap();
+    pad.with_conn(|conn| {
+        let deleted: Option<String> = conn.query_row(
+            "SELECT deleted_at FROM ai_providers WHERE id = 'prov-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(deleted.as_deref(), Some("2026-12-29T00:00:00.000Z"));
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        noteforge_lib::secrets::get_provider_secret(&pad_path, "prov-1").unwrap().is_none(),
+        "tombstoned provider must drop the synced key on the peer"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lan_hub_enabled_preference_defaults_off_and_persists() {
+    let db = Database::open_in_memory().expect("open db");
+    assert!(!noteforge_lib::lan_sync::hub_enabled(&db), "hub must stay off by default");
+    noteforge_lib::lan_sync::set_hub_enabled(&db, true);
+    assert!(noteforge_lib::lan_sync::hub_enabled(&db), "explicit start is remembered");
+    noteforge_lib::lan_sync::set_hub_enabled(&db, false);
+    assert!(!noteforge_lib::lan_sync::hub_enabled(&db), "stopping clears the remembered flag");
+}

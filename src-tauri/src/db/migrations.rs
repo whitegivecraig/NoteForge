@@ -65,6 +65,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0010_sync_deadlines",
         sql: include_str!("../../migrations/0010_sync_deadlines.sql"),
     },
+    Migration {
+        version: 11,
+        name: "0011_sync_ai_providers",
+        sql: include_str!("../../migrations/0011_sync_ai_providers.sql"),
+    },
 ];
 
 /// Applies all migrations that are not yet recorded in `schema_migrations`.

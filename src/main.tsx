@@ -4,10 +4,13 @@ import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./index.css";
 import { applyThemeMode, readThemeMode } from "./lib/theme";
+import { applyFontScale, readFontScale } from "./lib/fontScale";
 import "katex/dist/katex.min.css";
 
-// Apply the saved theme before the first paint so dark mode never flashes light.
+// Apply the saved theme and font scale before the first paint so neither
+// dark mode nor a larger text tier ever flashes the defaults.
 applyThemeMode(readThemeMode());
+applyFontScale(readFontScale());
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

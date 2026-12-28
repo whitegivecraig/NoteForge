@@ -9,6 +9,7 @@ import type {
   UpdateFlashcardInput,
 } from "../lib/api";
 import { errorMessage, formatRelativeTime } from "../lib/format";
+import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import {
   BookOpenIcon,
   CheckIcon,
@@ -250,7 +251,6 @@ export function FlashcardPanel({
   const [flippedIds, setFlippedIds] = useState<Set<string>>(() => new Set());
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [reviewError, setReviewError] = useState<string | null>(null);
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editFront, setEditFront] = useState("");
@@ -628,6 +628,12 @@ export function FlashcardPanel({
       setDeletingId(null);
     }
   };
+
+  // v1.1.1: clicking the same trash button twice within 2 s deletes directly.
+  const { confirmingId, setConfirmingId, requestDelete } = useDoubleConfirmDelete((id) => {
+    const card = flashcards.find((item) => item.id === id);
+    if (card) void handleDelete(card);
+  });
 
   return (
     <section className="card p-4 sm:p-5" aria-labelledby="flashcards-heading">
@@ -1087,8 +1093,9 @@ export function FlashcardPanel({
                         type="button"
                         aria-label={`删除闪卡 ${previewText(card.frontMd, 24)}`}
                         aria-expanded={confirming}
+                        title={confirming ? "2 秒内再点一次直接删除" : "删除闪卡"}
                         disabled={deleting || reviewing}
-                        onClick={() => setConfirmingId(confirming ? null : card.id)}
+                        onClick={() => requestDelete(card.id)}
                         className={`icon-btn ${
                           confirming
                             ? "bg-vermilion-500/10 !text-vermilion-600"
@@ -1233,6 +1240,9 @@ export function FlashcardPanel({
                     <div className="mt-3 flex animate-fade-up flex-wrap items-center justify-between gap-2 rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-xs">
                       <span className="leading-relaxed text-ink-600">
                         确认删除这张闪卡？删除后可通过提示栏撤销恢复。
+                        <span className="block text-meta text-ink-400">
+                          提示：2 秒内再点一次右上角删除按钮可直接删除。
+                        </span>
                       </span>
                       <span className="ml-auto flex shrink-0 gap-1.5">
                         <button

@@ -43,6 +43,8 @@ interface AiPanelProps {
     questionMd: string;
     targetWorker?: string;
   }) => Promise<boolean>;
+  /** Bumped after sync/import so model configs pulled from other devices show up without leaving the tab. */
+  refreshKey?: number;
 }
 
 const HARNESS_PROVIDER_ID = "__harness__";
@@ -480,6 +482,7 @@ export function AiPanel({
   onSaveAsNote,
   onSaveAsFlashcard,
   onSendToHarness,
+  refreshKey = 0,
 }: AiPanelProps) {
   const isMobilePlatform = platform === "android" || platform === "ios";
   const [providers, setProviders] = useState<AiProvider[]>([]);
@@ -573,6 +576,14 @@ export function AiPanel({
   useEffect(() => {
     void refreshProviders().catch((e) => setErrorMsg(errorDetail(e)));
   }, [refreshProviders]);
+
+  // Re-read providers after a sync/import brought configs from another device.
+  const providersRefreshKeyRef = useRef(refreshKey);
+  useEffect(() => {
+    if (providersRefreshKeyRef.current === refreshKey) return;
+    providersRefreshKeyRef.current = refreshKey;
+    void refreshProviders().catch((e) => setErrorMsg(errorDetail(e)));
+  }, [refreshKey, refreshProviders]);
 
   useEffect(() => {
     void refreshConversations().catch((e) => setErrorMsg(errorDetail(e)));

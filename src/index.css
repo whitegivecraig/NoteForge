@@ -62,6 +62,26 @@
     --scrollbar-thumb: rgba(20, 34, 56, 0.22);
   }
 
+  /* v1.1.1 global font scale (local-only): 标准 uses the :root tokens above;
+     偏大 / 超大 override them on <html data-font-scale="..."> (applied before
+     first paint in main.tsx). Every tier stays >= 12px so the minimum-legible
+     text QA assertion keeps holding at all scales. */
+  html[data-font-scale="large"] {
+    --text-meta: 13px;
+    --text-label: 15px;
+    --text-body: 16px;
+    --text-lead: 17px;
+    --text-card-title: 19px;
+  }
+
+  html[data-font-scale="xlarge"] {
+    --text-meta: 15px;
+    --text-label: 17px;
+    --text-body: 18px;
+    --text-lead: 20px;
+    --text-card-title: 22px;
+  }
+
   /* Dark theme (SG-09): the paper and ink scales swap roles — paper becomes the
      dark surface, ink becomes the light text. Every `bg-paper-*` + `text-ink-*`
      pairing keeps its contrast automatically. Accent scales are lifted so text
@@ -393,4 +413,67 @@
 ::highlight(nf-find-current) {
   background-color: rgba(245, 158, 11, 0.72);
   color: transparent;
+}
+
+/* SG-11: Clean A4 printing / Save-as-PDF when NotePrintModal is open. */
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm 16mm;
+  }
+
+  body.nf-printing-sheet {
+    background: #ffffff !important;
+    color: #142238 !important;
+  }
+
+  body.nf-printing-sheet * {
+    visibility: hidden !important;
+  }
+
+  body.nf-printing-sheet .nf-print-overlay {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    visibility: visible !important;
+  }
+
+  body.nf-printing-sheet .nf-print-shell,
+  body.nf-printing-sheet .nf-print-scroll {
+    position: static !important;
+    max-height: none !important;
+    overflow: visible !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    visibility: visible !important;
+  }
+
+  body.nf-printing-sheet .nf-print-chrome {
+    display: none !important;
+  }
+
+  body.nf-printing-sheet .nf-print-sheet,
+  body.nf-printing-sheet .nf-print-sheet * {
+    visibility: visible !important;
+  }
+
+  body.nf-printing-sheet .nf-print-sheet {
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #142238 !important;
+  }
+
+  body.nf-printing-sheet .nf-print-item {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
 }

@@ -37,6 +37,30 @@ import {
   harnessTaskSignature,
   parseDocWikilink,
 } from "../src/lib/harness.ts";
+import {
+  argbIntToCssColor,
+  mapContinuousNativeInkToPages,
+  mapScratchNativeInkToPage,
+  parseNativeInkPayload,
+} from "../src/lib/nativeInk.ts";
+import { NOTE_TEMPLATES, getNoteTemplate } from "../src/lib/noteTemplates.ts";
+import { DOUBLE_CONFIRM_WINDOW_MS, nextConfirmState } from "../src/lib/confirmDelete.ts";
+import {
+  FONT_SCALE_OPTIONS,
+  FONT_SCALE_STORAGE_KEY,
+  applyFontScale,
+  normalizeFontScale,
+  readFontScale,
+  saveFontScale,
+} from "../src/lib/fontScale.ts";
+import {
+  ONBOARDING_STEPS,
+  ONBOARDING_STORAGE_KEY,
+  clampOnboardingStep,
+  isOnboardingDone,
+  markOnboardingDone,
+  resetOnboarding,
+} from "../src/lib/onboarding.ts";
 
 // Load the pure preview helpers from NotePanel.tsx (TSX/React cannot be imported directly).
 const notePanelSource = readFileSync(new URL("../src/components/NotePanel.tsx", import.meta.url), "utf8");
@@ -479,6 +503,160 @@ check("MathRichText 公式正则不被转义 \\$ 误触发，且不破坏公式/
   assert.ok(tokens.includes(inlineParenMath), "\\(...\\) 公式应完整保留");
   assert.ok(tokens.includes(formulaBlock), "$$...$$ 公式应完整保留");
   assert.ok(tokens.includes(code), "行内代码应完整保留");
+});
+
+check("v1.1 nativeInk：Android ARGB 颜色解析与多页连续 PDF 笔迹坐标投影", () => {
+  assert.equal(argbIntToCssColor(-15457736), "#142238"); // 0xFF142238
+  assert.equal(argbIntToCssColor(-5750227), "#a8422d");  // 0xFFA8422D
+  const payload = JSON.stringify({
+    version: 1,
+    strokes: [
+      { tool: "PEN", color: -15457736, width: 4.5, points: [[500, 700, 0.6], [600, 750, 0.7]] },
+      // Page 1 aspect 1.4 => height 1400, gap 36 => Page 2 starts at y=1436, aspect 0.75 => height 750
+      { tool: "HIGHLIGHTER", color: -680437, width: 8, points: [[250, 1436 + 375, 0.5]] },
+      { tool: "ERASER", color: 0, width: 10, points: [[10, 10, 0.5]] },
+    ],
+  });
+  const parsed = parseNativeInkPayload(payload);
+  assert.equal(parsed.length, 2, "ERASER 笔迹不应进入只读叠加层");
+  const mapped = mapContinuousNativeInkToPages(parsed, 2, { 1: 1.4, 2: 0.75 }, 1.414);
+  const p1 = mapped.get(1);
+  const p2 = mapped.get(2);
+  assert.equal(p1?.length, 1);
+  assert.equal(p1[0].annoType, "ink");
+  assert.equal(p1[0].color, "#142238");
+  assert.ok(Math.abs(p1[0].points[0][0] - 0.5) < 1e-4);
+  assert.ok(Math.abs(p1[0].points[0][1] - 0.5) < 1e-4);
+  assert.equal(p2?.length, 1);
+  assert.equal(p2[0].annoType, "highlight");
+  assert.ok(Math.abs(p2[0].points[0][0] - 0.25) < 1e-4);
+  assert.ok(Math.abs(p2[0].points[0][1] - 0.5) < 1e-4);
+
+  const scratch = mapScratchNativeInkToPage(parsed, 1.4);
+  assert.equal(scratch.length, 2);
+  assert.ok(scratch[0].points[0][0] >= 0 && scratch[0].points[0][0] <= 1);
+  assert.ok(scratch[0].points[0][1] >= 0 && scratch[0].points[0][1] <= 1);
+});
+
+check("v1.1 noteTemplates：内置 4 套学习模板结构完整", () => {
+  assert.equal(NOTE_TEMPLATES.length, 4);
+  for (const id of ["cornell", "mistake", "lab", "paper"]) {
+    const tpl = getNoteTemplate(id);
+    assert.ok(tpl, `缺少模板 ${id}`);
+    assert.ok(tpl.contentMd.includes("## "), `模板 ${id} 应含 Markdown 小节`);
+  }
+});
+
+// v1.1.1: double-click delete (same trash button, 2 s window)
+check("v1.1.1 双击删除：2 秒内同项二次点击确认，首次点击点亮确认态", () => {
+  assert.equal(DOUBLE_CONFIRM_WINDOW_MS, 2000);
+  const first = nextConfirmState(null, "note-1", 10_000);
+  assert.equal(first.action, "arm");
+  assert.deepEqual(first.state, { id: "note-1", at: 10_000 });
+  const second = nextConfirmState(first.state, "note-1", 11_200);
+  assert.equal(second.action, "confirm");
+  assert.equal(second.state, null);
+  // Exactly at the window boundary still confirms.
+  assert.equal(nextConfirmState(first.state, "note-1", 12_000).action, "confirm");
+});
+
+check("v1.1.1 双击删除：超时 / 换一项 / 先取消后需重新点亮，不会误删", () => {
+  const first = nextConfirmState(null, "note-1", 10_000);
+  const late = nextConfirmState(first.state, "note-1", 12_001);
+  assert.equal(late.action, "arm");
+  assert.deepEqual(late.state, { id: "note-1", at: 12_001 });
+  const other = nextConfirmState(first.state, "note-2", 10_400);
+  assert.equal(other.action, "arm");
+  assert.deepEqual(other.state, { id: "note-2", at: 10_400 });
+  // A clock that jumps backwards never confirms immediately.
+  assert.equal(nextConfirmState(first.state, "note-1", 9_999).action, "arm");
+});
+
+// v1.1.1: global font scale (standard / large / xlarge)
+check("v1.1.1 字号档位：标准 / 偏大 / 超大，未知值回退标准，CSS token 全部 >= 12px", () => {
+  assert.deepEqual(FONT_SCALE_OPTIONS.map((o) => o.label), ["标准", "偏大", "超大"]);
+  assert.deepEqual(FONT_SCALE_OPTIONS.map((o) => o.value), ["standard", "large", "xlarge"]);
+  assert.equal(normalizeFontScale("xlarge"), "xlarge");
+  assert.equal(normalizeFontScale("huge"), "standard");
+  assert.equal(normalizeFontScale(null), "standard");
+  const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+  for (const scale of ["large", "xlarge"]) {
+    const block = css.match(new RegExp(`html\\[data-font-scale="${scale}"\\]\\s*\\{([^}]*)\\}`))?.[1] ?? "";
+    assert.ok(block.length > 0, `缺少 ${scale} 字号档位`);
+    for (const token of ["--text-meta", "--text-label", "--text-body", "--text-lead", "--text-card-title"]) {
+      const value = block.match(new RegExp(`${token}:\\s*(\\d+)px`))?.[1];
+      assert.ok(value !== undefined, `${scale} 缺少 ${token}`);
+      assert.ok(Number(value) >= 12, `${scale} ${token} 不得小于 12px：${value}`);
+    }
+  }
+  const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.ok(main.includes("applyFontScale(readFontScale())"), "main.tsx 首帧前应用字号档位");
+});
+
+check("v1.1.1 字号档位读写：localStorage 持久化 + html data-font-scale", () => {
+  const store = new Map();
+  const prevStorage = globalThis.localStorage;
+  const prevDocument = globalThis.document;
+  globalThis.localStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+  globalThis.document = { documentElement: { dataset: {} } };
+  try {
+    assert.equal(readFontScale(), "standard");
+    assert.equal(saveFontScale("large"), "large");
+    assert.equal(store.get(FONT_SCALE_STORAGE_KEY), "large");
+    assert.equal(readFontScale(), "large");
+    assert.equal(applyFontScale("xlarge"), "xlarge");
+    assert.equal(globalThis.document.documentElement.dataset.fontScale, "xlarge");
+    saveFontScale("bogus");
+    assert.equal(store.get(FONT_SCALE_STORAGE_KEY), "standard");
+    assert.equal(readFontScale(), "standard");
+  } finally {
+    globalThis.localStorage = prevStorage;
+    globalThis.document = prevDocument;
+  }
+});
+
+// v1.1.1: first-run onboarding steps + flag
+check("v1.1.1 新手引导：4 步覆盖建课导入 / 划词截图手写 / 转闪卡复习 / AI 与 Harness", () => {
+  assert.equal(ONBOARDING_STEPS.length, 4);
+  assert.deepEqual(ONBOARDING_STEPS.map((s) => s.id), ["course", "note", "review", "ai"]);
+  const all = ONBOARDING_STEPS.map((s) => `${s.title} ${s.body} ${s.tips.join(" ")}`).join("\n");
+  for (const keyword of ["PDF", "划词", "截图", "手写", "闪卡", "FSRS", "AI 助教", "Harness"]) {
+    assert.ok(all.includes(keyword), `引导缺少关键词：${keyword}`);
+  }
+  // 平板反馈修正：第 1 步必须点明「课程空间」入口在哪里（平板在顶栏左上角）。
+  assert.ok(ONBOARDING_STEPS[0].body.includes("课程空间"), "首步应说明课程列表入口");
+  assert.ok(ONBOARDING_STEPS[0].body.includes("顶栏左上角"), "首步应说明平板入口位置");
+  assert.ok(ONBOARDING_STEPS[0].tips.some((t) => t.includes("课程空间")));
+  for (const step of ONBOARDING_STEPS) {
+    assert.ok(step.title.length > 0 && step.body.length > 0 && step.tips.length > 0);
+  }
+  assert.equal(clampOnboardingStep(-3), 0);
+  assert.equal(clampOnboardingStep(99), 3);
+  assert.equal(clampOnboardingStep(Number.NaN), 0);
+});
+
+check("v1.1.1 新手引导首次启动标记：未标记 → 展示；完成后不再展示；可重置重开", () => {
+  const store = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+  try {
+    assert.equal(isOnboardingDone(), false);
+    markOnboardingDone();
+    assert.equal(store.get(ONBOARDING_STORAGE_KEY), "1");
+    assert.equal(isOnboardingDone(), true);
+    resetOnboarding();
+    assert.equal(isOnboardingDone(), false);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
 });
 
 const failed = checks.filter((item) => !item.ok);

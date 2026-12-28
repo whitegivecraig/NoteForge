@@ -957,6 +957,7 @@ pub(crate) fn webdav_sync_with_progress(
     let blobs_url = format!("{root_url}/blobs");
     let captures_url = format!("{root_url}/harness-captures");
     let clips_url = format!("{root_url}/clips");
+    let ink_url = format!("{root_url}/ink");
     let legacy_bundle_url = format!("{root_url}/sync-bundle.json");
 
     // WebDAV directories only need to be created once per server root. On a
@@ -977,6 +978,7 @@ pub(crate) fn webdav_sync_with_progress(
             blobs_url.clone(),
             captures_url.clone(),
             clips_url.clone(),
+            ink_url.clone(),
         ];
         // The first MKCOL doubles as the connectivity probe: if the server cannot be
         // reached at all, fail fast instead of burning a connect timeout on every
@@ -1599,6 +1601,218 @@ pub(crate) fn webdav_sync_with_progress(
         }
     }
 
+    // 2.7) Native tablet handwriting ink relay (`noteforge_ink/*.json` <->
+    // `/noteforge/ink/`). Uses the same `_index.json` (`{ files: [{ name, mtimeMs, sha256 }] }`)
+    // format as LAN sync & Android `MainActivity.kt` so desktop and tablet stay aligned
+    // over WebDAV too. Independent of the big-PDF "仅同步文字" toggle because ink files
+    // are compact JSON.
+    let mut ink_files_uploaded = 0usize;
+    let mut ink_files_downloaded = 0usize;
+    {
+        let ink_dir = data_dir.join("noteforge_ink");
+        let mut local_ink: std::collections::BTreeMap<String, (PathBuf, u64, String)> =
+            std::collections::BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(&ink_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".json")
+                    || name == "_index.json"
+                    || name.contains(['/', '\\'])
+                    || name.contains("..")
+                {
+                    continue;
+                }
+                let mtime_ms = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if let Ok((sha, _)) = sync_v2::sha256_file(&path) {
+                    local_ink.insert(name, (path, mtime_ms, sha));
+                }
+            }
+        }
+
+        let index_url = format!("{ink_url}/_index.json");
+        let mut remote_ink: std::collections::BTreeMap<String, (u64, Option<String>)> =
+            std::collections::BTreeMap::new();
+        let mut index_available = false;
+        match storage.get(&index_url) {
+            Ok((code, body)) if (200..300).contains(&code) && !body.is_empty() => {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if let Some(arr) = val.get("files").and_then(|f| f.as_array()) {
+                        index_available = true;
+                        for item in arr {
+                            let Some(name) = item.get("name").and_then(|n| n.as_str()) else {
+                                continue;
+                            };
+                            if !name.ends_with(".json")
+                                || name == "_index.json"
+                                || name.contains(['/', '\\'])
+                                || name.contains("..")
+                            {
+                                continue;
+                            }
+                            let mtime_ms = item
+                                .get("mtimeMs")
+                                .and_then(|m| m.as_u64())
+                                .unwrap_or(0);
+                            let sha = item
+                                .get("sha256")
+                                .and_then(|s| s.as_str())
+                                .map(str::to_string);
+                            remote_ink.insert(name.to_string(), (mtime_ms, sha));
+                        }
+                    }
+                }
+            }
+            Ok((404, _)) => {
+                // First time or remote has files without `_index.json`: probe directory.
+                if let Some(names) = storage.list_remote_names(&ink_url) {
+                    for name in names {
+                        if name.ends_with(".json")
+                            && name != "_index.json"
+                            && !name.contains(['/', '\\'])
+                            && !name.contains("..")
+                        {
+                            remote_ink.insert(name, (0, None));
+                        }
+                    }
+                }
+            }
+            Ok((code, _)) => {
+                warnings.push(format!(
+                    "读取云端手写索引失败（{}）",
+                    http_status_hint(code)
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!("读取云端手写索引失败：{err}"));
+            }
+        }
+
+        let mut merged_index = remote_ink.clone();
+        let mut index_dirty = false;
+
+        // Upload local ink files that are missing remotely or newer with different content.
+        if !local_ink.is_empty() {
+            let _ = storage.mkcol(&ink_url);
+            for (name, (path, local_mtime, local_sha)) in &local_ink {
+                let needs_upload = match remote_ink.get(name) {
+                    None => true,
+                    Some((remote_mtime, remote_sha)) => {
+                        if remote_sha.as_deref() == Some(local_sha.as_str()) {
+                            false
+                        } else if *remote_mtime == 0 {
+                            *local_mtime > 0
+                        } else {
+                            *local_mtime > remote_mtime.saturating_add(2000)
+                        }
+                    }
+                };
+                if !needs_upload {
+                    continue;
+                }
+                let url = format!("{ink_url}/{}", encode_path_segment(name));
+                match storage.put_file(&url, path, 90) {
+                    Ok((code, _)) if (200..300).contains(&code) => {
+                        ink_files_uploaded += 1;
+                        merged_index.insert(name.clone(), (*local_mtime, Some(local_sha.clone())));
+                        index_dirty = true;
+                    }
+                    Ok((code, _)) => warnings.push(format!(
+                        "上传手写笔迹「{name}」失败（{}）",
+                        http_status_hint(code)
+                    )),
+                    Err(err) => warnings.push(format!("上传手写笔迹「{name}」失败：{err}")),
+                }
+            }
+        }
+
+        // Download remote ink files that are missing locally or newer with different content.
+        if !remote_ink.is_empty() {
+            let _ = std::fs::create_dir_all(&ink_dir);
+            for (name, (remote_mtime, remote_sha)) in &remote_ink {
+                let needs_download = match local_ink.get(name) {
+                    None => true,
+                    Some((_, local_mtime, local_sha)) => {
+                        if remote_sha.as_deref() == Some(local_sha.as_str()) {
+                            false
+                        } else {
+                            *remote_mtime > local_mtime.saturating_add(2000)
+                        }
+                    }
+                };
+                if !needs_download {
+                    continue;
+                }
+                let target = ink_dir.join(name);
+                let part = attachment_part_path(&target);
+                let url = format!("{ink_url}/{}", encode_path_segment(name));
+                match storage.get_to_file(&url, &part, false, 90) {
+                    Ok((code, _)) if (200..300).contains(&code) => {
+                        let valid_json = std::fs::read(&part)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                            .map(|v| v.is_object())
+                            .unwrap_or(false);
+                        if valid_json && replace_file(&part, &target) {
+                            ink_files_downloaded += 1;
+                        } else {
+                            let _ = std::fs::remove_file(&part);
+                            warnings.push(format!("手写笔迹「{name}」内容无效，已丢弃"));
+                        }
+                    }
+                    Ok((code, _)) => {
+                        let _ = std::fs::remove_file(&part);
+                        if code != 404 {
+                            warnings.push(format!(
+                                "下载手写笔迹「{name}」失败（{}）",
+                                http_status_hint(code)
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&part);
+                        warnings.push(format!("下载手写笔迹「{name}」失败：{err}"));
+                    }
+                }
+            }
+        }
+
+        if index_dirty || (!index_available && !merged_index.is_empty()) {
+            let files_json: Vec<serde_json::Value> = merged_index
+                .iter()
+                .map(|(name, (mtime_ms, sha))| {
+                    let mut obj = serde_json::json!({
+                        "name": name,
+                        "mtimeMs": mtime_ms,
+                    });
+                    if let Some(s) = sha {
+                        obj["sha256"] = serde_json::Value::String(s.clone());
+                    }
+                    obj
+                })
+                .collect();
+            let idx_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+                "files": files_json,
+            }))
+            .unwrap_or_default();
+            let tmp_idx =
+                std::env::temp_dir().join(format!("nf-ink-idx-{}.json", uuid::Uuid::new_v4()));
+            if std::fs::write(&tmp_idx, &idx_bytes).is_ok() {
+                let _ = storage.put_file(&index_url, &tmp_idx, 30);
+                let _ = std::fs::remove_file(&tmp_idx);
+            }
+        }
+    }
+
     // 3) Export this device's feed; upload to temp then atomic rename (MOVE) when supported.
     // 自动同步每 15 秒一次：本地没有新变更（latest_seq 未超过上次已上传游标）且云端已有本设备流时
     // 跳过重复上传，只刷新「最近同步」时间。
@@ -1696,6 +1910,8 @@ pub(crate) fn webdav_sync_with_progress(
         harness_captures_downloaded,
         clip_files_uploaded,
         clip_files_downloaded,
+        ink_files_uploaded,
+        ink_files_downloaded,
     })
 }
 
@@ -3136,6 +3352,56 @@ mod tests {
         assert_eq!(after_a.uploaded_files, 0);
         let after_b = webdav_sync_with_storage(&db_b, base, "", &fake).expect("sync B again");
         assert_eq!(after_b.downloaded_files, 0);
+
+        drop(db_a);
+        drop(db_b);
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn webdav_sync_relays_native_ink_files_bidirectionally() {
+        let root_a = std::env::temp_dir().join(format!("nf-ink-a-{}", uuid::Uuid::new_v4()));
+        let root_b = std::env::temp_dir().join(format!("nf-ink-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root_a.join("noteforge_ink")).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let db_a = Database::open(&root_a.join("noteforge.db")).unwrap();
+        let db_b = Database::open(&root_b.join("noteforge.db")).unwrap();
+        // Even in text-only mode, compact native ink JSON files must still sync.
+        db_a.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, '0', ?2)",
+                params![WEBDAV_SYNC_ATTACHMENTS_KEY, now_iso()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let ink_payload = br#"{"version":1,"strokes":[{"tool":"PEN","color":-15457736,"width":4.5,"points":[[100,200,0.5]]}]}"#;
+        let ink_a = root_a.join("noteforge_ink").join("doc_1_continuous.json");
+        std::fs::write(&ink_a, ink_payload).unwrap();
+
+        let fake = FakeStorage::default();
+        let base = "https://dav.example.test/dav";
+
+        let rep_a = webdav_sync_with_storage(&db_a, base, "", &fake).expect("sync A");
+        assert_eq!(rep_a.ink_files_uploaded, 1);
+        assert_eq!(rep_a.ink_files_downloaded, 0);
+
+        // Second sync on A with unchanged ink must be idempotent (0 uploads).
+        let rep_a2 = webdav_sync_with_storage(&db_a, base, "", &fake).expect("sync A again");
+        assert_eq!(rep_a2.ink_files_uploaded, 0);
+
+        // Device B downloads the ink file cleanly.
+        let rep_b = webdav_sync_with_storage(&db_b, base, "", &fake).expect("sync B");
+        assert_eq!(rep_b.ink_files_downloaded, 1);
+        let ink_b = root_b.join("noteforge_ink").join("doc_1_continuous.json");
+        assert_eq!(std::fs::read(&ink_b).unwrap(), ink_payload);
+
+        // Second sync on B with identical content must not re-download or re-upload.
+        let rep_b2 = webdav_sync_with_storage(&db_b, base, "", &fake).expect("sync B again");
+        assert_eq!(rep_b2.ink_files_uploaded, 0);
+        assert_eq!(rep_b2.ink_files_downloaded, 0);
 
         drop(db_a);
         drop(db_b);

@@ -237,6 +237,7 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
     let mut log_ids: HashSet<String> = HashSet::new();
     let mut harness_task_ids: HashSet<String> = HashSet::new();
     let mut deadline_ids: HashSet<String> = HashSet::new();
+    let mut ai_provider_ids: HashSet<String> = HashSet::new();
 
     for ch in changes {
         if ch.op != "upsert" {
@@ -252,6 +253,7 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
             "review_log" => { log_ids.insert(ch.entity_id.clone()); }
             "harness_task" => { harness_task_ids.insert(ch.entity_id.clone()); }
             "deadline" => { deadline_ids.insert(ch.entity_id.clone()); }
+            "ai_provider" => { ai_provider_ids.insert(ch.entity_id.clone()); }
             _ => {}
         }
     }
@@ -331,6 +333,7 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
         annotations: full.annotations.into_iter().filter(|r| annotation_ids.contains(&r.id)).collect(),
         harness_tasks: full.harness_tasks.into_iter().filter(|r| harness_task_ids.contains(&r.id)).collect(),
         deadlines: full.deadlines.into_iter().filter(|r| deadline_ids.contains(&r.id)).collect(),
+        ai_providers: full.ai_providers.into_iter().filter(|r| ai_provider_ids.contains(&r.id)).collect(),
     })
 }
 
@@ -993,6 +996,7 @@ fn hard_delete_entity(conn: &Connection, entity_type: &str, entity_id: &str) -> 
         "review_log" => conn.execute("DELETE FROM card_review_logs WHERE id = ?1", params![entity_id])?,
         "harness_task" => conn.execute("DELETE FROM harness_tasks WHERE id = ?1", params![entity_id])?,
         "deadline" => conn.execute("DELETE FROM deadlines WHERE id = ?1", params![entity_id])?,
+        "ai_provider" => conn.execute("DELETE FROM ai_providers WHERE id = ?1", params![entity_id])?,
         _ => 0,
     };
     conn.execute(
@@ -1045,6 +1049,12 @@ fn filter_bundle_for_changes(bundle: &SyncBundle, active: &[&SyncChange]) -> Syn
             .deadlines
             .iter()
             .filter(|r| keep("deadline", &r.id))
+            .cloned()
+            .collect(),
+        ai_providers: bundle
+            .ai_providers
+            .iter()
+            .filter(|r| keep("ai_provider", &r.id))
             .cloned()
             .collect(),
     }
@@ -1713,6 +1723,7 @@ const ALL_CHANGE_TABLES: &[(&str, &str)] = &[
     ("review_log", "card_review_logs"),
     ("harness_task", "harness_tasks"),
     ("deadline", "deadlines"),
+    ("ai_provider", "ai_providers"),
 ];
 
 pub fn collect_all_entity_ids(conn: &Connection) -> AppResult<Vec<(String, String)>> {

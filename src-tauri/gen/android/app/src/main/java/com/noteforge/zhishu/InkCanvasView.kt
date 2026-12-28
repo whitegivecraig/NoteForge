@@ -2,6 +2,7 @@ package com.noteforge.zhishu
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -61,6 +62,14 @@ class InkCanvasView(
     val color: Int,
     val baseWidth: Float,
     val points: MutableList<InkPoint>,
+  )
+  private data class DesktopAnnotation(
+    val pageNumber: Int,
+    val annoType: String,
+    val color: Int,
+    val width: Float,
+    val points: List<Pair<Float, Float>>,
+    val rects: List<RectF>,
   )
 
   private val prefs = context.getSharedPreferences("noteforge_ink_prefs", Context.MODE_PRIVATE)
@@ -157,6 +166,17 @@ class InkCanvasView(
   private val strokes = mutableListOf<InkStroke>()
   private val redoStack = mutableListOf<InkStroke>()
   private var liveStroke: InkStroke? = null
+  @Volatile
+  private var desktopAnnotations: List<DesktopAnnotation> = emptyList()
+  private val desktopHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.FILL
+  }
+  private val desktopStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
+  }
+  private val desktopPathTmp = Path()
 
   // Hover nib preview cursor (for stylus hovering above the tablet glass)
   private var hoverVisible = false
@@ -460,6 +480,7 @@ class InkCanvasView(
       openPdf(pdfPath)
     }
     loadStrokes()
+    loadDesktopAnnotationsAsync()
   }
 
   fun togglePenAndEraser() {
@@ -927,6 +948,7 @@ class InkCanvasView(
         c.save()
         c.scale(outW.toFloat() / worldW, outH.toFloat() / worldH)
         c.translate(0f, -worldTop)
+        drawDesktopAnnotationsForPage(c, pageIdx + 1, worldTop, worldH)
         for (stroke in strokes) {
           drawStroke(c, stroke)
         }
@@ -1111,6 +1133,7 @@ class InkCanvasView(
         } else {
           requestRenderPageAsync(i)
         }
+        drawDesktopAnnotationsForPage(canvas, i + 1, top, pageHeights[i])
       }
     }
 
@@ -1650,5 +1673,141 @@ class InkCanvasView(
     } catch (_: Exception) {
     }
     notifyHistory()
+  }
+
+  /**
+   * Loads synced desktop WebView annotations (`annotations` table in `noteforge.db`)
+   * in read-only mode so desktop handwriting & highlights overlay cleanly on the
+   * Android native PDF canvas without mutating either format.
+   */
+  private fun loadDesktopAnnotationsAsync() {
+    if (pdfPath.isNullOrBlank() || docId.isBlank()) return
+    pdfExecutor.execute {
+      val parsed = mutableListOf<DesktopAnnotation>()
+      val candidates = listOf(
+        File(context.filesDir, "noteforge.db"),
+        File(context.filesDir.parentFile ?: context.filesDir, "noteforge.db"),
+      )
+      val dbFile = candidates.firstOrNull { it.isFile } ?: return@execute
+      var db: SQLiteDatabase? = null
+      try {
+        db = SQLiteDatabase.openDatabase(
+          dbFile.absolutePath,
+          null,
+          SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+        )
+        db.rawQuery(
+          "SELECT page_number, anno_type, color, geometry_json FROM annotations " +
+            "WHERE document_id = ? AND deleted_at IS NULL AND anno_type IN ('ink', 'highlight', 'underline')",
+          arrayOf(docId),
+        ).use { cursor ->
+          while (cursor.moveToNext()) {
+            val pageNum = cursor.getInt(0)
+            val annoType = cursor.getString(1) ?: "ink"
+            val colorStr = cursor.getString(2) ?: "#142238"
+            val geomStr = cursor.getString(3) ?: continue
+            val colorInt = try {
+              Color.parseColor(colorStr)
+            } catch (_: Exception) {
+              Color.parseColor("#142238")
+            }
+            val obj = try {
+              JSONObject(geomStr)
+            } catch (_: Exception) {
+              continue
+            }
+            val rects = mutableListOf<RectF>()
+            val rectsArr = obj.optJSONArray("rects")
+            if (rectsArr != null) {
+              for (k in 0 until rectsArr.length()) {
+                val rObj = rectsArr.optJSONObject(k) ?: continue
+                val x = rObj.optDouble("x", 0.0).toFloat().coerceIn(0f, 1f)
+                val y = rObj.optDouble("y", 0.0).toFloat().coerceIn(0f, 1f)
+                val w = rObj.optDouble("w", 0.0).toFloat().coerceIn(0f, 1f)
+                val h = rObj.optDouble("h", 0.0).toFloat().coerceIn(0f, 1f)
+                if (w > 0f && h > 0f) rects.add(RectF(x, y, x + w, y + h))
+              }
+            }
+            val pts = mutableListOf<Pair<Float, Float>>()
+            val ptsArr = obj.optJSONArray("points")
+            if (ptsArr != null) {
+              for (k in 0 until ptsArr.length()) {
+                val pair = ptsArr.optJSONArray(k) ?: continue
+                if (pair.length() < 2) continue
+                val x = pair.optDouble(0, 0.0).toFloat().coerceIn(0f, 1f)
+                val y = pair.optDouble(1, 0.0).toFloat().coerceIn(0f, 1f)
+                pts.add(x to y)
+              }
+            }
+            val strokeW = obj.optDouble("width", 2.0).toFloat().coerceAtLeast(1f)
+            if (rects.isNotEmpty() || pts.isNotEmpty()) {
+              parsed.add(DesktopAnnotation(pageNum, annoType, colorInt, strokeW, pts, rects))
+            }
+          }
+        }
+      } catch (_: Exception) {
+        // Read-only overlay is best-effort; never disrupt native drawing.
+      } finally {
+        try {
+          db?.close()
+        } catch (_: Exception) {
+        }
+      }
+      if (parsed.isNotEmpty()) {
+        desktopAnnotations = parsed
+        postInvalidate()
+      }
+    }
+  }
+
+  private fun drawDesktopAnnotationsForPage(
+    canvas: Canvas,
+    oneBasedPage: Int,
+    pageTop: Float,
+    pageHeight: Float,
+  ) {
+    val list = desktopAnnotations
+    if (list.isEmpty()) return
+    for (anno in list) {
+      if (anno.pageNumber != oneBasedPage) continue
+      if (anno.rects.isNotEmpty()) {
+        desktopHighlightPaint.color = anno.color
+        desktopHighlightPaint.alpha = 82
+        for (r in anno.rects) {
+          canvas.drawRect(
+            r.left * pageWidthWorld,
+            pageTop + r.top * pageHeight,
+            r.right * pageWidthWorld,
+            pageTop + r.bottom * pageHeight,
+            desktopHighlightPaint,
+          )
+        }
+      }
+      if (anno.points.isNotEmpty()) {
+        desktopStrokePaint.color = anno.color
+        desktopStrokePaint.alpha = if (anno.annoType == "highlight") 92 else 255
+        desktopStrokePaint.strokeWidth = anno.width * 1.35f
+        if (anno.points.size == 1) {
+          val (nx, ny) = anno.points[0]
+          canvas.drawPoint(nx * pageWidthWorld, pageTop + ny * pageHeight, desktopStrokePaint)
+        } else {
+          desktopPathTmp.reset()
+          val first = anno.points[0]
+          desktopPathTmp.moveTo(first.first * pageWidthWorld, pageTop + first.second * pageHeight)
+          for (idx in 1 until anno.points.size) {
+            val prev = anno.points[idx - 1]
+            val curr = anno.points[idx]
+            val px = prev.first * pageWidthWorld
+            val py = pageTop + prev.second * pageHeight
+            val cx = curr.first * pageWidthWorld
+            val cy = pageTop + curr.second * pageHeight
+            desktopPathTmp.quadTo(px, py, (px + cx) / 2f, (py + cy) / 2f)
+          }
+          val last = anno.points.last()
+          desktopPathTmp.lineTo(last.first * pageWidthWorld, pageTop + last.second * pageHeight)
+          canvas.drawPath(desktopPathTmp, desktopStrokePaint)
+        }
+      }
+    }
   }
 }

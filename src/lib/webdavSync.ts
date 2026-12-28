@@ -185,8 +185,16 @@ async function runCloudSyncOnce(): Promise<DeviceSyncResult> {
   const capturesDown = res.harnessCapturesDownloaded ?? 0;
   const clipsUp = res.clipFilesUploaded ?? 0;
   const clipsDown = res.clipFilesDownloaded ?? 0;
+  const inkUp = res.inkFilesUploaded ?? 0;
+  const inkDown = res.inkFilesDownloaded ?? 0;
   const dataChanged =
-    changed > 0 || res.downloadedFiles > 0 || capturesDown > 0 || clipsUp > 0 || clipsDown > 0;
+    changed > 0 ||
+    res.downloadedFiles > 0 ||
+    capturesDown > 0 ||
+    clipsUp > 0 ||
+    clipsDown > 0 ||
+    inkUp > 0 ||
+    inkDown > 0;
   const attachmentNote =
     res.syncAttachments === false
       ? `仅同步文字（本次跳过本机附件 ${res.skippedUploads ?? 0} 本、云端附件 ${res.skippedDownloads ?? 0} 本，可在设置→同步或书架单本「传云」/「下载」）`

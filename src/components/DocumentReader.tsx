@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
@@ -17,6 +17,13 @@ import {
   type PdfFindFocus,
 } from "../lib/pdfText";
 import { HandwritingCanvas, type DrawMode, type LineWidth } from "./HandwritingCanvas";
+import {
+  mapContinuousNativeInkToPages,
+  mapScratchNativeInkToPage,
+  parseNativeInkPayload,
+  type MappedNativeStroke,
+  type RawNativeInkStroke,
+} from "../lib/nativeInk";
 import { CameraIcon, LayersIcon, LoaderIcon, PenLineIcon, SparkleIcon, XIcon } from "./Icons";
 import { MarkdownBody } from "./NotePanel";
 import { clipMarkdownSrc } from "./ClipImage";
@@ -561,6 +568,7 @@ function PdfPageItem({
   onPageTextless,
   onPageAspectMeasured,
   findFocus = null,
+  readonlyStrokes,
 }: {
   documentId: string;
   pdf: pdfjsLib.PDFDocumentProxy;
@@ -585,6 +593,8 @@ function PdfPageItem({
   onPageAspectMeasured?: (pageNumber: number, aspect: number) => void;
   /** Active in-document find target (NF-062); set only while the find panel is open. */
   findFocus?: PdfFindFocus | null;
+  /** Read-only Android native ink strokes mapped to this page. */
+  readonlyStrokes?: MappedNativeStroke[];
 }) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -841,6 +851,7 @@ function PdfPageItem({
             hideChrome={true}
             externalTool={externalTool}
             onToggleEraser={onToggleEraser}
+            readonlyStrokes={readonlyStrokes}
           />
         </div>
       )}
@@ -1091,6 +1102,7 @@ export function DocumentReader({
   const [canvasSize, setCanvasSize] = useState({ width: 760, height: 560 });
 
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([]);
+  const [rawNativeInk, setRawNativeInk] = useState<RawNativeInkStroke[]>([]);
   const [selectedText, setSelectedText] = useState("");
   const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
   const [savingSelection, setSavingSelection] = useState(false);
@@ -1118,6 +1130,44 @@ export function DocumentReader({
     document.fileType === "pdf" || /\.pdf$/i.test(document.filePath);
   const isEpub =
     document.fileType === "epub" || /\.epub$/i.test(document.filePath);
+
+  // Load synced Android native ink (`noteforge_ink/*.json`) so tablet handwriting
+  // renders on top of desktop PDF / scratchbook pages (and enters clips & Harness).
+  useEffect(() => {
+    let active = true;
+    const targetPage = isPdf ? null : pageNumber;
+    api
+      .readNativeInkStrokes(document.id, targetPage)
+      .then((raw) => {
+        if (!active) return;
+        setRawNativeInk(raw ? parseNativeInkPayload(raw) : []);
+      })
+      .catch(() => {
+        if (active) setRawNativeInk([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [document.id, isPdf, pageNumber]);
+
+  const nativeInkByPage = useMemo(
+    () =>
+      isPdf && rawNativeInk.length > 0 && totalPages > 0
+        ? mapContinuousNativeInkToPages(rawNativeInk, totalPages, pageAspects, pdfAspect)
+        : null,
+    [isPdf, rawNativeInk, totalPages, pageAspects, pdfAspect],
+  );
+
+  const scratchNativeInk = useMemo(
+    () =>
+      !isPdf && rawNativeInk.length > 0
+        ? mapScratchNativeInkToPage(
+            rawNativeInk,
+            canvasSize.width > 0 ? canvasSize.height / canvasSize.width : 1.414,
+          )
+        : undefined,
+    [isPdf, rawNativeInk, canvasSize.width, canvasSize.height],
+  );
   const isMarkdown =
     document.fileType === "markdown" || /\.(md|markdown)$/i.test(document.filePath);
   const canClip =
@@ -3267,6 +3317,7 @@ export function DocumentReader({
                         }
                         estimatedHeight={Math.round(baseW * (pageAspects[pNum] ?? pdfAspect))}
                         annotations={annotations}
+                        readonlyStrokes={nativeInkByPage?.get(pNum)}
                         externalTool={{
                           mode: pdfToolMode,
                           color: pdfToolColor,
@@ -3351,6 +3402,7 @@ export function DocumentReader({
                   onAnnotationsCleared={() => setAnnotations([])}
                   onUndoLast={handleUndoLast}
                   railMode={!embedded}
+                  readonlyStrokes={scratchNativeInk}
                 />
               </div>
             </div>

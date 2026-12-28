@@ -18,6 +18,8 @@ interface TopBarProps {
   onTabChange: (tab: WorkspaceTab) => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
+  /** True when the course sidebar overlays the page (tablet / narrow screens). */
+  compactSidebar?: boolean;
   splitMode: boolean;
   onToggleSplitMode: () => void;
   onOpenTools: () => void;
@@ -39,6 +41,7 @@ export function TopBar({
   onTabChange,
   sidebarOpen,
   onToggleSidebar,
+  compactSidebar = false,
   splitMode,
   onToggleSplitMode,
   onOpenTools,
@@ -64,29 +67,49 @@ export function TopBar({
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
+            data-testid="sidebar-toggle"
             onClick={onToggleSidebar}
             aria-label={sidebarOpen ? "收起课程栏" : "展开课程栏"}
+            aria-expanded={sidebarOpen}
             title={sidebarOpen ? "收起课程栏" : "展开课程栏"}
-            className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg border text-xs transition ${
-              sidebarOpen
-                ? "border-ink-900/15 bg-ink-900/[0.06] text-ink-900"
-                : "border-ink-900/10 bg-paper-50 text-ink-600 hover:bg-ink-900/[0.04]"
-            }`}
+            className={
+              compactSidebar
+                ? `inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition ${
+                    sidebarOpen
+                      ? "border-ink-900/20 bg-ink-900 text-paper-50"
+                      : "border-ink-900/15 bg-paper-50 text-ink-800 hover:bg-ink-900/[0.06]"
+                  }`
+                : `grid h-8 w-8 shrink-0 place-items-center rounded-lg border text-xs transition ${
+                    sidebarOpen
+                      ? "border-ink-900/15 bg-ink-900/[0.06] text-ink-900"
+                      : "border-ink-900/10 bg-paper-50 text-ink-600 hover:bg-ink-900/[0.04]"
+                  }`
+            }
           >
             <LayersIcon className="h-4 w-4" />
+            {compactSidebar && <span>课程空间</span>}
           </button>
 
-          <div className="flex items-center gap-2">
-            <LogoMark className="h-7 w-7 shrink-0 rounded-lg shadow-sm" />
-            <span className="font-display text-base font-bold tracking-tight text-ink-900">
-              NoteForge
-            </span>
-            {courseName && (
-              <span className="hidden max-w-[140px] truncate rounded-md bg-ink-900/[0.06] px-2 py-0.5 text-meta font-medium text-ink-600 xl:inline-block">
-                {courseName}
+          {/* On tablet / narrow screens the wordmark gives way to the labelled
+              「课程空间」 button so the course list entry is self-explanatory. */}
+          {!compactSidebar && (
+            <div className="flex items-center gap-2">
+              <LogoMark className="h-7 w-7 shrink-0 rounded-lg shadow-sm" />
+              <span className="font-display text-base font-bold tracking-tight text-ink-900">
+                NoteForge
               </span>
-            )}
-          </div>
+              {courseName && (
+                <span className="hidden max-w-[140px] truncate rounded-md bg-ink-900/[0.06] px-2 py-0.5 text-meta font-medium text-ink-600 xl:inline-block">
+                  {courseName}
+                </span>
+              )}
+            </div>
+          )}
+          {compactSidebar && sidebarOpen && courseName && (
+            <span className="hidden max-w-[110px] truncate text-meta font-medium text-ink-500 sm:inline-block">
+              {courseName}
+            </span>
+          )}
         </div>
 
         <nav

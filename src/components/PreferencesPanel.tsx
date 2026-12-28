@@ -1,13 +1,18 @@
 import type { ReminderSettings } from "../lib/reminder";
 import { normalizeReminderTime } from "../lib/reminder";
 import type { ThemeMode } from "../lib/theme";
-import { BellIcon, MonitorIcon, MoonIcon, SunIcon } from "./Icons";
+import { FONT_SCALE_OPTIONS, type FontScale } from "../lib/fontScale";
+import { BellIcon, MonitorIcon, MoonIcon, SparkleIcon, SunIcon } from "./Icons";
 
 interface PreferencesPanelProps {
   themeMode: ThemeMode;
   onThemeModeChange: (mode: ThemeMode) => void;
+  fontScale: FontScale;
+  onFontScaleChange: (scale: FontScale) => void;
   reminder: ReminderSettings;
   onReminderChange: (settings: ReminderSettings) => void;
+  /** Reopens the first-run onboarding cards (v1.1.1). */
+  onReplayOnboarding: () => void;
 }
 
 const THEME_OPTIONS: Array<{
@@ -28,8 +33,11 @@ const THEME_OPTIONS: Array<{
 export function PreferencesPanel({
   themeMode,
   onThemeModeChange,
+  fontScale,
+  onFontScaleChange,
   reminder,
   onReminderChange,
+  onReplayOnboarding,
 }: PreferencesPanelProps) {
   return (
     <div className="space-y-3">
@@ -78,6 +86,48 @@ export function PreferencesPanel({
               </button>
             );
           })}
+        </div>
+
+        <div className="mt-4 border-t border-ink-900/[0.07] pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h3
+                id="settings-font-scale-heading"
+                className="text-label font-semibold text-ink-800"
+              >
+                界面字号
+              </h3>
+              <p className="mt-0.5 text-xs text-ink-400">
+                放大标题、正文与说明文字（PDF 内容不受影响），只保存在本机。
+              </p>
+            </div>
+            <div
+              role="group"
+              aria-labelledby="settings-font-scale-heading"
+              className="flex shrink-0 gap-1 rounded-xl bg-ink-900/[0.05] p-0.5"
+            >
+              {FONT_SCALE_OPTIONS.map((option) => {
+                const active = fontScale === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    data-testid={`font-scale-${option.value}`}
+                    aria-pressed={active}
+                    title={option.hint}
+                    onClick={() => onFontScaleChange(option.value)}
+                    className={`rounded-lg px-3 py-1.5 text-label font-semibold transition ${
+                      active
+                        ? "bg-paper-50 text-ink-900 shadow-sm"
+                        : "text-ink-500 hover:text-ink-800"
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       </section>
 
@@ -136,6 +186,35 @@ export function PreferencesPanel({
               ? `每天 ${reminder.time} 起，若今日计划未完成则提醒`
               : "开启后按设定时间提醒"}
           </span>
+        </div>
+      </section>
+
+      <section
+        className="card p-4 sm:p-5"
+        aria-labelledby="settings-onboarding-heading"
+        data-testid="onboarding-panel"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2
+              id="settings-onboarding-heading"
+              className="flex items-center gap-1.5 font-display text-lg font-bold leading-tight text-ink-900"
+            >
+              <SparkleIcon className="h-4 w-4 text-amber-600" />
+              新手引导
+            </h2>
+            <p className="mt-0.5 text-xs leading-relaxed text-ink-400">
+              首次启动时展示的 4 步上手卡片（建课导入 → 划词截图手写 → 转闪卡复习 → AI 助教与 Harness），随时可以重新打开回顾。
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="replay-onboarding"
+            onClick={onReplayOnboarding}
+            className="btn-secondary shrink-0 !px-3.5 !py-2 text-xs"
+          >
+            重新打开新手引导
+          </button>
         </div>
       </section>
     </div>

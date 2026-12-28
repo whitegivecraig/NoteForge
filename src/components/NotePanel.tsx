@@ -40,8 +40,10 @@ import {
 import { RichText } from "./MathRichText";
 import { parseDocWikilink } from "../lib/harness";
 import { NoteHistoryModal } from "./NoteHistoryModal";
+import { NotePrintModal } from "./NotePrintModal";
 import { ClipImage } from "./ClipImage";
 import { FlashcardDraftModal } from "./FlashcardDraftModal";
+import { NOTE_TEMPLATES, type NoteTemplate } from "../lib/noteTemplates";
 import {
   MISTAKE_REASONS,
   isMistakeUnmastered,
@@ -52,6 +54,7 @@ import {
   toggleMistakeReason,
 } from "../lib/mistake";
 import { draftFlashcardFromNote } from "../lib/flashcardDrafts";
+import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 
 interface NotePanelProps {
   courses: Course[];
@@ -1143,6 +1146,7 @@ export function NotePanel({
   onOpenDocPage,
 }: NotePanelProps) {
   const [formOpen, setFormOpen] = useState(false);
+  const [printOpen, setPrintOpen] = useState(false);
   const [historyNoteId, setHistoryNoteId] = useState<string | null>(null);
   const [reciteMode, setReciteMode] = useState(false);
   const [autoOpened, setAutoOpened] = useState(false);
@@ -1156,7 +1160,6 @@ export function NotePanel({
   const [submitting, setSubmitting] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editInitialView, setEditInitialView] = useState<"preview" | "split" | "edit">("preview");
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<"all" | NoteType>("all");
   const [tagFilter, setTagFilter] = useState<string | null>(null);
@@ -1409,6 +1412,12 @@ export function NotePanel({
     }
   };
 
+  // v1.1.1: clicking the same trash button twice within 2 s deletes directly.
+  const { confirmingId, setConfirmingId, requestDelete } = useDoubleConfirmDelete((id) => {
+    const note = notes.find((item) => item.id === id);
+    if (note) void handleDelete(note);
+  });
+
   const handleUpdate = async (input: UpdateNoteInput): Promise<boolean> => {
     try {
       const ok = await onUpdateNote(input);
@@ -1447,6 +1456,20 @@ export function NotePanel({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="print-notes-btn"
+            onClick={() => setPrintOpen(true)}
+            disabled={filteredNotes.length === 0}
+            title={
+              filteredNotes.length === 0
+                ? "当前列表没有可打印的笔记"
+                : "将当前筛选列表导出为复习卷 / 错题卷（打印或另存为 PDF）"
+            }
+            className="rounded-xl border border-ink-900/15 bg-paper-50 px-3 py-2 text-xs font-semibold text-ink-600 transition hover:bg-ink-900/[0.04] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            打印 / PDF
+          </button>
           <button
             type="button"
             onClick={() => setReciteMode((v) => !v)}
@@ -1491,6 +1514,31 @@ export function NotePanel({
               <strong className="ml-1">{courseName(courseId)}</strong>
             </p>
           )}
+          <div className="mb-3 flex flex-wrap items-center gap-1.5" data-testid="note-template-bar">
+            <span className="text-meta font-semibold text-ink-400">快速模板：</span>
+            {NOTE_TEMPLATES.map((tpl: NoteTemplate) => (
+              <button
+                key={tpl.id}
+                type="button"
+                data-testid={`note-template-${tpl.id}`}
+                title={tpl.description}
+                onClick={() => {
+                  if (!title.trim()) setTitle(tpl.defaultTitle);
+                  setContentMd((prev) =>
+                    prev.trim() ? `${prev.trimEnd()}\n\n${tpl.contentMd}` : tpl.contentMd,
+                  );
+                  setNoteType(tpl.noteType);
+                  if (!tagsRaw.trim() && tpl.defaultTags.length > 0) {
+                    setTagsRaw(tpl.defaultTags.join(", "));
+                  }
+                  if (formError) setFormError(null);
+                }}
+                className="nf-compact-btn rounded-lg border border-ink-900/10 bg-paper-100/80 px-2.5 py-1 text-meta font-medium text-ink-600 transition hover:border-ink-900/25 hover:bg-paper-50 hover:text-ink-900"
+              >
+                {tpl.label}
+              </button>
+            ))}
+          </div>
           <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_11rem]">
             <label className="block">
               <span className="mb-1.5 block text-xs font-semibold text-ink-500">标题</span>
@@ -2036,10 +2084,11 @@ export function NotePanel({
                         type="button"
                         aria-label={`删除笔记 ${note.title}`}
                         aria-expanded={confirming}
+                        title={confirming ? "2 秒内再点一次直接删除" : "删除笔记"}
                         disabled={deleting}
                         onClick={() => {
-                          setConfirmingId(confirming ? null : note.id);
                           setEditingId(null);
+                          requestDelete(note.id);
                         }}
                         className={`icon-btn ${
                           confirming
@@ -2124,6 +2173,9 @@ export function NotePanel({
                     <div className="mt-3 flex animate-fade-up flex-wrap items-center justify-between gap-2 rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-xs">
                       <span className="leading-relaxed text-ink-600">
                         确认删除「{note.title}」？删除后可通过提示栏撤销恢复。
+                        <span className="block text-meta text-ink-400">
+                          提示：2 秒内再点一次右上角删除按钮可直接删除。
+                        </span>
                       </span>
                       <span className="ml-auto flex shrink-0 gap-1.5">
                         <button
@@ -2175,6 +2227,27 @@ export function NotePanel({
         />
       );
     })()}
+    {printOpen && (
+      <NotePrintModal
+        title={
+          typeFilter === "mistake"
+            ? `${selectedCourse ? selectedCourse.name : "全部课程"} · 错题复习卷`
+            : `${selectedCourse ? selectedCourse.name : "全部课程"} · 笔记复习卷`
+        }
+        subtitle={
+          [
+            typeFilter === "all" ? "全部类型" : NOTE_TYPE_META[typeFilter]?.label ?? typeFilter,
+            unmasteredOnly ? "仅未掌握" : null,
+            tagFilter ? `标签：${tagFilter}` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        }
+        notes={filteredNotes}
+        courseName={courseName}
+        onClose={() => setPrintOpen(false)}
+      />
+    )}
     {historyNote && (
       <NoteHistoryModal
         note={historyNote}

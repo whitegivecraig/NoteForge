@@ -99,9 +99,15 @@ pub fn run() {
             app.manage(AppState {
                 db: Arc::clone(&database),
             });
-            // LAN sync stays OFF until the user explicitly starts it from
-            // 设置 → 局域网同步 (the hub requires a 6-digit pairing code).
+            // LAN sync stays OFF on first run until the user explicitly starts it
+            // from 设置 → 局域网同步 (the hub requires a 6-digit pairing code).
+            // Once started it is remembered and resumed on the next launch.
             app.manage(lan_sync::LanSyncState::stopped());
+            lan_sync::auto_start_if_enabled(
+                app.handle().clone(),
+                &app.state::<lan_sync::LanSyncState>(),
+                &database,
+            );
             app.manage(commands::harness::HarnessMcpHttpState::stopped());
             commands::harness::auto_start_http_if_enabled(
                 &database,
@@ -212,6 +218,7 @@ pub fn run() {
             commands::documents::create_annotation,
             commands::documents::delete_annotation,
             commands::documents::clear_page_annotations,
+            commands::documents::read_native_ink_strokes,
             commands::ai::list_ai_providers,
             commands::ai::save_ai_provider,
             commands::ai::delete_ai_provider,
