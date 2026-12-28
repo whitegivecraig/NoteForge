@@ -1,4 +1,5 @@
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import pdfWorkerUrl from "./pdfWorker?worker&url";
+import "./pdfPolyfills";
 import { api, type DocumentItem } from "./api";
 
 /**

@@ -7,6 +7,11 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
+  // pdf.js spins up `new Worker(url, { type: "module" })`; keep the Vite-built
+  // worker shim (pdfWorker.ts) as an ES module so the polyfills load first.
+  worker: {
+    format: "es",
+  },
   server: {
     port: 1420,
     strictPort: true,

@@ -456,6 +456,11 @@ const MOCK_BACKEND = `
       }
       case "plugin:event|listen": return 1;
       case "plugin:event|unlisten": return null;
+      case "list_annotations": return state.annotations || [];
+      case "ocr_capability": return false;
+      case "read_document_range": return new Uint8Array(0);
+      case "read_native_ink_strokes": return null;
+      case "document_file_size": return 0;
       default: return null;
     }
   };
@@ -534,7 +539,11 @@ async function run() {
         if (await evaluate(`Boolean(${expression})`)) return;
         await sleep(80);
       }
-      throw new Error(`Timed out waiting for: ${label}`);
+      const diag = await evaluate(`JSON.stringify({
+        text: (document.body?.innerText || "").replace(/\\s+/g, " ").slice(0, 400),
+        errors: (window.__qaErrors || []).slice(-5),
+      })`).catch(() => "");
+      throw new Error(`Timed out waiting for: ${label} | ${diag}`);
     };
 
     await cdp.send("Page.enable");
@@ -2282,6 +2291,50 @@ async function run() {
         && drawerLayer.asideOnTop
         && drawerLayer.docTitle,
       JSON.stringify({ sidebarClosedBefore, drawerLayer }),
+    );
+
+    // v1.1.1 修复：卡片「划词 · 查找」入口打开阅读器时强制进入划词模式并显示用法提示。
+    await evaluate(`(() => {
+      window.NoteForgeNative = window.NoteForgeNative || { openInkWithPdf: () => {} };
+      const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.includes("阅读"));
+      tab?.click();
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="open-reader-d1"]')`, "documents tab for reader entry check");
+    const readerEntryLabel = await evaluate(`(document.querySelector('[data-testid="open-reader-d1"]')?.textContent || "").trim()`);
+    await evaluate(`document.querySelector('[data-testid="open-reader-d1"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="reader-select-hint"]')`, "reader opened with select-mode hint");
+    const readerEntryState = await evaluate(`(() => {
+      const hint = document.querySelector('[data-testid="reader-select-hint"]');
+      const modeGroup = [...document.querySelectorAll('[role="group"]')].find((g) => g.getAttribute("aria-label") === "阅读交互模式");
+      const selectBtn = [...(modeGroup?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "划词");
+      const inkBtn = [...(modeGroup?.querySelectorAll("button") || [])].find((b) => b.textContent.trim() === "手写");
+      return {
+        hintText: (hint?.textContent || ""),
+        selectPressed: selectBtn?.getAttribute("aria-pressed"),
+        inkPressed: inkBtn?.getAttribute("aria-pressed"),
+      };
+    })()`);
+    await evaluate(`(() => {
+      const hint = document.querySelector('[data-testid="reader-select-hint"]');
+      const close = [...(hint?.querySelectorAll("button") || [])].find((b) => b.textContent.includes("知道了"));
+      close?.click();
+    })()`);
+    await sleep(120);
+    const hintDismissed = await evaluate(`!document.querySelector('[data-testid="reader-select-hint"]')`);
+    const pdfPolyfillReady = await evaluate(`typeof Uint8Array.prototype.toHex === "function" && typeof Math.sumPrecise === "function"`);
+    await evaluate(`document.querySelector('button[aria-label="返回书架"]')?.click()`);
+    await sleep(150);
+    await evaluate(`(() => { delete window.NoteForgeNative; })()`);
+    check(
+      "v1.1.1 修复：「划词 · 查找」入口打开阅读器默认进入划词模式并显示用法提示（可关闭），pdf.js polyfill 生效",
+      readerEntryLabel.includes("划词")
+        && readerEntryState.selectPressed === "true"
+        && readerEntryState.inkPressed === "false"
+        && readerEntryState.hintText.includes("高亮标注")
+        && readerEntryState.hintText.includes("存为摘录")
+        && hintDismissed
+        && pdfPolyfillReady,
+      JSON.stringify({ readerEntryLabel, readerEntryState, hintDismissed, pdfPolyfillReady }),
     );
 
     // Final: no runtime errors accumulated during the whole flow.

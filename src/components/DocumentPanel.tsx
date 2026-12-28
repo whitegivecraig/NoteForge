@@ -134,6 +134,7 @@ export function DocumentPanel({
   const [importingFile, setImportingFile] = useState(false);
   const [activeReaderDoc, setActiveReaderDoc] = useState<DocumentItem | null>(null);
   const [readerInitialPage, setReaderInitialPage] = useState<number | undefined>(undefined);
+  const [readerInitialTool, setReaderInitialTool] = useState<"select" | "ink" | undefined>(undefined);
   const [readerInstanceKey, setReaderInstanceKey] = useState(0);
   const handledReaderNonceRef = useRef(0);
   const readerWasOpenRef = useRef(false);
@@ -147,8 +148,9 @@ export function DocumentPanel({
     onReaderOpenChange?.(open);
   }, [activeReaderDoc, splitMode, onReaderOpenChange]);
 
-  const openReader = (doc: DocumentItem, initialPage?: number) => {
+  const openReader = (doc: DocumentItem, initialPage?: number, initialTool?: "select" | "ink") => {
     setReaderInitialPage(initialPage);
+    setReaderInitialTool(initialTool);
     setReaderInstanceKey((key) => key + 1);
     setActiveReaderDoc(doc);
   };
@@ -500,6 +502,7 @@ export function DocumentPanel({
           document={activeReaderDoc}
           embedded={splitMode}
           initialPage={readerInitialPage}
+          initialTool={readerInitialTool}
           onClose={() => setActiveReaderDoc(null)}
           onDataChanged={onDataChanged}
           onToast={onToast}
@@ -823,16 +826,16 @@ export function DocumentPanel({
                     <button
                       type="button"
                       data-testid={`open-reader-${doc.id}`}
-                      aria-label={`用查找/划词模式打开 ${doc.title}`}
-                      title="查找/划词模式：用全功能阅读器打开（页内查找、书签、划词高亮、分屏笔记与暗色模式）"
+                      aria-label={`划词与查找：用阅读器打开 ${doc.title}（选中文字可高亮/存摘录/问 AI，还能页内查找、书签、分屏笔记）`}
+                      title="划词/查找模式：打开全功能阅读器，默认进入划词——拖选 PDF 文字即可高亮、存摘录或问 AI；也可页内查找、加书签、分屏记笔记"
                       onClick={(event) => {
                         event.stopPropagation();
-                        openReader(doc);
+                        openReader(doc, undefined, "select");
                       }}
                       className="absolute bottom-2 right-2 z-10 inline-flex max-w-[calc(100%-1rem)] items-center gap-1 rounded-lg border border-ink-900/10 bg-paper-50/95 px-2 py-1 text-meta font-semibold text-ocean-700 shadow-sm backdrop-blur transition hover:border-ocean-500/40 hover:bg-ocean-500/10 active:scale-95"
                     >
                       <SearchIcon className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">查找/划词模式</span>
+                      <span className="truncate">划词 · 查找</span>
                     </button>
                   )}
                   </div>

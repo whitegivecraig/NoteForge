@@ -2,6 +2,12 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v1.1.2（2026-12-28）— 划词阅读器修复（补丁版）
+
+- **修复平板点「查找/划词模式」打开空白草稿本**：pdf.js 6.5 依赖 `Uint8Array.prototype.toHex / toBase64`、`Uint8Array.fromBase64 / fromHex`、`Math.sumPrecise` 以及 `Map / WeakMap.prototype.getOrInsert[Computed]`，Android WebView（Chromium 138）尚未提供，导致加载 PDF 抛 `a.toHex is not a function`、渲染页遇到 `getOrInsertComputed is not a function`，阅读器退回空白占位页 / 空白画布。新增 `src/lib/pdfPolyfills.ts` 与包裹 worker `src/lib/pdfWorker.ts`（主线程与 worker 同时生效），`vite.config.ts` 设置 `worker.format = "es"`，`DocumentReader` / `pdfThumb` 统一改用包裹 worker；现在平板可正常渲染与划词。
+- **「划词 · 查找」入口更易懂**：卡片角落按钮改名为「划词 · 查找」，点开后强制进入「划词」模式（此前平板会默认落在「手写」），并在顶部显示一次性用法提示条（拖选文字 → 高亮标注 / 存为摘录 / 问 AI；查找搜全书关键词，手写切笔迹批注），可点「知道了」关闭；新手引导第 2 步文案同步说明。
+- **验证**：`npm run qa`（pure 46/46 + smoke 61/61）、`cargo test --offline`（46 单测 + 52 集成）通过；Android 平板真机复测正常。
+
 ## v1.1.1（2026-12-28）— 体验收口（补丁版）
 
 - **双击删除键快捷删除**：课程 / 笔记 / 闪卡 / 截止事项 / 资料 / 摘录的删除按钮支持连续点击两次（2 秒内）直接删除 —— 第一次点击点亮确认态，再点同一位置即可确认，无需移动鼠标去找「确认删除」；原有确认按钮、取消、提示栏撤销与回收站兜底全部保留。状态机抽为 `src/lib/confirmDelete.ts` + `useDoubleConfirmDelete`。

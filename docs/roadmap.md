@@ -34,6 +34,7 @@
 | v1.0.0 | 开源初版（MIT） | 纯 Rust AI 助教与推理思考折叠、MCP Harness 队列与 Streamable HTTP、横/竖版混排 PDF、Android 原生手写框选截图、跨端同步 `deadlines` 与 `clips/`、MIT 开源合规 | — | 已发布（1.0.0） |
 | v1.1 | 拉通已有功能 & 多端统一 | 桌面 ↔ 平板手写层双向互通渲染、WebDAV 补齐 `noteforge_ink/` 同步、笔记模板（SG-10）、复习卷/错题卷打印与导出 PDF（SG-11） | 进行中 | 核心功能已落地，UX 收口见 v1.1.1 |
 | v1.1.1 | 体验收口（补丁版） | 双击删除键快捷删除 / 首屏新手引导 / 全局字号三档（标准·偏大·超大）/ 平板入口 + 抽屉层级 + 同步修复（AI 配置跨端同步） | 1 天 | 自动化完成（`npm run qa` pure 45 + smoke 60、`cargo test` 46 + 52 通过）；Android 已重打包推送平板 |
+| v1.1.2 | 划词阅读器修复（补丁版） | pdf.js 6.5 运行时 polyfill（Android WebView < Chromium 140 缺 `Uint8Array.toHex/toBase64/fromBase64` 与 `Math.sumPrecise`）；「划词 · 查找」入口强制进入划词模式 + 用法提示条 | 0.5 天 | 自动化完成（`npm run qa` pure 46 + smoke 61、`cargo test` 46 + 52 通过）；Android 已重打包推送平板 |
 | v1.2 | 背单词与语音复习 | 复用 FSRS 扩展「单词本」模式（独立目标与队列）、PDF 划词查词一键入生词本、离线 TTS 朗读（SG-12）、拼写默写与开源词库导入 | 待排期 | 未开始 |
 | v1.3 | 学期与课表中枢 | 课表导入（`.ics` / WakeUp·CSV / AI 截图识图）、周课表网格视图、首页「今日下节课」直达课程与教材、导入自动建课与导出 `.ics` | 待排期 | 未开始 |
 | v1.4 | 数据安全与外延采集 | E2EE 端到端加密 / WebDAV 加密目录、应用锁、浏览器剪藏扩展、只读分享与协同预研 | 待排期 | 未开始 |
@@ -299,6 +300,12 @@
 - [x] **全局字号可调**：`src/lib/fontScale.ts`（`noteforge:font-scale`）+ `index.css` 在 `html[data-font-scale="large" | "xlarge"]` 覆盖 `--text-meta / label / body / lead / card-title`（标准 12/13/14/15/17；偏大 13/15/16/17/19；超大 15/17/18/20/22，全部 ≥12px）；`main.tsx` 首帧前应用；设置 → 偏好「界面字号」三档切换（`data-testid="font-scale-standard|large|xlarge"`）。
 - [x] **平板反馈修复（同日二次打包）**：① 平板 / 窄屏（`sidebarShouldOverlay`）顶栏隐藏 `NoteForge` 字样、左上角按钮显示「课程空间」，引导第 1 步点明入口位置；② 浮层抽屉遮罩改为 `fixed z-[35] bg-ink-900/50 backdrop-blur-sm`、抽屉 `fixed z-40`，不再被卡片 `z-10`「查找/划词模式」按钮穿透；③ 桌面局域网 Hub 开启状态持久化（`app_settings.lan_hub_enabled`，`auto_start_if_enabled` 启动时恢复，`stop_lan_sync` 清除），并按 0011 迁移把 `ai_providers`（含 API Key）纳入 `SyncBundle` 与 `sync_changes` 变更日志，局域网 / WebDAV 双向同步模型配置；AiPanel 在同步后自动刷新模型列表。
 - [x] 校验：`npx tsc -p tsconfig.json --noEmit`、`npm run qa`（pure 45/45 + smoke 60/60：新增平板顶栏「课程空间」入口 + 抽屉遮罩盖住「查找/划词模式」按钮断言）、`cargo test --offline`（52 集成 + 46 单测全通过）。
+
+## v1.1.2 划词阅读器修复（补丁版，2026-12-28）
+
+- [x] **平板打开 PDF 阅读器报错「a.toHex is not a function」**：根因是 pdf.js 6.5 依赖 `Uint8Array.prototype.toHex / toBase64`、`Uint8Array.fromBase64 / fromHex`、`Math.sumPrecise` 与 `Map / WeakMap.prototype.getOrInsert[Computed]`，而 Android WebView（Chromium 138）尚未提供（先报 `a.toHex is not a function`，补齐后渲染页又报 `getOrInsertComputed is not a function`），导致 reader 加载 PDF 失败只显示空白的「自由手写与公式推导区」占位。新增 `src/lib/pdfPolyfills.ts`（按需补齐上述 API），`main.tsx` 在首帧前加载；新增 `src/lib/pdfWorker.ts` 包裹 polyfill 后再引入 `pdfjs-dist/build/pdf.worker.min.mjs`，`vite.config.ts` 设 `worker.format = "es"`，`DocumentReader` 与 `pdfThumb` 均改用该包裹 worker。
+- [x] **「划词 · 查找」入口语义清晰化**：卡片角落按钮文案改为「划词 · 查找」并补充完整 `title`；点击后通过 `initialTool="select"` 强制进入划词模式（此前平板默认落在手写模式），顶部显示一次性的用法提示条（「拖选文字 → 高亮标注 / 存为摘录 / 问 AI；查找搜全文关键词、手写切笔迹批注」，可点「知道了」关闭）；新手引导第 2 步与文案同步更新。
+- [x] 校验：`npm run qa`（pure 46/46 + smoke 61/61，新增 polyfill 断言与「划词 · 查找」入口默认划词 + 提示条断言）、`cargo test --offline`（46 单测 + 52 集成）通过；Android 平板真机实测打开 PDF 正常渲染。
 
 ## v1.2 背单词与语音复习（次版本）
 

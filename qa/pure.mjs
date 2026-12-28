@@ -29,6 +29,7 @@ import {
   firstSentence,
 } from "../src/lib/flashcardDrafts.ts";
 import { normalizeThemeMode, resolveThemeMode } from "../src/lib/theme.ts";
+import { installPdfRuntimePolyfills } from "../src/lib/pdfPolyfills.ts";
 import { computeStudyStats } from "../src/lib/studyStats.ts";
 import {
   buildMcpHttpBlocks,
@@ -657,6 +658,32 @@ check("v1.1.1 新手引导首次启动标记：未标记 → 展示；完成后�
   } finally {
     globalThis.localStorage = prevStorage;
   }
+});
+
+check("v1.1.1 修复：pdf.js 在 Chromium<140 上的运行时 polyfill（Uint8Array toHex/toBase64/fromBase64/Math.sumPrecise）", () => {
+  installPdfRuntimePolyfills();
+  assert.equal(typeof Uint8Array.prototype.toHex, "function");
+  assert.equal(typeof Uint8Array.prototype.toBase64, "function");
+  assert.equal(typeof Uint8Array.fromBase64, "function");
+  assert.equal(typeof Math.sumPrecise, "function");
+  const bytes = Uint8Array.from([0xab, 0x0c, 0x00, 0xff]);
+  assert.equal(bytes.toHex(), "ab0c00ff");
+  assert.equal(bytes.toBase64(), "qwwA/w==");
+  assert.deepEqual(Array.from(Uint8Array.fromBase64("qwwA/w==")), [0xab, 0x0c, 0x00, 0xff]);
+  assert.equal(Math.sumPrecise([1, 2, 3.5]), 6.5);
+  assert.equal(Math.sumPrecise([1e20, 1, -1e20]), 1);
+  // TC39 Map/WeakMap upsert helpers are also required by pdf.js 6.5's render path.
+  assert.equal(typeof Map.prototype.getOrInsertComputed, "function");
+  assert.equal(typeof WeakMap.prototype.getOrInsertComputed, "function");
+  const m = new Map();
+  assert.equal(m.getOrInsertComputed("a", () => 7), 7);
+  assert.equal(m.getOrInsertComputed("a", () => 99), 7);
+  assert.equal(m.getOrInsert("b", 3), 3);
+  assert.equal(m.getOrInsert("b", 4), 3);
+  const wm = new WeakMap();
+  const key = {};
+  assert.equal(wm.getOrInsertComputed(key, () => "w"), "w");
+  assert.equal(wm.getOrInsert(key, "x"), "w");
 });
 
 const failed = checks.filter((item) => !item.ok);

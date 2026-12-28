@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./index.css";
+import "./lib/pdfPolyfills";
 import { applyThemeMode, readThemeMode } from "./lib/theme";
 import { applyFontScale, readFontScale } from "./lib/fontScale";
 import "katex/dist/katex.min.css";

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
 import * as pdfjsLib from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import pdfWorkerUrl from "../lib/pdfWorker?worker&url";
 import {
   api,
   type AnnotationItem,
@@ -258,6 +258,8 @@ interface DocumentReaderProps {
   embedded?: boolean;
   /** Requested landing page (e.g. from a workspace search hit); falls back to the saved page. */
   initialPage?: number;
+  /** Forced starting tool. Omit to keep the platform default (pen on touch, text selection on desktop). */
+  initialTool?: "select" | "ink";
   /** Fired after the reader creates/updates notes or excerpts, so App can refresh counts. */
   onDataChanged?: () => void;
   /** Toast bridge for saves made inside the reader (side notes, excerpts, screenshots). */
@@ -920,6 +922,7 @@ export function DocumentReader({
   onClose,
   embedded = false,
   initialPage,
+  initialTool,
   onDataChanged,
   onToast,
   onHarnessChanged,
@@ -944,7 +947,12 @@ export function DocumentReader({
   const [bookmarks, setBookmarks] = useState<ReaderBookmark[]>(() => loadBookmarks(document.id));
   const [totalPages, setTotalPages] = useState(Math.max(1, document.pageCount));
   const [zoom, setZoom] = useState(1);
-  const [inkEnabled, setInkEnabled] = useState(() => defaultInkModeForDocument(document));
+  const [inkEnabled, setInkEnabled] = useState(() =>
+    initialTool ? initialTool === "ink" : defaultInkModeForDocument(document),
+  );
+  // One-time usage hint shown when the reader was opened from the shelf's
+  // 「划词 · 查找」 corner button, so users know what the mode does.
+  const [selectHintOpen, setSelectHintOpen] = useState(initialTool === "select");
   // Region screenshot -> image_crop excerpt + insert into the side note.
   const [clipMode, setClipMode] = useState(false);
   const [clipTarget, setClipTarget] = useState<"note" | "harness">("note");
@@ -2412,11 +2420,11 @@ export function DocumentReader({
   }, [canClip, clipMode, enterClipMode]);
 
   useEffect(() => {
-    setInkEnabled(defaultInkModeForDocument(document));
+    setInkEnabled(initialTool ? initialTool === "ink" : defaultInkModeForDocument(document));
     setClipMode(false);
     setSelectedText("");
     selectionSnapshotRef.current = null;
-  }, [document.id]);
+  }, [document.id, initialTool]);
 
   const handleReaderPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     // Touch keeps long-press clipping available even when handwriting is the default
@@ -2988,6 +2996,25 @@ export function DocumentReader({
               取消
             </button>
           </div>
+        </div>
+      )}
+
+      {selectHintOpen && !inkEnabled && !isEpub && (
+        <div
+          data-testid="reader-select-hint"
+          className="mx-2 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ocean-500/30 bg-ocean-500/10 px-3 py-2 text-xs text-ocean-900"
+        >
+          <span className="min-w-0 flex-1">
+            划词模式：长按或拖选页面里的文字，就能「高亮标注」「存为摘录」或「问 AI」；「查找」搜全书关键词，「手写」切到笔迹批注。
+          </span>
+          <button
+            type="button"
+            onClick={() => setSelectHintOpen(false)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-ocean-500/30 bg-paper-50/80 px-2 py-1 text-meta font-semibold text-ocean-800 hover:bg-paper-50"
+          >
+            <XIcon className="h-3.5 w-3.5" />
+            知道了
+          </button>
         </div>
       )}
 
