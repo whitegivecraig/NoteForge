@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { aiAnswerNoteTitle, distillAiFlashcardAnswer, isLocalModelEndpoint } from "../src/lib/format.ts";
 import { sanitizePdfText } from "../src/lib/pdfText.ts";
@@ -30,6 +30,12 @@ import {
 } from "../src/lib/flashcardDrafts.ts";
 import { normalizeThemeMode, resolveThemeMode } from "../src/lib/theme.ts";
 import { installPdfRuntimePolyfills } from "../src/lib/pdfPolyfills.ts";
+import {
+  backHandlerCount,
+  pushBackHandler,
+  resetBackHandlers,
+  runBackHandlers,
+} from "../src/lib/backStack.ts";
 import { computeStudyStats } from "../src/lib/studyStats.ts";
 import {
   buildMcpHttpBlocks,
@@ -44,6 +50,15 @@ import {
   mapScratchNativeInkToPage,
   parseNativeInkPayload,
 } from "../src/lib/nativeInk.ts";
+import {
+  collectHandwritingPages,
+  isAndroidPenOnlyEnv,
+} from "../src/lib/handwritingIndex.ts";
+import { pdfjsAssetPaths, pdfjsDocumentOptions } from "../src/lib/pdfResources.ts";
+import {
+  isLegacyHarnessCaptureText,
+  LEGACY_HARNESS_CAPTION_PREFIX,
+} from "../src/lib/excerptOrigin.ts";
 import { NOTE_TEMPLATES, getNoteTemplate } from "../src/lib/noteTemplates.ts";
 import { DOUBLE_CONFIRM_WINDOW_MS, nextConfirmState } from "../src/lib/confirmDelete.ts";
 import {
@@ -62,6 +77,20 @@ import {
   markOnboardingDone,
   resetOnboarding,
 } from "../src/lib/onboarding.ts";
+import {
+  IGNORED_UPDATE_KEY,
+  RELEASES_PAGE_URL,
+  clearIgnoredUpdateVersion,
+  describeUpdateResult,
+  formatReleaseDate,
+  formatReleaseNotes,
+  hasInstallerAsset,
+  ignoreUpdateVersion,
+  isUpdateIgnored,
+  normalizeVersionLabel,
+  readIgnoredUpdateVersion,
+  resolveDownloadUrl,
+} from "../src/lib/appUpdate.ts";
 
 // Load the pure preview helpers from NotePanel.tsx (TSX/React cannot be imported directly).
 const notePanelSource = readFileSync(new URL("../src/components/NotePanel.tsx", import.meta.url), "utf8");
@@ -684,6 +713,183 @@ check("v1.1.1 修复：pdf.js 在 Chromium<140 上的运行时 polyfill（Uint8A
   const key = {};
   assert.equal(wm.getOrInsertComputed(key, () => "w"), "w");
   assert.equal(wm.getOrInsert(key, "x"), "w");
+});
+
+check("v1.1.2 返回栈：后注册的浮层先消费返回键，注销后回退到上一层，异常不影响其余处理器", () => {
+  resetBackHandlers();
+  assert.equal(runBackHandlers(), false);
+  const calls = [];
+  const offBase = pushBackHandler(() => {
+    calls.push("base");
+    return true;
+  });
+  const offTop = pushBackHandler(() => {
+    calls.push("top");
+    throw new Error("boom");
+  });
+  assert.equal(backHandlerCount(), 2);
+  assert.equal(runBackHandlers(), true);
+  assert.deepEqual(calls, ["top", "base"]);
+  offTop();
+  calls.length = 0;
+  assert.equal(runBackHandlers(), true);
+  assert.deepEqual(calls, ["base"]);
+  offBase();
+  assert.equal(backHandlerCount(), 0);
+  assert.equal(runBackHandlers(), false);
+});
+
+// v1.1.5: in-app update helpers (ignore version + download target + notes)
+check("v1.1.5 检查更新：忽略版本读写（v 前缀归一、等价判断、可取消忽略）", () => {
+  const store = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+  try {
+    assert.equal(normalizeVersionLabel(" v1.1.5 "), "1.1.5");
+    assert.equal(normalizeVersionLabel("V2.0.0-rc.1"), "2.0.0-rc.1");
+    assert.equal(readIgnoredUpdateVersion(), null);
+    assert.equal(isUpdateIgnored("v1.1.5"), false);
+    assert.equal(ignoreUpdateVersion("v1.2.0"), "1.2.0");
+    assert.equal(store.get(IGNORED_UPDATE_KEY), "1.2.0");
+    assert.equal(readIgnoredUpdateVersion(), "1.2.0");
+    assert.equal(isUpdateIgnored("1.2.0"), true);
+    assert.equal(isUpdateIgnored("v1.2.0"), true);
+    assert.equal(isUpdateIgnored("1.2.1"), false);
+    assert.equal(isUpdateIgnored("", "1.2.0"), false);
+    clearIgnoredUpdateVersion();
+    assert.equal(store.has(IGNORED_UPDATE_KEY), false);
+    assert.equal(readIgnoredUpdateVersion(), null);
+    assert.equal(isUpdateIgnored("1.2.0"), false);
+    // Bad / missing storage must never throw.
+    globalThis.localStorage = undefined;
+    assert.equal(readIgnoredUpdateVersion(), null);
+    assert.equal(ignoreUpdateVersion("1.3.0"), "1.3.0");
+    assert.equal(isUpdateIgnored("1.3.0"), false);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+check("v1.1.5 检查更新：下载地址优先当前平台安装包，其次 Release 页，非法链接回退仓库发布页", () => {
+  const asset = "https://github.com/whitegivecraig/NoteForge/releases/download/v1.1.5/NoteForge_1.1.5_x64_en-US.msi";
+  const release = "https://github.com/whitegivecraig/NoteForge/releases/tag/v1.1.5";
+  assert.equal(resolveDownloadUrl({ assetUrl: asset, releaseUrl: release }), asset);
+  assert.equal(hasInstallerAsset({ assetUrl: asset, releaseUrl: release }), true);
+  assert.equal(resolveDownloadUrl({ assetUrl: null, releaseUrl: release }), release);
+  assert.equal(hasInstallerAsset({ assetUrl: null, releaseUrl: release }), false);
+  assert.equal(resolveDownloadUrl({ assetUrl: "javascript:alert(1)", releaseUrl: release }), release);
+  assert.equal(resolveDownloadUrl({ assetUrl: "", releaseUrl: "" }), RELEASES_PAGE_URL);
+  assert.equal(resolveDownloadUrl({ assetUrl: "file:///tmp/a.msi", releaseUrl: "ftp://x" }), RELEASES_PAGE_URL);
+  assert.equal(hasInstallerAsset({ assetUrl: "javascript:alert(1)" }), false);
+});
+
+check("v1.1.5 检查更新：更新说明整理与结论文案", () => {
+  assert.equal(formatReleaseNotes("  ## 新增\r\n- 检查更新\r\n  "), "## 新增\n- 检查更新");
+  assert.equal(formatReleaseNotes("   "), "");
+  assert.equal(formatReleaseNotes("", 10), "");
+  const long = "更".repeat(20);
+  const capped = formatReleaseNotes(long, 10);
+  assert.equal(Array.from(capped).length, 11);
+  assert.ok(capped.endsWith("…"));
+  assert.equal(formatReleaseNotes("短说明", 10), "短说明");
+  assert.equal(formatReleaseDate("2026-12-28T08:00:00Z"), "2026-12-28");
+  assert.equal(formatReleaseDate("not-a-date"), "");
+  assert.equal(formatReleaseDate(null), "");
+  assert.equal(
+    describeUpdateResult({ currentVersion: "1.1.3", latestVersion: "v1.1.5", updateAvailable: true }),
+    "发现新版本 v1.1.5（当前 v1.1.3）",
+  );
+  assert.equal(
+    describeUpdateResult({ currentVersion: "v1.1.5", latestVersion: "1.1.5", updateAvailable: false }),
+    "已是最新版本（v1.1.5）",
+  );
+});
+
+check("v1.1.4 手写页索引：汇总 annotations 与 noteforge_ink 页码，去重升序并过滤非法页", () => {
+  const pages = collectHandwritingPages(
+    [{ pageNumber: 9 }, { pageNumber: 2 }, { pageNumber: 2 }, { pageNumber: 0 }, { pageNumber: 99 }],
+    [2, 5, 9, 7],
+    12,
+  );
+  assert.deepEqual(pages, [
+    { page: 2, hasInk: true, hasAnnotation: true },
+    { page: 5, hasInk: true, hasAnnotation: false },
+    { page: 7, hasInk: true, hasAnnotation: false },
+    { page: 9, hasInk: true, hasAnnotation: true },
+  ]);
+  assert.deepEqual(collectHandwritingPages([], []), []);
+});
+
+check("v1.1.4 Android 判定：有原生桥或 Android UA/平台时进入纯手写模式", () => {
+  assert.equal(isAndroidPenOnlyEnv({ hasNativeBridge: true, userAgent: "", platform: "windows" }), true);
+  assert.equal(isAndroidPenOnlyEnv({ hasNativeBridge: false, userAgent: "Mozilla/5.0 (Linux; Android 14)", platform: "windows" }), true);
+  assert.equal(isAndroidPenOnlyEnv({ hasNativeBridge: false, userAgent: "Mozilla/5.0 (Windows NT 10.0)", platform: "android" }), true);
+  assert.equal(isAndroidPenOnlyEnv({ hasNativeBridge: false, userAgent: "Mozilla/5.0 (Windows NT 10.0)", platform: "windows" }), false);
+});
+
+check("v1.1.4 pdf.js 离线资源：getDocument 带 cMap/standardFont/wasm/icc 本地路径且文件已随包提供", () => {
+  const paths = pdfjsAssetPaths("/");
+  assert.equal(paths.cMapUrl, "/pdfjs/cmaps/");
+  assert.equal(paths.standardFontDataUrl, "/pdfjs/standard_fonts/");
+  assert.equal(paths.wasmUrl, "/pdfjs/wasm/");
+  assert.equal(paths.iccUrl, "/pdfjs/iccs/");
+  const branded = pdfjsAssetPaths("https://tauri.localhost/app");
+  assert.equal(branded.cMapUrl, "https://tauri.localhost/app/pdfjs/cmaps/");
+  const options = pdfjsDocumentOptions(new Uint8Array([1, 2, 3]), "https://tauri.localhost/");
+  assert.equal(options.cMapPacked, true);
+  assert.equal(options.cMapUrl, "https://tauri.localhost/pdfjs/cmaps/");
+  assert.equal(options.standardFontDataUrl, "https://tauri.localhost/pdfjs/standard_fonts/");
+  assert.equal(options.wasmUrl, "https://tauri.localhost/pdfjs/wasm/");
+  assert.equal(options.iccUrl, "https://tauri.localhost/pdfjs/iccs/");
+  assert.equal(options.data.length, 3);
+  for (const file of [
+    "public/pdfjs/cmaps/UniGB-UCS2-H.bcmap",
+    "public/pdfjs/standard_fonts/FoxitSerif.pfb",
+    "public/pdfjs/wasm/openjpeg.wasm",
+    "public/pdfjs/wasm/qcms_bg.wasm",
+    "public/pdfjs/iccs/CGATS001Compat-v2-micro.icc",
+  ]) {
+    assert.equal(existsSync(new URL(`../${file}`, import.meta.url)), true, `missing ${file}`);
+  }
+});
+
+check("v1.1.4 截图记笔记 vs Harness 任务截图：旧版 Harness 截图标识别并隐藏，新路径走独立命令不建摘录", () => {
+  assert.equal(isLegacyHarnessCaptureText(`${LEGACY_HARNESS_CAPTION_PREFIX} · 第 9 页`), true);
+  assert.equal(isLegacyHarnessCaptureText("  " + LEGACY_HARNESS_CAPTION_PREFIX + " · 第 9 页（区域截图）"), true);
+  assert.equal(isLegacyHarnessCaptureText("用户主动保存的摘录"), false);
+  assert.equal(isLegacyHarnessCaptureText(null), false);
+
+  const rustCommands = readFileSync(new URL("../src-tauri/src/commands/documents.rs", import.meta.url), "utf8");
+  const rustLib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  assert.ok(rustCommands.includes("pub fn save_reader_clip"));
+  assert.ok(rustCommands.includes("pub fn save_harness_capture"));
+  assert.ok(rustCommands.includes("pub struct SavedHarnessCapture"));
+  assert.ok(rustLib.includes("commands::documents::save_harness_capture"));
+  // save_harness_capture must not insert an excerpt row.
+  const harnessFn = rustCommands.slice(rustCommands.indexOf("pub fn save_harness_capture"));
+  assert.equal(harnessFn.slice(0, 700).includes("create_excerpt"), false);
+
+  const readerSrc = readFileSync(new URL("../src/components/DocumentReader.tsx", import.meta.url), "utf8");
+  assert.equal(readerSrc.includes("api.saveHarnessCapture("), true);
+  assert.equal(readerSrc.includes("pdfjsLib.getDocument(pdfjsDocumentOptions(bytes))"), true);
+  assert.equal(readerSrc.includes("Math.abs(pageNumber - activePage) <= 2"), true);
+  assert.equal(readerSrc.includes("重试渲染"), true);
+  assert.equal(readerSrc.includes("pdf-page-error-"), true);
+  assert.equal(readerSrc.includes("// ignore transient render cancel on fast scroll or resize"), false);
+  assert.ok(readerSrc.includes("console.error(`[Noteforge] PDF 第 ${pageNumber} 页渲染失败：`, err)"));
+});
+
+check("v1.1.4 Windows OCR 隐藏黑窗：ocrimage/ocr_reader_page 的 powershell 调用均带 CREATE_NO_WINDOW", () => {
+  const dbSrc = readFileSync(new URL("../src-tauri/src/db/documents.rs", import.meta.url), "utf8");
+  const flags = dbSrc.match(/creation_flags\(CREATE_NO_WINDOW\)/g) ?? [];
+  assert.ok(flags.length >= 2, `expected >=2 creation_flags usages, got ${flags.length}`);
+  const constants = dbSrc.match(/const CREATE_NO_WINDOW: u32 = 0x0800_0000;/g) ?? [];
+  assert.ok(constants.length >= 2);
+  assert.ok(dbSrc.includes("use std::os::windows::process::CommandExt;"));
 });
 
 const failed = checks.filter((item) => !item.ok);

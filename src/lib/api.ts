@@ -26,6 +26,20 @@ export interface SystemInfo {
   dbSizeBytes: number;
 }
 
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number | null;
+  publishedAt: string | null;
+  platform: string;
+}
+
 export interface SelfTestStep {
   name: string;
   ok: boolean;
@@ -536,6 +550,12 @@ export interface SavedClip {
   excerpt: ExcerptItem;
 }
 
+/** Harness task capture: only writes a PNG under clips/, never creates an excerpt. */
+export interface SavedHarnessCapture {
+  fileName: string;
+  imagePath: string;
+}
+
 export interface OcrWord {
   text: string;
   x: number;
@@ -663,6 +683,10 @@ export function isTauriRuntime(): boolean {
 export const api = {
   systemInfo: () => invoke<SystemInfo>("get_system_info"),
   selfTest: () => invoke<SelfTestReport>("run_db_self_test"),
+  /** v1.1.5：手动检查 GitHub Releases 是否有新版本（后端带 User-Agent 与超时）。 */
+  checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
+  /** v1.1.5：用系统默认浏览器打开 http / https 链接（Release 页或安装包）。 */
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
   listCourses: () => invoke<Course[]>("list_courses"),
   createCourse: (input: CreateCourseInput) => invoke<Course>("create_course", { input }),
@@ -733,6 +757,8 @@ export const api = {
   restoreExcerpt: (id: string) => invoke<void>("restore_excerpt", { id }),
   saveReaderClip: (input: SaveReaderClipInput) =>
     invoke<SavedClip>("save_reader_clip", { input }),
+  saveHarnessCapture: (input: SaveReaderClipInput) =>
+    invoke<SavedHarnessCapture>("save_harness_capture", { input }),
   readClipImage: (fileName: string) =>
     invoke<string>("read_clip_image", { fileName }),
   ocrReaderPage: (pngBase64: string) =>

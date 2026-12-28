@@ -243,7 +243,7 @@
       min-width: 44px;
     }
 
-    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not(.nf-compact-input),
     select {
       min-height: 44px;
     }

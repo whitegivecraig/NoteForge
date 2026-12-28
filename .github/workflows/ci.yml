@@ -29,6 +29,11 @@ jobs:
           node-version: "22"
           cache: npm
 
+      # `npm run check:licenses` runs `cargo metadata` for the Cargo audit; make
+      # sure cargo is present so the Rust license audit is never silently skipped.
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install dependencies
         run: npm ci
 

@@ -2,6 +2,37 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v1.1.6（2026-12-28）— CI 自动校验与 Release 发版流水线（补丁版）
+
+- **CI 核查与加固（`.github/workflows/ci.yml`）**：保留 `push` / `pull_request` / `workflow_dispatch` 触发与 `frontend-qa`（`npm run qa` + `npm run check:licenses`）、`rust-tests`（`cargo test --manifest-path src-tauri/Cargo.toml --locked`）两个 job；`frontend-qa` 补装 Rust 工具链，确保 `npm run check:licenses` 的 `cargo metadata` 许可证审计不会因缺少 `cargo` 被静默跳过。
+- **新增 Release 发版流水线（`.github/workflows/release.yml`）**：推送 `v*` tag 或 `workflow_dispatch` 手动触发；`prepare` 校验 tag 与 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 版本一致（不一致直接失败并提示先跑 `npm run version:set -- x.y.z`，校验逻辑见 `scripts/check-release-tag.mjs`）；`verify` 先跑 `npm run qa`、`npm run check:licenses`、`cargo test --locked`；`build-windows` 执行 `npm run tauri -- build` 产出 MSI / NSIS，并附 `noteforge-mcp.exe` 与 `SHA256SUMS.txt`；可选 `build-android` 在配置 Android 签名 secrets 时构建签名 release APK，或允许 debug 时构建 debug APK，未配置时清晰跳过并在 job summary 说明、不阻断 Release；`publish-release` 使用 `contents: write` 权限创建 GitHub Release（`generate_release_notes: true`、`make_latest: true`），上传安装包、APK 与统一 `SHA256SUMS.txt`，供 A2 应用内更新直接识别版本与资产。
+- **发版文档**：`docs/release-checklist.md` 新增「0. 一键发版（GitHub Actions Release 流水线）」章节（`npm run version:set -- x.y.z` → 更新 `CHANGELOG.md` / `docs/roadmap.md` → `git commit` → `git tag vx.y.z` → `git push && git push --tags`）及 Android secrets / `ALLOW_ANDROID_DEBUG` 说明。
+- **版本号**：`npm run version:set -- 1.1.6` 同步 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` / `package-lock.json` / Android `tauri.properties`（versionName 1.1.6 / versionCode 11006）；`src-tauri/Cargo.lock` 同步为 1.1.6。
+- **验证**：`node scripts/check-release-tag.mjs v1.1.6` 通过；`npm run qa`（pure 55/55 + smoke 65/65）、`cargo test --manifest-path src-tauri/Cargo.toml --offline`（56 单测 + 52 集成 + 1 ignored）通过。
+
+## v1.1.5（2026-12-28）— 应用内更新（补丁版）
+
+- **后端检查更新**：新增命令 `check_app_update`（`src-tauri/src/updater.rs`），在 blocking 线程中用 `attohttpc` 请求 `https://api.github.com/repos/whitegivecraig/NoteForge/releases/latest`（带 `User-Agent: NoteForge/<版本>`、GitHub Accept 头、5 秒连接 / 10 秒总超时，避免前端 CORS 与无 UA 的 403）；解析 `tag_name`、`name`、`body`、`html_url` 与当前平台安装包（Windows 优先 `.msi` 否则 `.exe`，Android `.apk`）。网络不可用、限流（403/429）、无正式版本（404）与服务端异常均转为中文可读提示；新增 `open_external_url` 命令校验仅允许 http / https 后用系统默认浏览器打开链接。
+- **严格 SemVer 比较**：`parse_version` / `compare_versions` / `is_newer_version` 为纯函数，支持 `v1.1.5` vs `1.1.4`、预发布优先级、忽略构建元数据，并拒绝非法版本字符串；`select_asset_for_platform` 与 GitHub Release 解析均有离线单测（新增 9 个 Rust 单测）。
+- **设置 → 诊断新增「检查更新」区块**：新增 `UpdatePanel.tsx` 与 `src/lib/appUpdate.ts`，显示当前版本，仅在用户点击「检查更新」时联网；发现新版本可就地展开更新说明，点「前往下载」打开匹配安装包（无匹配资产回退 Release 页），支持「忽略此版本」（`localStorage: noteforge:ignored-update-version`）与取消忽略；不新增 TopBar 主 Tab，启动时不联网、不弹窗，离线照常使用。
+- **Android 桥接**：`MainActivity.NativeBridge.openExternalUrl` 用系统浏览器打开 http / https 链接。
+- **验证**：`npm run qa`（pure 50/50 + smoke 63/63，新增检查更新面板冒烟断言）、`cargo test --offline`（56 单测 + 52 集成通过）；`npm run version:set -- 1.1.5` 同步 `package.json` / `Cargo.toml` / `tauri.conf.json` / Android `tauri.properties`（versionCode 11005）。
+
+## v1.1.4（2026-12-28）— 体验收口（补丁版，不新增 TopBar 主 Tab）
+
+- **Windows OCR 隐藏黑窗**：`src-tauri/src/db/documents.rs` 的 `ocr_image_local` / `ocr_reader_page` 在 Windows 下调用 `powershell.exe` 时统一加 `.creation_flags(0x0800_0000)`（`CREATE_NO_WINDOW`），截图与阅读器 OCR 不再弹出黑色控制台窗口。
+- **修复 PDF 整页空白（如《27张宇基础30讲概率.pdf》第 9/173 页）**：把 `pdfjs-dist` 的 `cmaps` / `standard_fonts` / `wasm` / `iccs` 离线复制到 `public/pdfjs/`，阅读器与书架缩略图的 `getDocument` 通过 `pdfjsDocumentOptions` 带上 `cMapUrl` / `cMapPacked` / `standardFontDataUrl` / `wasmUrl` / `iccUrl`（本地路径、断网可用）；移除 `PdfPageItem` 静默吞异常的 `catch {}`，改为记录错误并显示可读失败占位与「重试渲染」按钮；跳页/恢复页码时等待容器宽度就绪后 rAF 重试滚动，并保证当前 `pageNumber` ±2 页必定渲染。
+- **Android（APK）移除划词模式**：删除书架卡片右下角「划词 · 查找」按钮；Android 点击 PDF 直接进原生手写/阅读；WebView 阅读器在 Android 上隐藏「划词/手写」切换与提示，强制手写模式并展示钢笔 / 荧光笔 / 橡皮擦 / 线宽 / 颜色工具栏。
+- **右上角图标居中 & 返回键逐层**：`TopBar` 与阅读器工具栏右上角图标按钮统一 `inline-flex items-center justify-center`、40px 基准（粗指针下 ≥44×44 触控目标）与 `h-4 w-4` 图标尺寸，修复平板下按钮被拉伸后图标偏心；`MainActivity` 返回回调显式启用，`DocumentReader` 与 `DocumentPanel` 逐层注册返回处理器：阅读器子面板/模态浮层 → 阅读器 → 书架 → 首页 → 退后台。
+- **手写页索引 & 区分 Harness 截图与摘录**：摘录弹窗新增 `摘录 | 手写页` Tab，书签面板新增 `书签 | 手写页` Tab，汇总带 `annotations` 或 `noteforge_ink` 笔画的页码并点击直达；新增 `save_harness_capture` 命令，交给 Harness 只保存任务截图不写入摘录，旧版「交给 Harness 整理」摘录自动隐藏并提示隐藏条数。
+- **验证**：`npm run qa`（pure 55/55 + smoke 65/65）、`cargo test --manifest-path src-tauri/Cargo.toml --offline` 通过；`npm run version:set -- 1.1.4`。
+
+## v1.1.3（2026-12-28）— 划词工具栏对齐与返回键（补丁版）
+
+- **阅读器工具栏统一高度与居中**：划词阅读器顶部放大/缩小、查找、书签、翻页、划词/手写、截图、Harness、分屏笔记等控件统一为 40px 高（内部按钮 36px），文字与图标一律 `inline-flex items-center justify-center`；平板上仅显示图标的按钮收成 40×40 居中方块（与首页右上角图标按钮一致），桌面宽屏保留文字按钮。
+- **Android 返回键逐层返回**：新增返回处理栈 `src/lib/backStack.ts`，修复平板进入划词后按系统返回键直接退出应用的问题 —— 现在先退出阅读器回到书架，再回到首页「笔记」，随后是关闭设置/引导/抽屉等浮层，全部收完后才退到后台；`DocumentPanel` 在阅读器打开期间注册返回处理器，`App` 的 `__noteforgeHandleBack` 按「引导 → 设置 → Harness → 已注册浮层（阅读器）→ 抽屉 → 非首页标签 → 后台」顺序消费返回事件。
+- **验证**：`npm run qa`（pure 47/47 + smoke 62/62，新增返回栈单测与「返回键：阅读器 → 书架 → 首页」冒烟断言）、`cargo test --offline`（46 单测 + 52 集成）通过。
+
 ## v1.1.2（2026-12-28）— 划词阅读器修复（补丁版）
 
 - **修复平板点「查找/划词模式」打开空白草稿本**：pdf.js 6.5 依赖 `Uint8Array.prototype.toHex / toBase64`、`Uint8Array.fromBase64 / fromHex`、`Math.sumPrecise` 以及 `Map / WeakMap.prototype.getOrInsert[Computed]`，Android WebView（Chromium 138）尚未提供，导致加载 PDF 抛 `a.toHex is not a function`、渲染页遇到 `getOrInsertComputed is not a function`，阅读器退回空白占位页 / 空白画布。新增 `src/lib/pdfPolyfills.ts` 与包裹 worker `src/lib/pdfWorker.ts`（主线程与 worker 同时生效），`vite.config.ts` 设置 `worker.format = "es"`，`DocumentReader` / `pdfThumb` 统一改用包裹 worker；现在平板可正常渲染与划词。

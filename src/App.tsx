@@ -15,6 +15,7 @@ import {
 } from "./components/Icons";
 import { NotePanel } from "./components/NotePanel";
 import { OnboardingModal } from "./components/OnboardingModal";
+import { runBackHandlers } from "./lib/backStack";
 import { SettingsModal } from "./components/SettingsModal";
 import { Toast, type ToastMessage } from "./components/Toast";
 import { TopBar, type WorkspaceTab } from "./components/TopBar";
@@ -761,17 +762,32 @@ export default function App() {
     showToast,
   ]);
 
-  // Android hardware back button bridge: close the topmost overlay first; when
-  // nothing is open return false so MainActivity moves the task to background.
+  // Android hardware back button bridge: unwind the topmost layer first
+  // (settings / harness / onboarding → registered overlays such as the PDF
+  // reader → overlay drawer → non-home tab → finally leave the app to background).
   useEffect(() => {
     const win = window as unknown as { __noteforgeHandleBack?: () => boolean };
     win.__noteforgeHandleBack = () => {
-      if (harnessOpen) {
-        setHarnessOpen(false);
+      if (onboardingOpen) {
+        markOnboardingDone();
+        setOnboardingOpen(false);
         return true;
       }
       if (toolsOpen) {
         setToolsOpen(false);
+        return true;
+      }
+      if (harnessOpen) {
+        setHarnessOpen(false);
+        return true;
+      }
+      if (runBackHandlers()) return true;
+      if (sidebarOpen && sidebarOverlay) {
+        setSidebarOpen(false);
+        return true;
+      }
+      if (activeTab !== "notes") {
+        setActiveTab("notes");
         return true;
       }
       return false;
@@ -779,7 +795,14 @@ export default function App() {
     return () => {
       delete win.__noteforgeHandleBack;
     };
-  }, [harnessOpen, toolsOpen]);
+  }, [
+    onboardingOpen,
+    toolsOpen,
+    harnessOpen,
+    sidebarOpen,
+    sidebarOverlay,
+    activeTab,
+  ]);
 
   const handleOpenHarnessNote = useCallback(
     async (noteId: string) => {

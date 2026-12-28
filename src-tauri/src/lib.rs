@@ -5,6 +5,7 @@ pub mod lan_sync;
 pub mod mcp_server;
 pub mod models;
 pub mod secrets;
+pub mod updater;
 
 use db::Database;
 use std::sync::Arc;
@@ -129,6 +130,8 @@ pub fn run() {
             commands::system::prune_backups,
             commands::system::export_workspace_markdown,
             commands::system::export_exam_sprint_pack,
+            commands::system::check_app_update,
+            commands::system::open_external_url,
             commands::data::list_note_revisions,
             commands::data::restore_note_revision,
             commands::data::list_recycle_bin,
@@ -197,6 +200,7 @@ pub fn run() {
             commands::documents::delete_excerpt,
             commands::documents::restore_excerpt,
             commands::documents::save_reader_clip,
+    commands::documents::save_harness_capture,
             commands::documents::read_clip_image,
             commands::documents::ocr_image_local,
             commands::documents::ocr_clip_text,

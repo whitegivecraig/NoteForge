@@ -43,6 +43,29 @@ class MainActivity : TauriActivity() {
     fun isAvailable(): Boolean = true
 
     /**
+     * v1.1.5 应用内更新：用系统默认浏览器打开 Release 页面或安装包下载链接。
+     * 仅接受 http / https，避免 js / file 等协议被误用。
+     */
+    @JavascriptInterface
+    fun openExternalUrl(url: String) {
+      try {
+        val target = url.trim()
+        if (!target.startsWith("http://", ignoreCase = true) && !target.startsWith("https://", ignoreCase = true)) {
+          return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runOnUiThread {
+          try {
+            startActivity(intent)
+          } catch (_: Exception) {
+          }
+        }
+      } catch (_: Exception) {
+      }
+    }
+
+    /**
      * 搜索同一 Wi-Fi 下开着「局域网直连同步」的电脑：向 UDP 8765 广播探测口令，
      * 收集 1.8 秒内的回包（只含地址/端口/版本，不含配对码），通过
      * window.__onLanDiscovered({ok, servers:[{url,port,version}]}) 回调给页面。
@@ -876,25 +899,26 @@ class MainActivity : TauriActivity() {
       WindowInsetsCompat.CONSUMED
     }
 
-    onBackPressedDispatcher.addCallback(
-      this,
-      object : OnBackPressedCallback(true) {
-        override fun handleOnBackPressed() {
-          val webView = bridgeWebView
-          if (webView == null) {
+    val backCallback = object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        val webView = bridgeWebView
+        if (webView == null) {
+          moveTaskToBack(true)
+          return
+        }
+        // Unwind one JS layer per press (modals → reader sub-panels → reader →
+        // shelf → home tab). Only background the app when JS reports false.
+        webView.evaluateJavascript(
+          "(function(){ try { return (window.__noteforgeHandleBack && window.__noteforgeHandleBack()) ? 'true' : 'false'; } catch (e) { return 'false'; } })()",
+        ) { result ->
+          val handled = result != null && result.trim().trim('"') == "true"
+          if (!handled) {
             moveTaskToBack(true)
-            return
-          }
-          webView.evaluateJavascript(
-            "(function(){ try { return (window.__noteforgeHandleBack && window.__noteforgeHandleBack()) ? 'true' : 'false'; } catch (e) { return 'false'; } })()",
-          ) { result ->
-            val handled = result != null && result.trim().trim('"') == "true"
-            if (!handled) {
-              moveTaskToBack(true)
-            }
           }
         }
-      },
-    )
+      }
+    }
+    backCallback.isEnabled = true
+    onBackPressedDispatcher.addCallback(this, backCallback)
   }
 }

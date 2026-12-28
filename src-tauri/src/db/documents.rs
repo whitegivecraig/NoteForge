@@ -410,7 +410,11 @@ pub fn ocr_image_local(image_path: &str) -> AppResult<String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
+
+        // CREATE_NO_WINDOW: keep the OCR PowerShell helper from flashing a console window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let script = r#"
 $ErrorActionPreference = 'Stop'
@@ -445,6 +449,7 @@ Write-Output $result.Text
         let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("NF_OCR_IMAGE_PATH", &native_path)
+            .creation_flags(CREATE_NO_WINDOW)
             .output()?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
@@ -500,7 +505,11 @@ pub fn ocr_reader_page(png_base64: &str) -> AppResult<crate::models::OcrPageResu
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
+
+        // CREATE_NO_WINDOW: keep the OCR PowerShell helper from flashing a console window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let temp_path = std::env::temp_dir().join(format!(
             "noteforge-ocr-{}.png",
@@ -557,6 +566,7 @@ Write-Output ($obj | ConvertTo-Json -Depth 6 -Compress)
         let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("NF_OCR_IMAGE_PATH", &native_path)
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         let _ = std::fs::remove_file(&temp_path);
         let output = output?;

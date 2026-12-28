@@ -145,12 +145,12 @@ export function TopBar({
               onClick={onToggleTheme}
               title={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
               aria-label={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-600 transition hover:bg-ink-900/[0.04]"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-ink-900/10 bg-paper-50 p-0 text-xs font-semibold text-ink-600 transition hover:bg-ink-900/[0.04]"
             >
               {theme === "dark" ? (
-                <SunIcon className="h-3.5 w-3.5" />
+                <SunIcon className="h-4 w-4 shrink-0" />
               ) : (
-                <MoonIcon className="h-3.5 w-3.5" />
+                <MoonIcon className="h-4 w-4 shrink-0" />
               )}
             </button>
           )}
@@ -160,13 +160,13 @@ export function TopBar({
             title="左右分屏：左侧阅读/手写，右侧记笔记或 AI 助教"
             aria-label={splitMode ? "退出分屏" : "分屏"}
             aria-pressed={splitMode}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+            className={`inline-flex h-10 w-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition lg:w-auto lg:px-3 ${
               splitMode
                 ? "border-ocean-500/40 bg-ocean-500/10 text-ocean-700"
                 : "border-ink-900/10 bg-paper-50 text-ink-600 hover:bg-ink-900/[0.04]"
             }`}
           >
-            <LayersIcon className="h-3.5 w-3.5" />
+            <LayersIcon className="h-4 w-4 shrink-0" />
             <span className="hidden lg:inline">{splitMode ? "退出分屏" : "分屏"}</span>
           </button>
 
@@ -175,9 +175,9 @@ export function TopBar({
             onClick={onQuickSearch}
             title="快速检索笔记 (Ctrl+K)"
             aria-label="快速检索笔记"
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5 text-xs font-medium text-ink-600 transition hover:bg-ink-900/[0.04]"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-0 text-xs font-medium text-ink-600 transition hover:bg-ink-900/[0.04] lg:w-auto lg:px-3"
           >
-            <SearchIcon className="h-3.5 w-3.5" />
+            <SearchIcon className="h-4 w-4 shrink-0" />
             <span className="hidden lg:inline">检索</span>
             <kbd className="kbd-hint hidden rounded bg-ink-900/[0.06] px-1 text-meta font-mono text-ink-400 lg:inline">
               Ctrl+K
@@ -191,9 +191,9 @@ export function TopBar({
               onClick={onOpenHarness}
               title="交给 Harness 整理：待整理队列与 MCP 接入"
               aria-label="交给 Harness 整理"
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-0 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] lg:w-auto lg:px-3"
             >
-              <SparkleIcon className="h-3.5 w-3.5 text-ocean-600" />
+              <SparkleIcon className="h-4 w-4 shrink-0 text-ocean-600" />
               <span className="hidden lg:inline">Harness</span>
               {harnessOpenCount > 0 && (
                 <span
@@ -211,9 +211,9 @@ export function TopBar({
             onClick={onOpenTools}
             title={online ? "设置：同步、备份与导出、回收站与存储诊断" : "本地数据库初始化中"}
             aria-label="设置"
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-0 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] sm:w-auto sm:px-3"
           >
-            <DatabaseIcon className="h-3.5 w-3.5 text-ink-500" />
+            <DatabaseIcon className="h-4 w-4 shrink-0 text-ink-500" />
             <span className="hidden sm:inline">设置</span>
           </button>
         </div>

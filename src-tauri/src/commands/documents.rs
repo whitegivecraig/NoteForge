@@ -110,18 +110,12 @@ fn sanitize_clip_file_name(file_name: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Persist a reader region screenshot as a PNG under `<data_dir>/clips/` and
-/// register it as an `image_crop` excerpt so it shows up in the document's excerpt list.
-#[tauri::command]
-pub fn save_reader_clip(
-    state: State<'_, AppState>,
-    input: SaveReaderClipInput,
-) -> AppResult<SavedClip> {
-    let encoded = input
-        .png_base64
+/// Validate and decode a reader screenshot payload (raw base64 or data URL).
+fn decode_clip_png(png_base64: &str) -> AppResult<Vec<u8>> {
+    let encoded = png_base64
         .trim()
         .strip_prefix("data:image/png;base64,")
-        .unwrap_or(input.png_base64.trim());
+        .unwrap_or(png_base64.trim());
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| AppError::Validation("截图数据不是有效的 PNG 编码".into()))?;
@@ -131,11 +125,29 @@ pub fn save_reader_clip(
     if bytes.len() > 15 * 1024 * 1024 {
         return Err(AppError::Validation("截图文件过大（最大 15MB）".into()));
     }
-    let clips = clips_dir(&state);
+    Ok(bytes)
+}
+
+fn write_clip_png(state: &State<'_, AppState>, bytes: &[u8]) -> AppResult<(String, std::path::PathBuf)> {
+    let clips = clips_dir(state);
     std::fs::create_dir_all(&clips)?;
     let file_name = format!("clip-{}.png", uuid::Uuid::new_v4());
     let image_path = clips.join(&file_name);
-    std::fs::write(&image_path, &bytes)?;
+    std::fs::write(&image_path, bytes)?;
+    Ok((file_name, image_path))
+}
+
+/// Persist a reader region screenshot as a PNG under `<data_dir>/clips/` and
+/// register it as an `image_crop` excerpt so it shows up in the document's excerpt list.
+/// This is the "截图记笔记" path only — Harness task captures use
+/// [`save_harness_capture`] so they never pollute the user's excerpts.
+#[tauri::command]
+pub fn save_reader_clip(
+    state: State<'_, AppState>,
+    input: SaveReaderClipInput,
+) -> AppResult<SavedClip> {
+    let bytes = decode_clip_png(&input.png_base64)?;
+    let (file_name, image_path) = write_clip_png(&state, &bytes)?;
 
     let excerpt_input = CreateExcerptInput {
         document_id: input.document_id,
@@ -159,6 +171,30 @@ pub fn save_reader_clip(
             Err(err)
         }
     }
+}
+
+/// Result of a Harness-only page/region capture (no excerpt row is created).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedHarnessCapture {
+    pub file_name: String,
+    pub image_path: String,
+}
+
+/// Persist a page/region screenshot for a Harness task ("交给 Harness") under
+/// `<data_dir>/clips/` WITHOUT creating an excerpt. Keeps Harness task captures
+/// clearly separated from excerpts the user saved explicitly.
+#[tauri::command]
+pub fn save_harness_capture(
+    state: State<'_, AppState>,
+    input: SaveReaderClipInput,
+) -> AppResult<SavedHarnessCapture> {
+    let bytes = decode_clip_png(&input.png_base64)?;
+    let (file_name, image_path) = write_clip_png(&state, &bytes)?;
+    Ok(SavedHarnessCapture {
+        file_name,
+        image_path: image_path.to_string_lossy().to_string(),
+    })
 }
 
 /// Read a saved reader screenshot back as a data URL for Markdown / excerpt rendering.
@@ -789,7 +825,22 @@ pub fn read_native_ink_strokes(
 
 #[cfg(test)]
 mod tests {
-    use super::percent_decode;
+    use super::{decode_clip_png, percent_decode};
+
+    #[test]
+    fn decode_clip_png_accepts_png_data_url_and_rejects_other_payloads() {
+        use base64::Engine as _;
+        // Minimal valid PNG signature + trailing bytes is enough for format validation.
+        let png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD
+                .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0])
+        );
+        let bytes = decode_clip_png(&png).expect("valid png data url");
+        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert!(decode_clip_png("not-base64!!").is_err());
+        assert!(decode_clip_png("data:image/png;base64,aGVsbG8=").is_err());
+    }
 
     #[test]
     fn percent_decode_handles_utf8_plus_and_malformed_sequences() {

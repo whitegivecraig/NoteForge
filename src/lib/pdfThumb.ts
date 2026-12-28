@@ -1,6 +1,7 @@
 import pdfWorkerUrl from "./pdfWorker?worker&url";
 import "./pdfPolyfills";
 import { api, type DocumentItem } from "./api";
+import { pdfjsAssetPaths } from "./pdfResources";
 
 /**
  * Shelf covers for PDF documents.
@@ -328,6 +329,8 @@ export async function renderPdfThumbnail(doc: DocumentItem): Promise<string | nu
     rangeChunkSize: 256 * 1024,
     disableAutoFetch: true,
     disableStream: true,
+    cMapPacked: true,
+    ...pdfjsAssetPaths(),
   });
   try {
     const pdf = await task.promise;

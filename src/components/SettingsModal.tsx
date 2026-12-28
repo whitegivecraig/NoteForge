@@ -10,6 +10,7 @@ import type {
 import { formatBytes } from "../lib/format";
 import { BackupExportPanel, DiagnosticsPanel, SyncSettingsPanel } from "./SelfTestPanel";
 import { UsageCountersPanel } from "./UsageCounters";
+import { UpdatePanel } from "./UpdatePanel";
 import { SyncCenterPanel } from "./SyncCenterPanel";
 import { DataTransferPanel } from "./DataTransferPanel";
 import { RecycleBinPanel } from "./RecycleBinPanel";
@@ -26,7 +27,7 @@ const GROUPS: { id: SettingsGroupId; label: string; hint: string }[] = [
   { id: "backup", label: "备份与导出", hint: "完整备份 · Markdown · 开放格式" },
   { id: "data", label: "数据与回收站", hint: "删掉的笔记、闪卡、摘录和文档" },
   { id: "preferences", label: "偏好", hint: "外观主题 · 字号 · 提醒 · 新手引导" },
-  { id: "diagnostics", label: "诊断", hint: "存储位置 · 读写自检 · 环境信息" },
+  { id: "diagnostics", label: "诊断", hint: "存储位置 · 读写自检 · 检查更新" },
 ];
 
 interface SettingsModalProps {
@@ -264,6 +265,7 @@ export function SettingsModal({
                 backfillingOcr={backfillingOcr}
               />
               <UsageCountersPanel />
+              <UpdatePanel currentVersion={info?.appVersion ?? ""} />
             </div>
           </div>
         </div>

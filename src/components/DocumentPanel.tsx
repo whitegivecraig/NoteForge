@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { api } from "../lib/api";
 import type {
   Course,
   CreateDocumentInput,
@@ -19,6 +20,17 @@ import { ClipImage, clipFileNameFromPath, clipMarkdownSrc } from "./ClipImage";
 import { FlashcardDraftModal } from "./FlashcardDraftModal";
 import { draftFlashcardFromExcerpt } from "../lib/flashcardDrafts";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
+import { pushBackHandler } from "../lib/backStack";
+import {
+  collectHandwritingPages,
+  type HandwritingPageEntry,
+} from "../lib/handwritingIndex";
+import {
+  NATIVE_INK_DEFAULT_ASPECT,
+  mapContinuousNativeInkToPages,
+  parseNativeInkPayload,
+} from "../lib/nativeInk";
+import { isLegacyHarnessCaptureText } from "../lib/excerptOrigin";
 // The reader (pdf.js ≈ 500 kB) is only needed once a document is opened.
 const DocumentReader = lazy(() =>
   import("./DocumentReader").then((module) => ({ default: module.DocumentReader })),
@@ -29,7 +41,6 @@ import {
   LayersIcon,
   LoaderIcon,
   PlusIcon,
-  SearchIcon,
   TrashIcon,
 } from "./Icons";
 
@@ -57,6 +68,40 @@ function openNativeInkIfAvailable(doc: DocumentItem, pageNumber = 1): boolean {
     return true;
   }
   return false;
+}
+
+/** Page numbers that carry Android native ink (`noteforge_ink/*.json`). */
+async function collectNativeInkPageNumbers(doc: DocumentItem): Promise<number[]> {
+  const isPdf = doc.fileType === "pdf" || /\.pdf$/i.test(doc.filePath);
+  if (isPdf) {
+    try {
+      const raw = await api.readNativeInkStrokes(doc.id, null);
+      const strokes = raw ? parseNativeInkPayload(raw) : [];
+      if (strokes.length === 0) return [];
+      const total = Math.max(1, doc.pageCount || 1);
+      const mapped = mapContinuousNativeInkToPages(strokes, total, {}, NATIVE_INK_DEFAULT_ASPECT);
+      return Array.from(mapped.entries())
+        .filter(([, list]) => list.length > 0)
+        .map(([page]) => page);
+    } catch {
+      return [];
+    }
+  }
+  if (doc.filePath.startsWith("scratch://")) {
+    const total = Math.max(1, Math.min(doc.pageCount || 20, 50));
+    const pages = await Promise.all(
+      Array.from({ length: total }, async (_, index) => {
+        try {
+          const raw = await api.readNativeInkStrokes(doc.id, index + 1);
+          return raw && parseNativeInkPayload(raw).length > 0 ? index + 1 : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    return pages.filter((page): page is number => page !== null);
+  }
+  return [];
 }
 
 export interface ReaderRequest {
@@ -133,6 +178,8 @@ export function DocumentPanel({
   const [fabOpen, setFabOpen] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
   const [activeReaderDoc, setActiveReaderDoc] = useState<DocumentItem | null>(null);
+  const activeReaderDocRef = useRef<DocumentItem | null>(null);
+  activeReaderDocRef.current = activeReaderDoc;
   const [readerInitialPage, setReaderInitialPage] = useState<number | undefined>(undefined);
   const [readerInitialTool, setReaderInitialTool] = useState<"select" | "ink" | undefined>(undefined);
   const [readerInstanceKey, setReaderInstanceKey] = useState(0);
@@ -210,6 +257,10 @@ export function DocumentPanel({
   const [excerptLoading, setExcerptLoading] = useState(false);
   const [excerptDeletingId, setExcerptDeletingId] = useState<string | null>(null);
   const [flashcardExcerpt, setFlashcardExcerpt] = useState<ExcerptItem | null>(null);
+  const [excerptTab, setExcerptTab] = useState<"excerpts" | "ink">("excerpts");
+  const [inkPages, setInkPages] = useState<HandwritingPageEntry[]>([]);
+  const [inkPagesLoading, setInkPagesLoading] = useState(false);
+  const [inkPagesDocId, setInkPagesDocId] = useState<string | null>(null);
 
   const handleDeleteExcerptItem = async (id: string) => {
     if (excerptDeletingId) return;
@@ -232,12 +283,40 @@ export function DocumentPanel({
   const openExcerptsFor = async (doc: DocumentItem) => {
     setExcerptDoc(doc);
     setExcerptConfirmId(null);
+    setExcerptTab("excerpts");
+    setInkPages([]);
+    setInkPagesDocId(null);
+    setInkPagesLoading(false);
     setExcerptLoading(true);
     try {
       const list = await onLoadExcerpts(doc.id);
       setExcerptItems(list);
     } finally {
       setExcerptLoading(false);
+    }
+  };
+
+  const loadInkPagesFor = async (doc: DocumentItem) => {
+    if (inkPagesLoading) return;
+    setInkPagesLoading(true);
+    try {
+      const [annoList, nativePages] = await Promise.all([
+        api.listAnnotations(doc.id, null).catch(() => []),
+        collectNativeInkPageNumbers(doc),
+      ]);
+      setInkPages(
+        collectHandwritingPages(annoList, nativePages, doc.pageCount || undefined),
+      );
+      setInkPagesDocId(doc.id);
+    } finally {
+      setInkPagesLoading(false);
+    }
+  };
+
+  const switchExcerptTab = (doc: DocumentItem, tab: "excerpts" | "ink") => {
+    setExcerptTab(tab);
+    if (tab === "ink" && inkPagesDocId !== doc.id && !inkPagesLoading) {
+      void loadInkPagesFor(doc);
     }
   };
   // Seed from the synchronous cover mirror (memory + localStorage) so a warm
@@ -421,6 +500,45 @@ export function DocumentPanel({
     if (doc) void handleDelete(doc);
   });
 
+  // Android 返回键：先逐层收起模态浮层，再退出阅读器回到书架，最后才交给 App 切回首页/退后台。
+  useEffect(() => {
+    return pushBackHandler(() => {
+      if (flashcardExcerpt) {
+        setFlashcardExcerpt(null);
+        return true;
+      }
+      if (excerptDoc) {
+        setExcerptDoc(null);
+        return true;
+      }
+      if (scratchOpen) {
+        if (!creatingScratch) setScratchOpen(false);
+        return true;
+      }
+      if (fabOpen) {
+        setFabOpen(false);
+        return true;
+      }
+      if (confirmingId) {
+        setConfirmingId(null);
+        return true;
+      }
+      if (activeReaderDocRef.current) {
+        setActiveReaderDoc(null);
+        return true;
+      }
+      return false;
+    });
+  }, [
+    flashcardExcerpt,
+    excerptDoc,
+    scratchOpen,
+    creatingScratch,
+    fabOpen,
+    confirmingId,
+    setConfirmingId,
+  ]);
+
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -486,6 +604,12 @@ export function DocumentPanel({
     }
     fileInputRef.current?.click();
   };
+
+  // 旧版把 Harness 任务截图也写成了摘录：这里自动隐藏并提示，避免混入用户主动保存的摘录。
+  const visibleExcerpts = excerptItems.filter(
+    (exc) => !isLegacyHarnessCaptureText(exc.contentText),
+  );
+  const hiddenHarnessCount = excerptItems.length - visibleExcerpts.length;
 
   if (activeReaderDoc) {
     return (
@@ -730,10 +854,7 @@ export function DocumentPanel({
               const confirming = confirmingId === doc.id;
               const deleting = deletingId === doc.id;
               const ext = doc.filePath.split(".").pop()?.toUpperCase() ?? "";
-              const isPdfCard = doc.fileType === "pdf" || ext === "PDF";
-              // 平板（原生桥 NoteForgeNative 可用）上 PDF 卡片默认点击仍进流畅的原生手写页，
-              // 角落小按钮可直达 WebView 全功能阅读器（页内查找、书签、划词高亮、分屏笔记、暗色模式）。
-              const showReaderEntry = isPdfCard && Boolean(getNativeBridge()) && !cloudOnly;
+              // Android（原生桥可用）点击 PDF 直接进手写/阅读：不再暴露无 OCR 支持的「划词」入口。
               const typeBadge = isScratch
                 ? "手写本"
                 : doc.fileType === "pdf" || ext === "PDF"
@@ -754,6 +875,7 @@ export function DocumentPanel({
                   <div className="relative">
                   <button
                     type="button"
+                    data-testid={`doc-card-${doc.id}`}
                     onClick={() => void handleOpenDoc(doc)}
                     className={`relative aspect-[3/4] w-full overflow-hidden rounded-2xl border border-ink-900/10 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-ink-900/25 hover:shadow-card active:scale-[0.98] ${
                       isScratch ? "bg-paper-50" : "bg-paper-50"
@@ -821,23 +943,6 @@ export function DocumentPanel({
                       </span>
                     )}
                   </button>
-
-                  {showReaderEntry && (
-                    <button
-                      type="button"
-                      data-testid={`open-reader-${doc.id}`}
-                      aria-label={`划词与查找：用阅读器打开 ${doc.title}（选中文字可高亮/存摘录/问 AI，还能页内查找、书签、分屏笔记）`}
-                      title="划词/查找模式：打开全功能阅读器，默认进入划词——拖选 PDF 文字即可高亮、存摘录或问 AI；也可页内查找、加书签、分屏记笔记"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        openReader(doc, undefined, "select");
-                      }}
-                      className="absolute bottom-2 right-2 z-10 inline-flex max-w-[calc(100%-1rem)] items-center gap-1 rounded-lg border border-ink-900/10 bg-paper-50/95 px-2 py-1 text-meta font-semibold text-ocean-700 shadow-sm backdrop-blur transition hover:border-ocean-500/40 hover:bg-ocean-500/10 active:scale-95"
-                    >
-                      <SearchIcon className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">划词 · 查找</span>
-                    </button>
-                  )}
                   </div>
 
                   <div className="mt-2 flex items-start justify-between gap-1 px-0.5">
@@ -970,9 +1075,15 @@ export function DocumentPanel({
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <h3 className="truncate font-display text-base font-bold text-ink-900">
-                  {excerptDoc.title} · 摘录
+                  {excerptDoc.title} · {excerptTab === "excerpts" ? "摘录" : "手写页"}
                 </h3>
-                <p className="text-meta text-ink-400">共 {excerptItems.length} 条摘录</p>
+                <p className="text-meta text-ink-400">
+                  {excerptTab === "excerpts"
+                    ? `共 ${visibleExcerpts.length} 条摘录${hiddenHarnessCount > 0 ? `（已隐藏 ${hiddenHarnessCount} 条旧版 Harness 任务截图）` : ""}`
+                    : inkPagesLoading
+                      ? "正在汇总手写页…"
+                      : `共 ${inkPages.length} 页有手写 / 批注`}
+                </p>
               </div>
               <button
                 type="button"
@@ -983,15 +1094,50 @@ export function DocumentPanel({
                 关闭
               </button>
             </div>
-            {excerptLoading ? (
+            <div
+              role="tablist"
+              aria-label="摘录与手写页"
+              className="mb-3 inline-flex items-center rounded-lg border border-ink-900/10 bg-paper-50 p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={excerptTab === "excerpts"}
+                data-testid="excerpt-tab-excerpts"
+                onClick={() => switchExcerptTab(excerptDoc, "excerpts")}
+                className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-md px-3 text-meta font-semibold transition ${
+                  excerptTab === "excerpts"
+                    ? "bg-ink-900 text-paper-50 shadow-sm"
+                    : "text-ink-500 hover:text-ink-800"
+                }`}
+              >
+                摘录
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={excerptTab === "ink"}
+                data-testid="excerpt-tab-ink"
+                onClick={() => switchExcerptTab(excerptDoc, "ink")}
+                className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-md px-3 text-meta font-semibold transition ${
+                  excerptTab === "ink"
+                    ? "bg-ink-900 text-paper-50 shadow-sm"
+                    : "text-ink-500 hover:text-ink-800"
+                }`}
+              >
+                手写页
+              </button>
+            </div>
+            {excerptTab === "excerpts" ? (
+            excerptLoading ? (
               <p className="py-6 text-center text-xs text-ink-400">正在加载摘录…</p>
-            ) : excerptItems.length === 0 ? (
+            ) : visibleExcerpts.length === 0 ? (
               <p className="py-6 text-center text-body text-ink-400">
-                该资料暂无摘录。打开文档切到「划词」模式即可保存摘录。
+                该资料暂无摘录。打开文档用「截图记笔记」或划词保存摘录。
               </p>
             ) : (
               <ul className="space-y-2">
-                {excerptItems.map((exc) => (
+                {visibleExcerpts.map((exc) => (
                   <li
                     key={exc.id}
                     className="rounded-xl border border-ink-900/10 bg-paper-50 p-3 text-xs"
@@ -1091,6 +1237,37 @@ export function DocumentPanel({
                         {exc.contentText}
                       </p>
                     )}
+                  </li>
+                ))}
+              </ul>
+            )
+            ) : inkPagesLoading ? (
+              <p className="py-6 text-center text-xs text-ink-400">正在汇总手写页…</p>
+            ) : inkPages.length === 0 ? (
+              <p className="py-6 text-center text-body text-ink-400" data-testid="excerpt-ink-empty">
+                该资料暂无手写页。在文档里用手写 / 荧光笔批注，或平板上用原生手写后，会按页码汇总到这里。
+              </p>
+            ) : (
+              <ul className="space-y-1.5" data-testid="excerpt-ink-list">
+                {inkPages.map((entry) => (
+                  <li key={entry.page}>
+                    <button
+                      type="button"
+                      data-testid={`doc-ink-page-${entry.page}`}
+                      onClick={() => {
+                        const doc = excerptDoc;
+                        setExcerptDoc(null);
+                        void handleOpenDoc(doc, entry.page);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2 text-left text-xs text-ink-700 transition hover:border-amber-500/40 hover:bg-amber-400/10"
+                    >
+                      <span className="font-mono font-semibold">第 {entry.page} 页</span>
+                      <span className="text-meta text-ink-400">
+                        {[entry.hasInk ? "手写笔画" : "", entry.hasAnnotation ? "批注 / 高亮" : ""]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </button>
                   </li>
                 ))}
               </ul>

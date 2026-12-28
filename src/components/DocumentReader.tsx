@@ -24,9 +24,12 @@ import {
   type MappedNativeStroke,
   type RawNativeInkStroke,
 } from "../lib/nativeInk";
-import { CameraIcon, LayersIcon, LoaderIcon, PenLineIcon, SparkleIcon, XIcon } from "./Icons";
+import { CameraIcon, ChevronDownIcon, LayersIcon, LoaderIcon, PenLineIcon, SparkleIcon, XIcon } from "./Icons";
 import { MarkdownBody } from "./NotePanel";
 import { clipMarkdownSrc } from "./ClipImage";
+import { pdfjsDocumentOptions } from "../lib/pdfResources";
+import { collectHandwritingPages, isAndroidPenOnlyEnv } from "../lib/handwritingIndex";
+import { pushBackHandler } from "../lib/backStack";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -571,10 +574,13 @@ function PdfPageItem({
   onPageAspectMeasured,
   findFocus = null,
   readonlyStrokes,
+  activePage,
 }: {
   documentId: string;
   pdf: pdfjsLib.PDFDocumentProxy;
   pageNumber: number;
+  /** Current reader page; pages within ±2 of it always render, even before IntersectionObserver fires. */
+  activePage: number;
   targetWidth: number;
   zoom: number;
   inkEnabled: boolean;
@@ -603,6 +609,11 @@ function PdfPageItem({
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
   const [inRange, setInRange] = useState(pageNumber <= 3);
+  // Jumping/restoring to a page (e.g. page 9 of 173) must always paint it and its
+  // neighbours even if the IntersectionObserver callback is delayed or missed.
+  const shouldRender = inRange || Math.abs(pageNumber - activePage) <= 2;
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   // Bumped each time the pdf.js text layer finishes (re)rendering, so the
   // find-highlight effect can repaint against the fresh span nodes.
   const [textLayerVersion, setTextLayerVersion] = useState(0);
@@ -633,12 +644,13 @@ function PdfPageItem({
   }, [pageNumber, onBecameVisible]);
 
   useEffect(() => {
-    if (!inRange || targetWidth <= 0) return;
+    if (!shouldRender || targetWidth <= 0) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     let cancelled = false;
     let localTask: pdfjsLib.RenderTask | null = null;
     (async () => {
+      let canvasRendered = false;
       try {
         // Ensure any previous render task on this canvas is cancelled first.
         if (renderTaskRef.current) {
@@ -673,6 +685,8 @@ function PdfPageItem({
         await task.promise;
         if (renderTaskRef.current === task) renderTaskRef.current = null;
         if (cancelled) return;
+        canvasRendered = true;
+        setRenderError(null);
         if (textLayerRef.current) {
           textLayerRef.current.innerHTML = "";
           // pdf.js v6 TextLayer requires --total-scale-factor, --scale-factor, and --scale-round-x/y
@@ -696,8 +710,17 @@ function PdfPageItem({
             setTextLayerVersion((v) => v + 1);
           }
         }
-      } catch {
-        // ignore transient render cancel on fast scroll or resize
+      } catch (err) {
+        if (cancelled) return;
+        const errName = (err as { name?: string } | null)?.name;
+        if (errName === "RenderingCancelledException" || errName === "AbortException") {
+          // Transient cancel on fast scroll / resize / document switch.
+          return;
+        }
+        console.error(`[Noteforge] PDF 第 ${pageNumber} 页渲染失败：`, err);
+        if (!canvasRendered) {
+          setRenderError(errorDetail(err) || "未知渲染错误");
+        }
       }
     })();
     return () => {
@@ -713,7 +736,16 @@ function PdfPageItem({
         renderTaskRef.current = null;
       }
     };
-  }, [inRange, pdf, pageNumber, targetWidth, zoom, onPageTextless, onPageAspectMeasured]);
+  }, [
+    shouldRender,
+    retryTick,
+    pdf,
+    pageNumber,
+    targetWidth,
+    zoom,
+    onPageTextless,
+    onPageAspectMeasured,
+  ]);
 
   // NF-062: paint every hit of the active find query on this page and scroll the
   // focused occurrence into view. Re-runs whenever the text layer is re-rendered
@@ -834,7 +866,7 @@ function PdfPageItem({
           ))}
         </div>
       )}
-      {inRange && (
+      {shouldRender && (
         <div
           className={`absolute inset-0 ${
             inkEnabled ? "pointer-events-auto z-20" : "pointer-events-none z-10"
@@ -857,8 +889,32 @@ function PdfPageItem({
           />
         </div>
       )}
-      {clipMode && inRange && (
+      {clipMode && shouldRender && (
         <ClipOverlay hint={clipHint} onCaptured={(rect) => onClipCaptured(pageNumber, rect)} />
+      )}
+      {renderError && (
+        <div
+          data-testid={`pdf-page-error-${pageNumber}`}
+          role="alert"
+          className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 bg-paper-50/95 px-4 text-center"
+        >
+          <p className="text-xs font-semibold text-ink-700">第 {pageNumber} 页渲染失败</p>
+          <p className="max-w-xs break-words text-meta leading-relaxed text-ink-400">
+            {renderError}
+          </p>
+          <button
+            type="button"
+            data-testid={`pdf-page-retry-${pageNumber}`}
+            onClick={() => {
+              setInRange(true);
+              setRenderError(null);
+              setRetryTick((v) => v + 1);
+            }}
+            className="nf-compact-btn inline-flex h-9 items-center justify-center rounded-lg border border-ocean-500/40 bg-ocean-500/10 px-3 text-meta font-semibold text-ocean-800 transition hover:bg-ocean-500/20"
+          >
+            重试渲染
+          </button>
+        </div>
       )}
       <span className="pointer-events-none absolute bottom-1.5 right-2 z-30 rounded bg-ink-900/5 px-1.5 py-0.5 font-mono text-meta text-ink-400">
         {pageNumber}
@@ -944,15 +1000,19 @@ export function DocumentReader({
   const [findFocus, setFindFocus] = useState<PdfFindFocus | null>(null);
   const findTokenRef = useRef(0);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [bookmarkTab, setBookmarkTab] = useState<"bookmarks" | "ink">("bookmarks");
   const [bookmarks, setBookmarks] = useState<ReaderBookmark[]>(() => loadBookmarks(document.id));
   const [totalPages, setTotalPages] = useState(Math.max(1, document.pageCount));
   const [zoom, setZoom] = useState(1);
+  // Android APK ships no offline OCR: never expose the desktop 「划词」 toggle there,
+  // always open PDFs directly in pen/handwriting mode with pen/color/width/eraser tools.
+  const [penOnly] = useState(() => isAndroidPenOnlyEnv());
   const [inkEnabled, setInkEnabled] = useState(() =>
-    initialTool ? initialTool === "ink" : defaultInkModeForDocument(document),
+    penOnly ? true : initialTool ? initialTool === "ink" : defaultInkModeForDocument(document),
   );
   // One-time usage hint shown when the reader was opened from the shelf's
   // 「划词 · 查找」 corner button, so users know what the mode does.
-  const [selectHintOpen, setSelectHintOpen] = useState(initialTool === "select");
+  const [selectHintOpen, setSelectHintOpen] = useState(!penOnly && initialTool === "select");
   // Region screenshot -> image_crop excerpt + insert into the side note.
   const [clipMode, setClipMode] = useState(false);
   const [clipTarget, setClipTarget] = useState<"note" | "harness">("note");
@@ -1318,6 +1378,7 @@ export function DocumentReader({
     setOcrError(null);
     setPageNumber(initialPage ?? loadSavedPage(document.id));
     setBookmarks(loadBookmarks(document.id));
+    setBookmarkTab("bookmarks");
     setFindResults([]);
     setFindDone(false);
     setFindQuery("");
@@ -1358,7 +1419,7 @@ export function DocumentReader({
         const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
 
         if (document.fileType === "pdf" || /\.pdf$/i.test(document.filePath)) {
-          const task = pdfjsLib.getDocument({ data: bytes });
+          const task = pdfjsLib.getDocument(pdfjsDocumentOptions(bytes));
           pdfLoadingTaskRef.current = task;
           const pdf = await task.promise;
           if (cancelled) {
@@ -1754,34 +1815,49 @@ export function DocumentReader({
     initialScrollTargetRef.current = saved > 1 ? saved : null;
   }, [document.id, initialPage]);
 
-  // Once PDF finishes loading, scroll straight to the restored saved page
-  // WITHOUT letting page 1's IntersectionObserver overwrite pageNumber / localStorage.
+  // Once PDF finishes loading AND the page placeholders are laid out, scroll
+  // straight to the restored saved page (e.g. page 9 of 173) WITHOUT letting
+  // page 1's IntersectionObserver overwrite pageNumber / localStorage. The
+  // rAF retry makes this deterministic when containerWidth is still 0 at the
+  // first commit after loading flips to false.
   useEffect(() => {
     if (loading || !pdfDocRef.current || initialPdfScrollDoneRef.current) return;
-    initialPdfScrollDoneRef.current = true;
+    if (containerWidth <= 0) return;
     const target = initialScrollTargetRef.current ?? pageNumber;
     if (target <= 1) {
       initialScrollTargetRef.current = null;
+      initialPdfScrollDoneRef.current = true;
       return;
     }
-    lastProgrammaticJumpRef.current = target;
-    let releaseTimer: number | null = null;
-    const scrollTimer = window.setTimeout(() => {
+    let attempts = 0;
+    let raf = 0;
+    let cancelled = false;
+    const run = () => {
+      if (cancelled || initialPdfScrollDoneRef.current) return;
       const el = window.document.getElementById(`nf-pdf-page-${target}`);
-      if (el) {
-        el.scrollIntoView({ behavior: "auto", block: "start" });
+      if (!el) {
+        // Pages are not mounted yet (width measurement / paint still pending).
+        if (attempts++ < 120) {
+          raf = window.requestAnimationFrame(run);
+        }
+        return;
       }
+      initialPdfScrollDoneRef.current = true;
+      lastProgrammaticJumpRef.current = target;
+      suppressVisibleUntilRef.current = performance.now() + 700;
+      el.scrollIntoView({ behavior: "auto", block: "start" });
       setPageNumber(target);
-      releaseTimer = window.setTimeout(() => {
+      window.setTimeout(() => {
         initialScrollTargetRef.current = null;
         lastProgrammaticJumpRef.current = null;
       }, 600);
-    }, 60);
-    return () => {
-      window.clearTimeout(scrollTimer);
-      if (releaseTimer !== null) window.clearTimeout(releaseTimer);
     };
-  }, [loading]);
+    raf = window.requestAnimationFrame(run);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(raf);
+    };
+  }, [loading, containerWidth, pageNumber]);
 
   const jumpToPage = useCallback(
     (target: number) => {
@@ -1909,7 +1985,7 @@ export function DocumentReader({
  * drag-selection reliable even when the pointer is released outside the page.
  */
   const readDomSelection = useCallback(() => {
-    if (inkEnabled || clipMode) return;
+    if (inkEnabled || clipMode || penOnly) return;
     const active = window.document.activeElement as HTMLElement | null;
     const sel = window.getSelection();
     const container = containerRef.current;
@@ -1976,10 +2052,10 @@ export function DocumentReader({
     selectionSnapshotRef.current = { text, pageNumber: targetPage, rects };
     setSelectedText(text);
     setSelectionNotice(null);
-  }, [clipMode, inkEnabled, pageNumber]);
+  }, [clipMode, inkEnabled, pageNumber, penOnly]);
 
   useEffect(() => {
-    if (inkEnabled || clipMode) return;
+    if (inkEnabled || clipMode || penOnly) return;
     let raf = 0;
     const onSelectionChange = () => {
       window.cancelAnimationFrame(raf);
@@ -1990,15 +2066,15 @@ export function DocumentReader({
       window.cancelAnimationFrame(raf);
       window.document.removeEventListener("selectionchange", onSelectionChange);
     };
-  }, [clipMode, inkEnabled, readDomSelection]);
+  }, [clipMode, inkEnabled, penOnly, readDomSelection]);
 
   const handleMouseUpSelection = () => {
-    if (inkEnabled || clipMode) return;
+    if (inkEnabled || clipMode || penOnly) return;
     readDomSelection();
   };
 
   const handleSaveHighlight = async () => {
-    if (!selectedText || savingSelection) return;
+    if (penOnly || !selectedText || savingSelection) return;
     setSavingSelection(true);
     try {
       const snap = selectionSnapshotRef.current;
@@ -2030,7 +2106,7 @@ export function DocumentReader({
   };
 
   const handleSaveExcerpt = async () => {
-    if (!selectedText || savingSelection) return;
+    if (penOnly || !selectedText || savingSelection) return;
     setSavingSelection(true);
     try {
       const snap = selectionSnapshotRef.current;
@@ -2272,13 +2348,13 @@ export function DocumentReader({
     setHarnessSending(true);
     try {
       const shot = await composePagePng(pageNum, { x: 0, y: 0, w: 1, h: 1 });
-      const saved = await api.saveReaderClip({
+      // Harness task captures are NOT excerpts: keep user-saved excerpts clean.
+      const saved = await api.saveHarnessCapture({
         documentId: document.id,
         pageNumber: pageNum,
         pngBase64: shot.dataUrl,
         width: shot.width,
         height: shot.height,
-        caption: `交给 Harness 整理 · 第 ${pageNum} 页`,
       });
       let ocrText = "";
       try {
@@ -2287,13 +2363,6 @@ export function DocumentReader({
         }
       } catch {
         ocrText = "";
-      }
-      if (ocrText) {
-        try {
-          await api.setExcerptText(saved.excerpt.id, ocrText);
-        } catch {
-          // Excerpt text only feeds search; the task already carries the page capture.
-        }
       }
       await api.createHarnessTask({
         courseId: document.courseId,
@@ -2304,12 +2373,12 @@ export function DocumentReader({
         capturePath: saved.imagePath,
         flashcardIds: [],
       });
-      setSelectionNotice(`已把第 ${pageNum} 页（含手写批注的整页截图）交给 Harness，待整理队列 +1`);
+      setSelectionNotice(`已把第 ${pageNum} 页（含手写批注的整页截图）交给 Harness，待整理队列 +1（不写入摘录）`);
       onDataChanged?.();
       onHarnessChanged?.();
       onToast?.(
         "success",
-        "已交给 Harness：页面截图进入待整理队列，在 Harness 里说「帮我整理待整理任务」即可",
+        "已交给 Harness：页面截图进入待整理队列（不写入摘录），在 Harness 里说「帮我整理待整理任务」即可",
       );
     } catch (err) {
       const message = errorDetail(err);
@@ -2327,13 +2396,13 @@ export function DocumentReader({
     setClipMode(false);
     try {
       const shot = await composePagePng(pageNum, rect);
-      const saved = await api.saveReaderClip({
+      // Harness task captures are NOT excerpts: keep user-saved excerpts clean.
+      const saved = await api.saveHarnessCapture({
         documentId: document.id,
         pageNumber: pageNum,
         pngBase64: shot.dataUrl,
         width: shot.width,
         height: shot.height,
-        caption: `交给 Harness 整理 · 第 ${pageNum} 页（区域截图）`,
       });
       let ocrText = "";
       try {
@@ -2342,13 +2411,6 @@ export function DocumentReader({
         }
       } catch {
         ocrText = "";
-      }
-      if (ocrText) {
-        try {
-          await api.setExcerptText(saved.excerpt.id, ocrText);
-        } catch {
-          // Excerpt text only feeds search; the task already carries the region capture.
-        }
       }
       await api.createHarnessTask({
         courseId: document.courseId,
@@ -2359,12 +2421,12 @@ export function DocumentReader({
         capturePath: saved.imagePath,
         flashcardIds: [],
       });
-      setSelectionNotice(`已把第 ${pageNum} 页的区域截图交给 Harness，待整理队列 +1`);
+      setSelectionNotice(`已把第 ${pageNum} 页的区域截图交给 Harness，待整理队列 +1（不写入摘录）`);
       onDataChanged?.();
       onHarnessChanged?.();
       onToast?.(
         "success",
-        "已交给 Harness：区域截图进入待整理队列，在 Harness 里说「帮我整理待整理任务」即可",
+        "已交给 Harness：区域截图进入待整理队列（不写入摘录），在 Harness 里说「帮我整理待整理任务」即可",
       );
     } catch (err) {
       const message = errorDetail(err);
@@ -2420,11 +2482,12 @@ export function DocumentReader({
   }, [canClip, clipMode, enterClipMode]);
 
   useEffect(() => {
-    setInkEnabled(initialTool ? initialTool === "ink" : defaultInkModeForDocument(document));
+    setInkEnabled(penOnly ? true : initialTool ? initialTool === "ink" : defaultInkModeForDocument(document));
+    if (penOnly) setSelectHintOpen(false);
     setClipMode(false);
     setSelectedText("");
     selectionSnapshotRef.current = null;
-  }, [document.id, initialTool]);
+  }, [document.id, initialTool, penOnly]);
 
   const handleReaderPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     // Touch keeps long-press clipping available even when handwriting is the default
@@ -2630,6 +2693,51 @@ export function DocumentReader({
     });
   };
 
+  // 「手写页」索引：汇总带 annotations 或 noteforge_ink 笔画的页码（书签面板内 Tab）。
+  const handwritingPages = useMemo(() => {
+    const inkPages: number[] = [];
+    if (nativeInkByPage) {
+      for (const [page, strokes] of nativeInkByPage.entries()) {
+        if (strokes.length > 0) inkPages.push(page);
+      }
+    } else if (!isPdf && scratchNativeInk && scratchNativeInk.length > 0) {
+      inkPages.push(pageNumber);
+    }
+    return collectHandwritingPages(annotations, inkPages, totalPages);
+  }, [annotations, nativeInkByPage, isPdf, scratchNativeInk, pageNumber, totalPages]);
+
+  // Android 返回键：阅读器内部浮层（截图框选 / 查找 / 书签 / 侧边笔记）先逐层收起，
+  // 全部收完后再由 DocumentPanel 的返回处理器关闭阅读器回到书架。
+  useEffect(() => {
+    return pushBackHandler(() => {
+      if (clipMode) {
+        setClipMode(false);
+        return true;
+      }
+      if (findOpen || bookmarksOpen) {
+        setFindOpen(false);
+        setBookmarksOpen(false);
+        setFindFocus(null);
+        return true;
+      }
+      if (notePaneOpen) {
+        setNotePaneOpen(false);
+        return true;
+      }
+      if (selectedText) {
+        setSelectedText("");
+        selectionSnapshotRef.current = null;
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // ignore
+        }
+        return true;
+      }
+      return false;
+    });
+  }, [clipMode, findOpen, bookmarksOpen, notePaneOpen, selectedText]);
+
 
   const highlightRects = annotations
     .filter((a) => a.annoType === "highlight")
@@ -2660,12 +2768,13 @@ export function DocumentReader({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
             type="button"
+            data-testid="reader-back-btn"
             onClick={onClose}
             aria-label="返回书架"
             title="返回书架"
-            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-ink-700 transition hover:bg-ink-900/[0.06]"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-ink-700 transition hover:bg-ink-900/[0.06]"
           >
-            <span className="text-lg leading-none">‹</span>
+            <ChevronDownIcon className="h-4 w-4 rotate-90" />
           </button>
           <h3 className="truncate font-display text-sm font-bold text-ink-900">
             {document.title}
@@ -2673,12 +2782,12 @@ export function DocumentReader({
         </div>
 
         <div className="flex min-w-0 shrink-0 basis-full flex-wrap items-center gap-1.5 lg:basis-auto lg:flex-nowrap">
-          <div className="inline-flex items-center gap-0.5 rounded-lg border border-ink-900/10 bg-paper-50 px-1 py-0.5 text-xs">
+          <div className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-ink-900/15 bg-paper-50 px-1 text-xs">
             <button
               type="button"
               disabled={zoom <= 0.5}
               onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-              className="min-h-[32px] min-w-[28px] px-1.5 font-semibold text-ink-700 disabled:opacity-40"
+              className="nf-compact-btn inline-flex h-9 min-w-[32px] items-center justify-center px-1.5 font-semibold text-ink-700 disabled:opacity-40"
               title="缩小"
             >
               -
@@ -2686,7 +2795,7 @@ export function DocumentReader({
             <button
               type="button"
               onClick={() => setZoom(1)}
-              className="min-h-[32px] px-1.5 font-mono text-meta text-ink-600"
+              className="nf-compact-btn inline-flex h-9 items-center justify-center px-1.5 font-mono text-meta text-ink-600"
               title="重置缩放"
             >
               {Math.round(zoom * 100)}%
@@ -2695,7 +2804,7 @@ export function DocumentReader({
               type="button"
               disabled={zoom >= 2.5}
               onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
-              className="min-h-[32px] min-w-[28px] px-1.5 font-semibold text-ink-700 disabled:opacity-40"
+              className="nf-compact-btn inline-flex h-9 min-w-[32px] items-center justify-center px-1.5 font-semibold text-ink-700 disabled:opacity-40"
               title="放大"
             >
               +
@@ -2715,7 +2824,7 @@ export function DocumentReader({
               setBookmarksOpen(false);
             }}
             title="在文档里查找文字"
-            className={`min-h-[32px] rounded-lg border px-2 text-meta font-semibold transition ${
+            className={`inline-flex h-10 items-center justify-center rounded-xl border px-3 text-meta font-semibold transition ${
               findOpen
                 ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
                 : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
@@ -2732,8 +2841,8 @@ export function DocumentReader({
               setFindOpen(false);
               setFindFocus(null);
             }}
-            title="书签"
-            className={`min-h-[32px] rounded-lg border px-2 text-meta font-semibold transition ${
+            title="书签 / 手写页索引"
+            className={`inline-flex h-10 items-center justify-center rounded-xl border px-3 text-meta font-semibold transition ${
               bookmarksOpen
                 ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
                 : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
@@ -2743,17 +2852,17 @@ export function DocumentReader({
           </button>
 
           {totalPages > 1 && (
-            <div className="inline-flex items-center gap-1 rounded-xl border border-ink-900/15 bg-paper-50 px-2 py-1 text-xs">
+            <div className="inline-flex h-10 items-center gap-1 rounded-xl border border-ink-900/15 bg-paper-50 px-2 text-xs">
               <button
                 type="button"
                 disabled={pageNumber <= 1}
                 onClick={() => jumpToPage(pageNumber - 1)}
-                className="min-h-[32px] px-2 font-semibold text-ink-700 disabled:opacity-40"
+                className="nf-compact-btn inline-flex h-9 items-center justify-center px-2 font-semibold text-ink-700 disabled:opacity-40"
                 title="上一页 (←)"
                 aria-label="上一页"
               >
                 <span className="hidden text-xs lg:inline">上一页</span>
-                <span className="text-lg leading-none lg:hidden">‹</span>
+                <ChevronDownIcon className="h-4 w-4 rotate-90 lg:hidden" />
               </button>
               <input
                 type="number"
@@ -2767,28 +2876,28 @@ export function DocumentReader({
                   }
                 }}
                 aria-label="跳转页码"
-                className="min-h-[30px] w-11 rounded border border-ink-900/10 bg-paper-50 px-1 py-0.5 text-center font-mono text-meta text-ink-800"
+                className="nf-compact-input h-9 w-11 rounded-lg border border-ink-900/10 bg-paper-50 px-1 py-0 text-center font-mono text-meta text-ink-800"
               />
               <span className="font-mono text-meta text-ink-400">/ {totalPages}</span>
               <button
                 type="button"
                 disabled={pageNumber >= totalPages}
                 onClick={() => jumpToPage(pageNumber + 1)}
-                className="min-h-[32px] px-2 font-semibold text-ink-700 disabled:opacity-40"
+                className="nf-compact-btn inline-flex h-9 items-center justify-center px-2 font-semibold text-ink-700 disabled:opacity-40"
                 title="下一页 (→)"
                 aria-label="下一页"
               >
                 <span className="hidden text-xs lg:inline">下一页</span>
-                <span className="text-lg leading-none lg:hidden">›</span>
+                <ChevronDownIcon className="h-4 w-4 -rotate-90 lg:hidden" />
               </button>
             </div>
           )}
 
-          {!isEpub && (
+          {!isEpub && !penOnly && (
             <div
               role="group"
               aria-label="阅读交互模式"
-              className="inline-flex items-center rounded-xl border border-ink-900/15 bg-paper-50 p-0.5 text-xs"
+              className="inline-flex min-h-10 items-center rounded-xl border border-ink-900/15 bg-paper-50 p-0.5 text-xs"
             >
               <button
                 type="button"
@@ -2799,7 +2908,7 @@ export function DocumentReader({
                   setSelectedText("");
                   selectionSnapshotRef.current = null;
                 }}
-                className={`inline-flex items-center gap-1 rounded-[10px] px-2.5 py-1.5 font-semibold transition ${
+                className={`inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
                   !inkEnabled
                     ? "bg-ocean-500/15 text-ocean-700 shadow-sm"
                     : "text-ink-500 hover:text-ink-800"
@@ -2822,14 +2931,14 @@ export function DocumentReader({
                     // ignore
                   }
                 }}
-                className={`inline-flex items-center gap-1 rounded-[10px] px-2.5 py-1.5 font-semibold transition ${
+                className={`inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
                   inkEnabled
                     ? "bg-amber-400/25 text-amber-800 shadow-sm"
                     : "text-ink-500 hover:text-ink-800"
                 }`}
                 title="在页面上用鼠标或触控笔手写批注"
               >
-                <PenLineIcon className="h-3.5 w-3.5" />
+                <PenLineIcon className="h-4 w-4" />
                 手写
               </button>
             </div>
@@ -2843,18 +2952,18 @@ export function DocumentReader({
                 if (clipMode) setClipMode(false);
                 else enterClipMode();
               }}
-              title="截图记笔记：点此拖拽框选，或长按页面 / Ctrl+Shift+S 进入"
+              title="截图记笔记：点此拖拽框选（存为图片摘录 + 插入笔记），或长按页面 / Ctrl+Shift+S 进入；只存档为摘录，不会发给 Harness"
               aria-label={clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+              className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition disabled:opacity-50 lg:w-auto lg:px-3 ${
                 clipMode
                   ? "border-amber-500/60 bg-amber-400/30 text-amber-900"
                   : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
               }`}
             >
               {clipSaving ? (
-                <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                <LoaderIcon className="h-4 w-4 animate-spin" />
               ) : (
-                <CameraIcon className="h-3.5 w-3.5" />
+                <CameraIcon className="h-4 w-4" />
               )}
               <span className="hidden lg:inline">{clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}</span>
             </button>
@@ -2865,14 +2974,14 @@ export function DocumentReader({
             data-testid="reader-send-harness"
             disabled={harnessSending}
             onClick={() => void sendPageToHarness(pageNumber)}
-            title="交给 Harness 整理：把当前页（含手写批注的整页截图与文字）放进待整理队列，由电脑上的 WorkBuddy / DeepSeek Harness 解题并写回笔记与闪卡"
+            title="交给 Harness 整理：把当前页（含手写批注的整页截图与文字）放进待整理队列，由电脑上的 WorkBuddy / DeepSeek Harness 解题并写回笔记与闪卡；仅作为 Harness 任务截图，不写入你的摘录"
             aria-label={harnessSending ? "发送中…" : "交给 Harness"}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50"
+            className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-0 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50 lg:w-auto lg:px-3"
           >
             {harnessSending ? (
-              <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+              <LoaderIcon className="h-4 w-4 animate-spin" />
             ) : (
-              <SparkleIcon className="h-3.5 w-3.5" />
+              <SparkleIcon className="h-4 w-4" />
             )}
             <span className="hidden lg:inline">{harnessSending ? "发送中…" : "交给 Harness"}</span>
           </button>
@@ -2888,7 +2997,7 @@ export function DocumentReader({
                 return next;
               });
             }}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+            className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition lg:w-auto lg:px-3 ${
               notePaneOpen
                 ? "border-ink-900 bg-ink-900 text-paper-50"
                 : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
@@ -2896,7 +3005,7 @@ export function DocumentReader({
             title="在旁边打开笔记编辑器边看边打字"
             aria-label={notePaneOpen ? "收起笔记" : "分屏笔记"}
           >
-            <LayersIcon className="h-3.5 w-3.5" />
+            <LayersIcon className="h-4 w-4" />
             <span className="hidden lg:inline">{notePaneOpen ? "收起笔记" : "分屏笔记"}</span>
           </button>
         </div>
@@ -2934,8 +3043,8 @@ export function DocumentReader({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-400/15 px-3 py-2 text-xs text-amber-900">
           <span className="min-w-0 flex-1">
             {clipTarget === "harness"
-              ? "框选发给 Harness：拖拽框选区域（长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"
-              : "截图记笔记：拖拽框选区域（长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"}
+              ? "框选发给 Harness：拖拽框选区域（只作为 Harness 任务截图，不写入摘录；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"
+              : "截图记笔记：拖拽框选区域（存为图片摘录并插入笔记；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"}
           </span>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <div
@@ -2948,7 +3057,8 @@ export function DocumentReader({
                 aria-pressed={clipTarget === "note"}
                 data-testid="clip-target-note"
                 onClick={() => setClipTarget("note")}
-                className={`rounded-md px-2 py-1 text-meta font-semibold transition ${
+                title="截图记笔记：保存为图片摘录 + 插入笔记"
+                className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
                   clipTarget === "note"
                     ? "bg-amber-500/35 text-amber-900"
                     : "text-amber-800/70 hover:text-amber-900"
@@ -2961,13 +3071,14 @@ export function DocumentReader({
                 aria-pressed={clipTarget === "harness"}
                 data-testid="clip-target-harness"
                 onClick={() => setClipTarget("harness")}
-                className={`rounded-md px-2 py-1 text-meta font-semibold transition ${
+                title="交给 Harness：只创建待整理任务截图，不写入摘录"
+                className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
                   clipTarget === "harness"
                     ? "bg-emerald-500/30 text-emerald-900"
                     : "text-amber-800/70 hover:text-amber-900"
                 }`}
               >
-                框选发给 Harness
+                交给 Harness
               </button>
             </div>
             <button
@@ -2978,21 +3089,21 @@ export function DocumentReader({
                   ? sendClipRegionToHarness(pageNumber, { x: 0, y: 0, w: 1, h: 1 })
                   : captureClipRegion(pageNumber, { x: 0, y: 0, w: 1, h: 1 }))
               }
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-600/35 bg-paper-50/70 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-paper-50 disabled:opacity-50"
+              className="nf-compact-btn inline-flex items-center gap-1 rounded-lg border border-amber-600/35 bg-paper-50/70 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-paper-50 disabled:opacity-50"
             >
               {clipTarget === "harness" ? (
-                <SparkleIcon className="h-3.5 w-3.5" />
+                <SparkleIcon className="h-4 w-4" />
               ) : (
-                <CameraIcon className="h-3.5 w-3.5" />
+                <CameraIcon className="h-4 w-4" />
               )}
-              {clipTarget === "harness" ? "整页发给 Harness" : "整页截图"}
+              {clipTarget === "harness" ? "整页交给 Harness" : "整页截图"}
             </button>
             <button
               type="button"
               onClick={() => setClipMode(false)}
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-600/25 bg-amber-400/20 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-400/35"
+              className="nf-compact-btn inline-flex items-center gap-1 rounded-lg border border-amber-600/25 bg-amber-400/20 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-400/35"
             >
-              <XIcon className="h-3.5 w-3.5" />
+              <XIcon className="h-4 w-4" />
               取消
             </button>
           </div>
@@ -3159,29 +3270,74 @@ export function DocumentReader({
 
           {bookmarksOpen && (
             <div data-testid="reader-bookmark-panel">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  data-testid="reader-bookmark-current"
-                  onClick={toggleBookmarkHere}
-                  className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+              <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                <div
+                  role="tablist"
+                  aria-label="书签与手写页"
+                  className="inline-flex items-center rounded-lg border border-ink-900/10 bg-paper-50 p-0.5"
                 >
-                  {bookmarks.some((item) => item.page === pageNumber)
-                    ? `取消第 ${pageNumber} 页书签`
-                    : `给第 ${pageNumber} 页加书签`}
-                </button>
-                <span className="text-meta text-ink-400">
-                  {bookmarks.length > 0 ? `共 ${bookmarks.length} 个书签` : "还没有书签"}
-                </span>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={bookmarkTab === "bookmarks"}
+                    data-testid="reader-bookmark-tab-bookmarks"
+                    onClick={() => setBookmarkTab("bookmarks")}
+                    className={`nf-compact-btn inline-flex h-7 items-center justify-center rounded-md px-2.5 text-meta font-semibold transition ${
+                      bookmarkTab === "bookmarks"
+                        ? "bg-ink-900 text-paper-50 shadow-sm"
+                        : "text-ink-500 hover:text-ink-800"
+                    }`}
+                  >
+                    书签{bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={bookmarkTab === "ink"}
+                    data-testid="reader-bookmark-tab-ink"
+                    onClick={() => setBookmarkTab("ink")}
+                    className={`nf-compact-btn inline-flex h-7 items-center justify-center rounded-md px-2.5 text-meta font-semibold transition ${
+                      bookmarkTab === "ink"
+                        ? "bg-ink-900 text-paper-50 shadow-sm"
+                        : "text-ink-500 hover:text-ink-800"
+                    }`}
+                  >
+                    手写页{handwritingPages.length > 0 ? ` ${handwritingPages.length}` : ""}
+                  </button>
+                </div>
+                {bookmarkTab === "bookmarks" && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="reader-bookmark-current"
+                      onClick={toggleBookmarkHere}
+                      className="nf-compact-btn rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+                    >
+                      {bookmarks.some((item) => item.page === pageNumber)
+                        ? `取消第 ${pageNumber} 页书签`
+                        : `给第 ${pageNumber} 页加书签`}
+                    </button>
+                    <span className="text-meta text-ink-400">
+                      {bookmarks.length > 0 ? `共 ${bookmarks.length} 个书签` : "还没有书签"}
+                    </span>
+                  </>
+                )}
+                {bookmarkTab === "ink" && (
+                  <span className="text-meta text-ink-400">
+                    {handwritingPages.length > 0
+                      ? `共 ${handwritingPages.length} 页有手写 / 批注`
+                      : "还没有手写页"}
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={() => setBookmarksOpen(false)}
-                  className="ml-auto text-meta text-ink-400 hover:text-ink-700"
+                  className="nf-compact-btn ml-auto text-meta text-ink-400 hover:text-ink-700"
                 >
                   收起
                 </button>
               </div>
-              {bookmarks.length > 0 && (
+              {bookmarkTab === "bookmarks" && bookmarks.length > 0 && (
                 <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto" data-testid="reader-bookmark-list">
                   {bookmarks.map((item) => (
                     <li key={item.page} className="flex items-center gap-1.5">
@@ -3189,7 +3345,7 @@ export function DocumentReader({
                         type="button"
                         data-testid={`reader-bookmark-${item.page}`}
                         onClick={() => jumpToPage(item.page)}
-                        className="min-h-[28px] flex-1 rounded-lg px-2 py-1 text-left text-meta text-ink-700 transition hover:bg-ink-900/[0.04]"
+                        className="nf-compact-btn min-h-[28px] flex-1 rounded-lg px-2 py-1 text-left text-meta text-ink-700 transition hover:bg-ink-900/[0.04]"
                       >
                         第 {item.page} 页
                       </button>
@@ -3197,13 +3353,47 @@ export function DocumentReader({
                         type="button"
                         aria-label={`删除第 ${item.page} 页书签`}
                         onClick={() => removeBookmark(item.page)}
-                        className="rounded-lg px-2 py-1 text-meta text-ink-400 hover:text-vermilion-600"
+                        className="nf-compact-btn rounded-lg px-2 py-1 text-meta text-ink-400 hover:text-vermilion-600"
                       >
                         删除
                       </button>
                     </li>
                   ))}
                 </ul>
+              )}
+              {bookmarkTab === "ink" && (
+                handwritingPages.length > 0 ? (
+                  <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto" data-testid="reader-ink-page-list">
+                    {handwritingPages.map((entry) => (
+                      <li key={entry.page}>
+                        <button
+                          type="button"
+                          data-testid={`reader-ink-page-${entry.page}`}
+                          onClick={() => {
+                            jumpToPage(entry.page);
+                            setBookmarksOpen(false);
+                          }}
+                          className={`nf-compact-btn flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-meta transition ${
+                            entry.page === pageNumber
+                              ? "bg-amber-400/25 text-amber-900"
+                              : "text-ink-700 hover:bg-ink-900/[0.04]"
+                          }`}
+                        >
+                          <span className="font-mono">第 {entry.page} 页</span>
+                          <span className="text-meta text-ink-400">
+                            {[entry.hasInk ? "手写笔画" : "", entry.hasAnnotation ? "批注 / 高亮" : ""]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="py-3 text-center text-meta text-ink-400" data-testid="reader-ink-page-empty">
+                    还没有手写页面：切到「手写」用笔或荧光笔在页面上批注后，会在这里按页码汇总。
+                  </p>
+                )
               )}
             </div>
           )}
@@ -3237,7 +3427,7 @@ export function DocumentReader({
                   title={tool.label}
                   aria-pressed={pdfToolMode === tool.id}
                   onClick={() => setPdfToolMode(tool.id)}
-                  className={`grid h-9 w-9 place-items-center rounded-xl text-xs font-bold transition ${
+                  className={`nf-compact-btn grid h-9 w-9 place-items-center rounded-xl text-xs font-bold transition ${
                     pdfToolMode === tool.id
                       ? tool.id === "highlighter"
                         ? "bg-amber-400/40 text-amber-900 ring-1 ring-amber-500/60"
@@ -3258,7 +3448,7 @@ export function DocumentReader({
                   title={`线宽 ${w}`}
                   aria-pressed={pdfToolWidth === w}
                   onClick={() => setPdfToolWidth(w)}
-                  className={`grid h-8 w-8 place-items-center rounded-lg transition ${
+                  className={`nf-compact-btn grid h-8 w-8 place-items-center rounded-lg transition ${
                     pdfToolWidth === w ? "bg-paper-50 shadow-sm ring-1 ring-ink-900/15" : "hover:bg-paper-50/70"
                   }`}
                 >
@@ -3276,7 +3466,7 @@ export function DocumentReader({
                   title={c}
                   aria-pressed={pdfToolColor === c}
                   onClick={() => setPdfToolColor(c)}
-                  className={`grid h-8 w-8 place-items-center rounded-full border-2 transition ${
+                  className={`nf-compact-btn grid h-8 w-8 place-items-center rounded-full border-2 transition ${
                     pdfToolColor === c ? "border-ink-900" : "border-transparent hover:border-ink-900/20"
                   }`}
                 >
@@ -3333,6 +3523,7 @@ export function DocumentReader({
                         documentId={document.id}
                         pdf={pdfDocRef.current!}
                         pageNumber={pNum}
+                        activePage={pageNumber}
                         targetWidth={baseW}
                         zoom={zoom}
                         inkEnabled={inkEnabled}
