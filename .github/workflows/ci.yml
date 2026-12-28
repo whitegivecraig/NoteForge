@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend-qa:
+    name: Frontend build + headless QA (Windows / Edge)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Builds tsc + vite, then drives dist/ in headless Edge via qa/smoke.mjs:
+      # fonts/tokens, touch targets, horizontal overflow, modal Esc, LAN pairing
+      # state, settings groups, note-card click, AI unconfigured state, etc.
+      - name: Build + headless smoke (qa/smoke.mjs)
+        run: npm run qa
+
+      - name: License audit
+        run: npm run check:licenses
+
+  rust-tests:
+    name: Rust unit + integration tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      # `tauri::generate_context!` reads tauri.conf.json's frontendDist (../dist),
+      # so build the frontend once before compiling the Rust tests.
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend (dist/)
+        run: npm run build
+
+      # tests/lan_hub_harness.rs is a manual, #[ignore]d harness and is skipped.
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
