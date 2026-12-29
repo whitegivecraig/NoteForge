@@ -5,9 +5,13 @@ import pdfWorkerUrl from "../lib/pdfWorker?worker&url";
 import {
   api,
   type AnnotationItem,
+  type Course,
+  type CreateFlashcardInput,
   type DocumentItem,
+  type Flashcard,
   type Note,
   type OcrPageResult,
+  type ReviewFlashcardInput,
 } from "../lib/api";
 import { errorDetail } from "../lib/format";
 import { hasVocabTag, serializeVocabEntry } from "../lib/vocab";
@@ -35,8 +39,18 @@ import {
   type MappedNativeStroke,
   type RawNativeInkStroke,
 } from "../lib/nativeInk";
-import { CameraIcon, ChevronDownIcon, LayersIcon, LoaderIcon, PenLineIcon, SparkleIcon, XIcon } from "./Icons";
+import {
+  CameraIcon,
+  ChevronDownIcon,
+  LayersIcon,
+  LoaderIcon,
+  PenLineIcon,
+  SearchIcon,
+  SparkleIcon,
+  XIcon,
+} from "./Icons";
 import { MarkdownBody } from "./NotePanel";
+import { AiPanel } from "./AiPanel";
 import { clipMarkdownSrc } from "./ClipImage";
 import { pdfjsDocumentOptions } from "../lib/pdfResources";
 import {
@@ -45,6 +59,7 @@ import {
   isSelectableTextDocument,
 } from "../lib/handwritingIndex";
 import { pushBackHandler } from "../lib/backStack";
+import { MISTAKE_REASONS, buildMistakeNoteDraft } from "../lib/mistake";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -289,6 +304,23 @@ interface DocumentReaderProps {
   onHarnessChanged?: () => void;
   /** 生词本独立成课：确保「单词本」课程存在，划词入库统一收在这里。 */
   onEnsureVocabCourse?: () => Promise<{ id: string } | null>;
+  /** 协同侧栏：AI 助教 / 闪卡所需的课程、笔记、闪卡与回调（由 App 经 DocumentPanel 透传）。 */
+  courses?: Course[];
+  notes?: Note[];
+  flashcards?: Flashcard[];
+  platform?: string;
+  aiRefreshKey?: number;
+  onCreateFlashcard?: (input: CreateFlashcardInput) => Promise<boolean>;
+  onSaveAsNote?: (courseId: string, title: string, contentMd: string) => Promise<boolean>;
+  onSaveAsFlashcard?: (courseId: string, frontMd: string, backMd: string) => Promise<boolean>;
+  onSendToHarness?: (payload: {
+    courseId: string | null;
+    title: string;
+    questionMd: string;
+    targetWorker?: string;
+  }) => Promise<boolean>;
+  onReviewFlashcard?: (input: ReviewFlashcardInput) => Promise<boolean>;
+  onOpenHarness?: () => void;
 }
 
 // ---- 生词本 (vocabulary book) helpers --------------------------------------
@@ -659,6 +691,7 @@ function PdfPageItem({
   onStrokeSaved,
   onPageAnnotationsCleared,
   onUndoLast,
+  onRemoveHighlight,
   onBecameVisible,
   onClipCaptured,
   onToggleEraser,
@@ -686,6 +719,8 @@ function PdfPageItem({
   onStrokeSaved: (item: AnnotationItem) => void;
   onPageAnnotationsCleared: (page: number) => void;
   onUndoLast: (id: string) => Promise<void>;
+  /** 移除指定的文字高亮批注（点击高亮角标触发）。 */
+  onRemoveHighlight?: (id: string) => void | Promise<void>;
   onBecameVisible: (page: number) => void;
   onClipCaptured: (pageNumber: number, rect: ClipRect) => void;
   onToggleEraser?: () => void;
@@ -930,11 +965,18 @@ function PdfPageItem({
         const parsed = JSON.parse(a.geometryJson) as {
           rects?: Array<{ x: number; y: number; w: number; h: number }>;
         };
-        return (parsed.rects ?? []).map((r, idx) => ({
-          key: `${a.id}-${idx}`,
-          ...r,
+        const valid = (parsed.rects ?? []).filter(
+          (r) => r && [r.x, r.y, r.w, r.h].every((n) => Number.isFinite(n)) && r.w > 0 && r.h > 0,
+        );
+        if (valid.length === 0) return [];
+        return [{
+          id: a.id,
           color: a.color || "#f59e0b",
-        }));
+          // 角标锚点：取整条高亮最右侧 + 最上沿，方便一眼找到「移除」入口
+          anchorX: Math.max(...valid.map((r) => r.x + r.w)),
+          anchorY: Math.min(...valid.map((r) => r.y)),
+          rects: valid.map((r, idx) => ({ key: `${a.id}-${idx}`, ...r })),
+        }];
       } catch {
         return [];
       }
@@ -956,20 +998,47 @@ function PdfPageItem({
       {ocrPage && <OcrTextLayer data={ocrPage} enabled={!inkEnabled && !clipMode} />}
       {pageHighlights.length > 0 && (
         <div className="pointer-events-none absolute inset-0 z-[5]">
-          {pageHighlights.map((h) => (
-            <div
-              key={h.key}
-              style={{
-                left: `${h.x * 100}%`,
-                top: `${h.y * 100}%`,
-                width: `${h.w * 100}%`,
-                height: `${h.h * 100}%`,
-                backgroundColor: h.color,
-                opacity: 0.3,
-              }}
-              className="pointer-events-none absolute rounded-sm mix-blend-multiply"
-            />
-          ))}
+          {pageHighlights.map((hl) =>
+            hl.rects.map((h) => (
+              <div
+                key={h.key}
+                style={{
+                  left: `${h.x * 100}%`,
+                  top: `${h.y * 100}%`,
+                  width: `${h.w * 100}%`,
+                  height: `${h.h * 100}%`,
+                  backgroundColor: hl.color,
+                  opacity: 0.3,
+                }}
+                className="pointer-events-none absolute rounded-sm mix-blend-multiply"
+              />
+            )),
+          )}
+          {!inkEnabled && !clipMode && onRemoveHighlight && (
+            <>
+              {pageHighlights.map((hl) => (
+                <button
+                  key={`${hl.id}-remove`}
+                  type="button"
+                  data-testid={`reader-highlight-remove-${hl.id}`}
+                  title="移除这条高亮批注"
+                  aria-label="移除高亮批注"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void onRemoveHighlight(hl.id);
+                  }}
+                  onMouseDown={(event) => event.preventDefault()}
+                  style={{
+                    left: `${Math.min(0.985, Math.max(0.015, hl.anchorX)) * 100}%`,
+                    top: `${Math.min(0.985, Math.max(0.015, hl.anchorY)) * 100}%`,
+                  }}
+                  className="pointer-events-auto absolute z-[6] inline-flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-amber-500/60 bg-paper-50 text-ink-500 shadow-sm transition hover:bg-amber-100 hover:text-amber-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ocean-500/40"
+                >
+                  <XIcon className="h-3 w-3" />
+                </button>
+              ))}
+            </>
+          )}
         </div>
       )}
       {shouldRender && (
@@ -1080,6 +1149,38 @@ function saveBookmarks(docId: string, list: ReaderBookmark[]): void {
   }
 }
 
+/** 协同侧栏「闪卡」页签的沉浸复习评分按钮样式（与 FlashcardPanel 同一套 FSRS 四档配色）。 */
+const SIDE_REVIEW_RATINGS: Array<{
+  rating: 1 | 2 | 3 | 4;
+  label: string;
+  className: string;
+}> = [
+  {
+    rating: 1,
+    label: "重来",
+    className:
+      "border-vermilion-500/30 bg-vermilion-500/[0.08] text-vermilion-600 hover:bg-vermilion-500/[0.16]",
+  },
+  {
+    rating: 2,
+    label: "困难",
+    className:
+      "border-amber-500/30 bg-amber-400/[0.12] text-amber-600 hover:bg-amber-400/[0.22]",
+  },
+  {
+    rating: 3,
+    label: "良好",
+    className:
+      "border-sky-600/20 bg-sky-500/[0.08] text-sky-700 hover:bg-sky-500/[0.16]",
+  },
+  {
+    rating: 4,
+    label: "简单",
+    className:
+      "border-emerald-600/20 bg-emerald-500/[0.08] text-emerald-700 hover:bg-emerald-500/[0.16]",
+  },
+];
+
 export function DocumentReader({
   document,
   onClose,
@@ -1090,6 +1191,17 @@ export function DocumentReader({
   onToast,
   onHarnessChanged,
   onEnsureVocabCourse,
+  courses = [],
+  notes: notesProp,
+  flashcards = [],
+  platform,
+  aiRefreshKey = 0,
+  onCreateFlashcard,
+  onSaveAsNote,
+  onSaveAsFlashcard,
+  onSendToHarness,
+  onReviewFlashcard,
+  onOpenHarness,
 }: DocumentReaderProps) {
   const [pageNumber, setPageNumber] = useState(() => initialPage ?? loadSavedPage(document.id));
   // SG-03：页内查找 + 书签
@@ -1131,9 +1243,14 @@ export function DocumentReader({
   );
   // Region screenshot -> image_crop excerpt + insert into the side note.
   const [clipMode, setClipMode] = useState(false);
-  const [clipTarget, setClipTarget] = useState<"note" | "harness">("note");
+  const [clipTarget, setClipTarget] = useState<"note" | "harness" | "mistake">("note");
+  const [clipMistakeReason, setClipMistakeReason] = useState<string>(MISTAKE_REASONS[0]);
   const [clipSaving, setClipSaving] = useState(false);
   const [harnessSending, setHarnessSending] = useState(false);
+  // 划词「收错题」：轻量错因快选面板 + 保存状态
+  const [selectionMistakeOpen, setSelectionMistakeOpen] = useState(false);
+  const [selectionMistakeReason, setSelectionMistakeReason] = useState<string>(MISTAKE_REASONS[0]);
+  const [selectionMistakeSaving, setSelectionMistakeSaving] = useState(false);
 
   // 阅读交互模式切换：划词 ↔ 手写（顶部切换与左侧笔栏的「划词」/ 笔工具共用同一套逻辑）。
   const enterSelectMode = () => {
@@ -1172,8 +1289,9 @@ export function DocumentReader({
   // Real measured scroll-container width so PDFs never fall back to a stale 820px guess.
   const [containerWidth, setContainerWidth] = useState(0);
 
-  // Side-by-side live typing note pane inside the reader.
+  // Side-by-side live typing note pane inside the reader (升级为「协同侧栏」：笔记 | AI 助教 | 闪卡).
   const [notePaneOpen, setNotePaneOpen] = useState(false);
+  const [sidePaneTab, setSidePaneTab] = useState<"notes" | "ai" | "flashcards">("notes");
   const [courseNotes, setCourseNotes] = useState<Note[]>([]);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [noteTitle, setNoteTitle] = useState("");
@@ -1181,6 +1299,19 @@ export function DocumentReader({
   const [noteSaving, setNoteSaving] = useState(false);
   const [noteStatus, setNoteStatus] = useState<string | null>(null);
   const [notePreview, setNotePreview] = useState(false);
+  // AI 助教：从划词条 / 当前页带入提问，自动切到 AI 页签
+  const [aiPromptSeed, setAiPromptSeed] = useState<{ text: string; nonce: number } | null>(null);
+  // 闪卡页签：快捷新建（自动绑定当前文档页码）+ 侧栏内沉浸复习
+  const [fcFormOpen, setFcFormOpen] = useState(false);
+  const [fcFront, setFcFront] = useState("");
+  const [fcBack, setFcBack] = useState("");
+  const [fcSaving, setFcSaving] = useState(false);
+  const [fcNotice, setFcNotice] = useState<string | null>(null);
+  const [fcReviewOpen, setFcReviewOpen] = useState(false);
+  const [fcReviewQueue, setFcReviewQueue] = useState<string[]>([]);
+  const [fcReviewIndex, setFcReviewIndex] = useState(0);
+  const [fcReviewFlipped, setFcReviewFlipped] = useState(false);
+  const [fcReviewBusy, setFcReviewBusy] = useState(false);
 
   useEffect(() => {
     if (!notePaneOpen) return;
@@ -1192,12 +1323,16 @@ export function DocumentReader({
         setCourseNotes(list);
       })
       .catch(() => {
-        // ignore list errors in side pane
+        // 接口不可用时退回 App 透传的笔记列表
+        if (cancelled) return;
+        if (notesProp) {
+          setCourseNotes(notesProp.filter((note) => note.courseId === document.courseId));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [notePaneOpen, document.courseId]);
+  }, [notePaneOpen, document.courseId, notesProp]);
 
   const handleNewSideNote = () => {
     setActiveNoteId(null);
@@ -1276,6 +1411,145 @@ export function DocumentReader({
     onDataChanged?.();
     return "已新建并保存";
   };
+
+  // ---- 协同侧栏：AI 助教 / 闪卡 -------------------------------------------
+  const courseFlashcards = useMemo(
+    () => flashcards.filter((card) => card.courseId === document.courseId),
+    [flashcards, document.courseId],
+  );
+  const docSourceLink = `[[doc:${document.id}#${pageNumber}]]`;
+  const fcReviewCard =
+    fcReviewOpen && fcReviewIndex < fcReviewQueue.length
+      ? courseFlashcards.find((card) => card.id === fcReviewQueue[fcReviewIndex]) ?? null
+      : null;
+
+  const openSidePaneTab = (tab: "notes" | "ai" | "flashcards") => {
+    setSidePaneTab(tab);
+    setNotePaneOpen(true);
+    if (tab === "notes" && !activeNoteId && !noteTitle.trim()) {
+      setNoteTitle(`${document.title.slice(0, 28)} · p.${pageNumber} 笔记`);
+    }
+  };
+
+  const openAiWithPrompt = (text: string) => {
+    setAiPromptSeed((prev) => ({ text, nonce: (prev?.nonce ?? 0) + 1 }));
+    openSidePaneTab("ai");
+  };
+
+  const askAiAboutSelection = () => {
+    const text = selectedText.trim();
+    if (!text) return;
+    const snap = selectionSnapshotRef.current;
+    const page = snap && snap.text === text ? snap.pageNumber : pageNumber;
+    openAiWithPrompt(
+      `我在阅读《${document.title}》第 ${page} 页时选中了下面这段内容，请结合上下文帮我讲解：\n「${text}」`,
+    );
+    setSelectedText("");
+    selectionSnapshotRef.current = null;
+    setQuickLookupOpen(false);
+    setSelectionMistakeOpen(false);
+    setVocabOpen(false);
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSideAiSaveNote = async (courseId: string, title: string, contentMd: string) => {
+    try {
+      const ok = onSaveAsNote
+        ? await onSaveAsNote(courseId, title, contentMd)
+        : Boolean(await api.createNote({ courseId, title, contentMd, noteType: "summary" }));
+      if (ok) {
+        void api
+          .listNotes(document.courseId)
+          .then((list) => setCourseNotes(list))
+          .catch(() => {});
+        onDataChanged?.();
+      }
+      return ok;
+    } catch (err) {
+      onToast?.("error", `保存笔记失败：${errorDetail(err)}`);
+      return false;
+    }
+  };
+
+  const handleSideAiSaveFlashcard = async (courseId: string, frontMd: string, backMd: string) => {
+    if (onSaveAsFlashcard) {
+      const ok = await onSaveAsFlashcard(courseId, frontMd, backMd);
+      if (ok) onDataChanged?.();
+      return ok;
+    }
+    if (onCreateFlashcard) {
+      const ok = await onCreateFlashcard({ courseId, frontMd, backMd, sourceType: "qa" });
+      if (ok) onDataChanged?.();
+      return ok;
+    }
+    return false;
+  };
+
+  const handleSaveQuickFlashcard = async () => {
+    const front = fcFront.trim();
+    const backRaw = fcBack.trim();
+    if (!front || !backRaw || fcSaving) return;
+    if (!onCreateFlashcard) {
+      setFcNotice("当前环境不支持新建闪卡");
+      return;
+    }
+    setFcSaving(true);
+    setFcNotice(null);
+    try {
+      const backMd = backRaw.includes(docSourceLink) ? backRaw : `${backRaw}\n\n${docSourceLink}`;
+      const ok = await onCreateFlashcard({
+        courseId: document.courseId,
+        frontMd: front,
+        backMd,
+        sourceType: "manual",
+      });
+      if (ok) {
+        setFcFront("");
+        setFcBack("");
+        setFcFormOpen(false);
+        setFcNotice("已新建闪卡，并绑定当前文档页码");
+        onDataChanged?.();
+      } else {
+        setFcNotice("新建闪卡失败");
+      }
+    } catch (err) {
+      setFcNotice(`新建闪卡失败：${errorDetail(err)}`);
+    } finally {
+      setFcSaving(false);
+    }
+  };
+
+  const startSideFlashcardReview = () => {
+    const due = courseFlashcards.filter(
+      (card) => !card.due || new Date(card.due).getTime() <= Date.now(),
+    );
+    const pool = due.length > 0 ? due : courseFlashcards;
+    if (pool.length === 0) return;
+    setFcReviewQueue(pool.map((card) => card.id));
+    setFcReviewIndex(0);
+    setFcReviewFlipped(false);
+    setFcReviewOpen(true);
+  };
+
+  const rateSideFlashcard = async (rating: 1 | 2 | 3 | 4) => {
+    if (!fcReviewCard || fcReviewBusy || !onReviewFlashcard) return;
+    setFcReviewBusy(true);
+    try {
+      const ok = await onReviewFlashcard({ id: fcReviewCard.id, rating });
+      if (ok) {
+        setFcReviewIndex((idx) => idx + 1);
+        setFcReviewFlipped(false);
+        onDataChanged?.();
+      }
+    } finally {
+      setFcReviewBusy(false);
+    }
+  };
+
   const [pdfAspect, setPdfAspect] = useState(1.414);
   // Per-page true height/width ratios so mixed landscape/portrait PDFs get exact
   // placeholder heights; pdfAspect is only the median fallback for unsampled pages.
@@ -2227,6 +2501,18 @@ export function DocumentReader({
     setAnnotations((prev) => prev.filter((item) => item.id !== id));
   };
 
+  // 文字高亮批注：点击高亮角标即可移除，不再「划上去就删不掉」。
+  const handleRemoveHighlight = async (id: string) => {
+    try {
+      await api.deleteAnnotation(id);
+      setAnnotations((prev) => prev.filter((item) => item.id !== id));
+      onToast?.("success", "已移除高亮批注");
+    } catch (err) {
+      setError(errorDetail(err));
+      onToast?.("error", `移除高亮失败：${errorDetail(err)}`);
+    }
+  };
+
   /**
  * Read the live DOM selection, snapshot its page + normalized rectangles, and
  * show the action bar. Listening to `selectionchange` (not just mouseup) makes
@@ -2396,6 +2682,45 @@ export function DocumentReader({
     }
   };
 
+  /** 划词「收错题」：选中文字 → 结构化错题笔记（附原页码回跳与错因标签）。 */
+  const handleSaveSelectionMistake = async () => {
+    if (penOnly || !selectedText.trim() || selectionMistakeSaving) return;
+    setSelectionMistakeSaving(true);
+    try {
+      const snap = selectionSnapshotRef.current;
+      const matches = snap && snap.text === selectedText;
+      const targetPage = matches ? snap.pageNumber : pageNumber;
+      const draft = buildMistakeNoteDraft({
+        stemMd: selectedText.trim(),
+        docLink: `doc:${document.id}#${targetPage}`,
+        reason: selectionMistakeReason,
+      });
+      await api.createNote({
+        courseId: document.courseId,
+        title: draft.title,
+        contentMd: draft.contentMd,
+        noteType: draft.noteType,
+        tags: draft.tags,
+        documentId: document.id,
+      });
+      window.getSelection()?.removeAllRanges();
+      selectionSnapshotRef.current = null;
+      setSelectedText("");
+      setSelectionMistakeOpen(false);
+      setSelectionNotice(
+        `已收入错题本（错因：${selectionMistakeReason}，原文 P.${targetPage}）`,
+      );
+      onDataChanged?.();
+      onToast?.("success", `已收入错题本（错因：${selectionMistakeReason}）`);
+    } catch (err) {
+      const message = errorDetail(err);
+      setError(`收入错题本失败：${message}`);
+      onToast?.("error", `收入错题本失败：${message}`);
+    } finally {
+      setSelectionMistakeSaving(false);
+    }
+  };
+
   // ---- 生词本: selected word → SRS card (front = word, back = 音标/语境释义/例句) ----
   const [vocabOpen, setVocabOpen] = useState(false);
   const [vocabWord, setVocabWord] = useState("");
@@ -2425,6 +2750,7 @@ export function DocumentReader({
     setQuickLookupError(null);
     setQuickLookupResult(null);
     setQuickTranslation("");
+    setSelectionMistakeOpen(false);
   }, [selectedText]);
 
   const quickLookupMode = isSingleEnglishWord(selectedText)
@@ -2821,6 +3147,81 @@ export function DocumentReader({
     }
   };
 
+  /** 截图「收入错题本」：错题笔记（截图 + OCR + 原页锚点）并自动建 1 张关联 FSRS 闪卡。 */
+  const captureClipAsMistake = async (pageNum: number, rect: ClipRect) => {
+    if (clipSaving) return;
+    setClipSaving(true);
+    setClipMode(false);
+    try {
+      const shot = await composePagePng(pageNum, rect);
+      const saved = await api.saveReaderClip({
+        documentId: document.id,
+        pageNumber: pageNum,
+        pngBase64: shot.dataUrl,
+        width: shot.width,
+        height: shot.height,
+      });
+      let ocrText: string | null = null;
+      try {
+        if (await canOcrLocally()) {
+          ocrText = (await api.ocrClipText(saved.imagePath)).trim() || null;
+        }
+      } catch {
+        ocrText = null;
+      }
+      const condensed = (ocrText ?? "").split(/\s+/).filter(Boolean).join(" ");
+      const imageMd = `![${document.title} 第 ${pageNum} 页错题截图](${clipMarkdownSrc(saved.fileName)})`;
+      const ocrBlock = condensed
+        ? `> 图内文字（OCR）：${condensed.length > 1200 ? `${condensed.slice(0, 1200)}…` : condensed}`
+        : "";
+      const stemMd = ocrBlock ? `${imageMd}\n\n${ocrBlock}` : imageMd;
+      const reason = clipMistakeReason || MISTAKE_REASONS[0];
+      const draft = buildMistakeNoteDraft({
+        title: `${document.title.slice(0, 24)} · p.${pageNum} 错题`,
+        stemMd,
+        docLink: `doc:${document.id}#${pageNum}`,
+        reason,
+      });
+      const note = await api.createNote({
+        courseId: document.courseId,
+        title: draft.title,
+        contentMd: draft.contentMd,
+        noteType: draft.noteType,
+        tags: draft.tags,
+        documentId: document.id,
+      });
+      await api.createFlashcard({
+        courseId: document.courseId,
+        noteId: note.id,
+        frontMd: stemMd,
+        backMd: condensed || "（待补充解析）",
+        sourceType: "manual",
+        tags: draft.tags,
+      });
+      if (ocrText) {
+        try {
+          await api.setExcerptText(saved.excerpt.id, ocrText);
+        } catch {
+          // The excerpt text is a search convenience; the note already has it.
+        }
+      }
+      setSelectionNotice(
+        `已收入错题本：第 ${pageNum} 页截图 + 1 张重刷闪卡（错因：${reason}）`,
+      );
+      onDataChanged?.();
+      onToast?.(
+        "success",
+        `已收入错题本（错因：${reason}），并生成 1 张重刷闪卡`,
+      );
+    } catch (err) {
+      const message = errorDetail(err);
+      setError(`收入错题本失败：${message}`);
+      onToast?.("error", `收入错题本失败：${message}`);
+    } finally {
+      setClipSaving(false);
+    }
+  };
+
   /** Queues the current page (full-page composite screenshot + OCR text) for an external MCP harness. */
   const sendPageToHarness = async (pageNum: number) => {
     if (harnessSending) return;
@@ -2951,14 +3352,69 @@ export function DocumentReader({
         else enterClipMode();
         return;
       }
-      if (event.key === "Escape" && clipMode) {
+      if (event.key !== "Escape") return;
+      // 逐层收起当前浮层（不改动 backStack 返回栈）：
+      // 截图框选 → 查找/书签 → 划词子面板 → 划词条 → 协同侧栏。
+      if (clipMode) {
         event.preventDefault();
         setClipMode(false);
+        return;
+      }
+      if (findOpen || bookmarksOpen) {
+        event.preventDefault();
+        setFindOpen(false);
+        setBookmarksOpen(false);
+        setFindFocus(null);
+        return;
+      }
+      if (quickLookupOpen) {
+        event.preventDefault();
+        setQuickLookupOpen(false);
+        setQuickLookupError(null);
+        return;
+      }
+      if (selectionMistakeOpen) {
+        event.preventDefault();
+        setSelectionMistakeOpen(false);
+        return;
+      }
+      if (vocabOpen) {
+        event.preventDefault();
+        setVocabOpen(false);
+        setVocabNotice(null);
+        setVocabDuplicate(false);
+        return;
+      }
+      if (selectedText) {
+        event.preventDefault();
+        setSelectedText("");
+        selectionSnapshotRef.current = null;
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (notePaneOpen) {
+        event.preventDefault();
+        setNotePaneOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canClip, clipMode, enterClipMode]);
+  }, [
+    canClip,
+    clipMode,
+    enterClipMode,
+    findOpen,
+    bookmarksOpen,
+    quickLookupOpen,
+    selectionMistakeOpen,
+    vocabOpen,
+    selectedText,
+    notePaneOpen,
+  ]);
 
   useEffect(() => {
     setInkEnabled(penOnly ? true : initialTool ? initialTool === "ink" : defaultInkModeForDocument(document));
@@ -2969,6 +3425,22 @@ export function DocumentReader({
   }, [document.id, initialTool, penOnly]);
 
   const handleReaderPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    // 点击正文空白处优先收起悬浮浮层（查找 / 书签 / 划词子面板），不影响页面滚动与选区。
+    if (findOpen || bookmarksOpen) {
+      setFindOpen(false);
+      setBookmarksOpen(false);
+      setFindFocus(null);
+    }
+    if (quickLookupOpen) {
+      setQuickLookupOpen(false);
+      setQuickLookupError(null);
+    }
+    if (selectionMistakeOpen) setSelectionMistakeOpen(false);
+    if (vocabOpen) {
+      setVocabOpen(false);
+      setVocabNotice(null);
+      setVocabDuplicate(false);
+    }
     // Touch keeps long-press clipping available even when handwriting is the default
     // tool on tablets/phones; mouse / pen only long-press clip in 划词 mode.
     if (!canClip || clipMode || clipSaving || (inkEnabled && event.pointerType !== "touch")) return;
@@ -3199,8 +3671,19 @@ export function DocumentReader({
         setFindFocus(null);
         return true;
       }
-      if (notePaneOpen) {
-        setNotePaneOpen(false);
+      if (quickLookupOpen) {
+        setQuickLookupOpen(false);
+        setQuickLookupError(null);
+        return true;
+      }
+      if (selectionMistakeOpen) {
+        setSelectionMistakeOpen(false);
+        return true;
+      }
+      if (vocabOpen) {
+        setVocabOpen(false);
+        setVocabNotice(null);
+        setVocabDuplicate(false);
         return true;
       }
       if (selectedText) {
@@ -3213,9 +3696,22 @@ export function DocumentReader({
         }
         return true;
       }
+      if (notePaneOpen) {
+        setNotePaneOpen(false);
+        return true;
+      }
       return false;
     });
-  }, [clipMode, findOpen, bookmarksOpen, notePaneOpen, selectedText]);
+  }, [
+    clipMode,
+    findOpen,
+    bookmarksOpen,
+    quickLookupOpen,
+    selectionMistakeOpen,
+    vocabOpen,
+    notePaneOpen,
+    selectedText,
+  ]);
 
 
   const highlightRects = annotations
@@ -3230,6 +3726,28 @@ export function DocumentReader({
           ...r,
           color: a.color || "#f59e0b",
         }));
+      } catch {
+        return [];
+      }
+    });
+
+  // 非 PDF 页面的高亮也提供角标移除入口：按批注聚合出右上角锚点。
+  const highlightRemoveBadges = annotations
+    .filter((a) => a.annoType === "highlight")
+    .flatMap((a) => {
+      try {
+        const parsed = JSON.parse(a.geometryJson) as {
+          rects?: Array<{ x: number; y: number; w: number; h: number }>;
+        };
+        const valid = (parsed.rects ?? []).filter(
+          (r) => r && [r.x, r.y, r.w, r.h].every((n) => Number.isFinite(n)) && r.w > 0 && r.h > 0,
+        );
+        if (valid.length === 0) return [];
+        return [{
+          id: a.id,
+          anchorX: Math.max(...valid.map((r) => r.x + r.w)),
+          anchorY: Math.min(...valid.map((r) => r.y)),
+        }];
       } catch {
         return [];
       }
@@ -3260,7 +3778,13 @@ export function DocumentReader({
           </h3>
         </div>
 
-        <div className="flex min-w-0 shrink-0 basis-full flex-wrap items-center gap-1.5 lg:basis-auto lg:flex-nowrap">
+        <div
+          className={
+            embedded
+              ? "flex min-w-0 flex-wrap items-center justify-end gap-1.5"
+              : "flex min-w-0 shrink-0 basis-full flex-wrap items-center gap-1.5 lg:basis-auto"
+          }
+        >
           <div className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-ink-900/15 bg-paper-50 px-1 text-xs">
             <button
               type="button"
@@ -3309,13 +3833,15 @@ export function DocumentReader({
               setBookmarksOpen(false);
             }}
             title="在文档里查找文字"
-            className={`inline-flex h-10 items-center justify-center rounded-xl border px-3 text-meta font-semibold transition ${
+            aria-label="查找"
+            className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-meta font-semibold transition ${
               findOpen
                 ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
                 : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
             }`}
           >
-            查找
+            <SearchIcon className="h-4 w-4" />
+            <span className={embedded ? "hidden" : "hidden lg:inline"}>查找</span>
           </button>
           <button
             type="button"
@@ -3327,13 +3853,17 @@ export function DocumentReader({
               setFindFocus(null);
             }}
             title="书签 / 手写页索引"
-            className={`inline-flex h-10 items-center justify-center rounded-xl border px-3 text-meta font-semibold transition ${
+            aria-label={`书签${bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}`}
+            className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-meta font-semibold transition ${
               bookmarksOpen
                 ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
                 : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
             }`}
           >
-            书签{bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}
+            <LayersIcon className="h-4 w-4" />
+            <span className={embedded ? "hidden" : "hidden lg:inline"}>
+              书签{bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}
+            </span>
           </button>
 
           {totalPages > 1 && (
@@ -3346,8 +3876,8 @@ export function DocumentReader({
                 title="上一页 (←)"
                 aria-label="上一页"
               >
-                <span className="hidden text-xs lg:inline">上一页</span>
-                <ChevronDownIcon className="h-4 w-4 rotate-90 lg:hidden" />
+                <span className={embedded ? "hidden" : "hidden text-xs lg:inline"}>上一页</span>
+                <ChevronDownIcon className={`h-4 w-4 rotate-90 ${embedded ? "inline" : "lg:hidden"}`} />
               </button>
               <input
                 type="number"
@@ -3372,8 +3902,8 @@ export function DocumentReader({
                 title="下一页 (→)"
                 aria-label="下一页"
               >
-                <span className="hidden text-xs lg:inline">下一页</span>
-                <ChevronDownIcon className="h-4 w-4 -rotate-90 lg:hidden" />
+                <span className={embedded ? "hidden" : "hidden text-xs lg:inline"}>下一页</span>
+                <ChevronDownIcon className={`h-4 w-4 -rotate-90 ${embedded ? "inline" : "lg:hidden"}`} />
               </button>
             </div>
           )}
@@ -3424,7 +3954,9 @@ export function DocumentReader({
               }}
               title="截图记笔记：点此拖拽框选（存为图片摘录 + 插入笔记），或长按页面 / Ctrl+Shift+S 进入；只存档为摘录，不会发给 Harness"
               aria-label={clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}
-              className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition disabled:opacity-50 lg:w-auto lg:px-3 ${
+              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition disabled:opacity-50 ${
+                embedded ? "w-10 px-0" : "w-10 px-0 lg:w-auto lg:px-3"
+              } ${
                 clipMode
                   ? "border-amber-500/60 bg-amber-400/30 text-amber-900"
                   : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
@@ -3435,7 +3967,7 @@ export function DocumentReader({
               ) : (
                 <CameraIcon className="h-4 w-4" />
               )}
-              <span className="hidden lg:inline">{clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}</span>
+              <span className={embedded ? "hidden" : "hidden lg:inline"}>{clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}</span>
             </button>
           )}
 
@@ -3446,111 +3978,44 @@ export function DocumentReader({
             onClick={() => void sendPageToHarness(pageNumber)}
             title="交给 Harness 整理：把当前页（含手写批注的整页截图与文字）放进待整理队列，由电脑上的 WorkBuddy / DeepSeek Harness 解题并写回笔记与闪卡；仅作为 Harness 任务截图，不写入你的摘录"
             aria-label={harnessSending ? "发送中…" : "交给 Harness"}
-            className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-0 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50 lg:w-auto lg:px-3"
+            className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-emerald-600/30 bg-emerald-500/10 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50 ${
+              embedded ? "w-10 px-0" : "w-10 px-0 lg:w-auto lg:px-3"
+            }`}
           >
             {harnessSending ? (
               <LoaderIcon className="h-4 w-4 animate-spin" />
             ) : (
               <SparkleIcon className="h-4 w-4" />
             )}
-            <span className="hidden lg:inline">{harnessSending ? "发送中…" : "交给 Harness"}</span>
+            <span className={embedded ? "hidden" : "hidden lg:inline"}>{harnessSending ? "发送中…" : "交给 Harness"}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setNotePaneOpen((open) => {
-                const next = !open;
-                if (next && !activeNoteId && !noteTitle.trim()) {
-                  setNoteTitle(`${document.title.slice(0, 28)} · p.${pageNumber} 笔记`);
+          {!embedded && (
+            <button
+              type="button"
+              data-testid="reader-side-pane-toggle"
+              onClick={() => {
+                if (notePaneOpen) {
+                  setNotePaneOpen(false);
+                  return;
                 }
-                return next;
-              });
-            }}
-            className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition lg:w-auto lg:px-3 ${
-              notePaneOpen
-                ? "border-ink-900 bg-ink-900 text-paper-50"
-                : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
-            }`}
-            title="在旁边打开笔记编辑器边看边打字"
-            aria-label={notePaneOpen ? "收起笔记" : "分屏笔记"}
-          >
-            <LayersIcon className="h-4 w-4" />
-            <span className="hidden lg:inline">{notePaneOpen ? "收起笔记" : "分屏笔记"}</span>
-          </button>
+                openSidePaneTab(sidePaneTab);
+              }}
+              className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition lg:w-auto lg:px-3 ${
+                notePaneOpen
+                  ? "border-ink-900 bg-ink-900 text-paper-50"
+                  : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
+              }`}
+              title="在右侧打开协同侧栏：笔记 / AI 助教 / 闪卡"
+              aria-label={notePaneOpen ? "收起分屏" : "协同分屏"}
+              aria-pressed={notePaneOpen}
+            >
+              <LayersIcon className="h-4 w-4" />
+              <span className="hidden lg:inline">{notePaneOpen ? "收起分屏" : "协同分屏"}</span>
+            </button>
+          )}
         </div>
       </div>
-
-      {clipMode && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-400/15 px-3 py-2 text-xs text-amber-900">
-          <span className="min-w-0 flex-1">
-            {clipTarget === "harness"
-              ? "框选发给 Harness：拖拽框选区域（只作为 Harness 任务截图，不写入摘录；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"
-              : "截图记笔记：拖拽框选区域（存为图片摘录并插入笔记；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"}
-          </span>
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            <div
-              role="group"
-              aria-label="截图去向"
-              className="inline-flex items-center rounded-lg border border-amber-600/30 bg-paper-50/70 p-0.5"
-            >
-              <button
-                type="button"
-                aria-pressed={clipTarget === "note"}
-                data-testid="clip-target-note"
-                onClick={() => setClipTarget("note")}
-                title="截图记笔记：保存为图片摘录 + 插入笔记"
-                className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
-                  clipTarget === "note"
-                    ? "bg-amber-500/35 text-amber-900"
-                    : "text-amber-800/70 hover:text-amber-900"
-                }`}
-              >
-                截图记笔记
-              </button>
-              <button
-                type="button"
-                aria-pressed={clipTarget === "harness"}
-                data-testid="clip-target-harness"
-                onClick={() => setClipTarget("harness")}
-                title="交给 Harness：只创建待整理任务截图，不写入摘录"
-                className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
-                  clipTarget === "harness"
-                    ? "bg-emerald-500/30 text-emerald-900"
-                    : "text-amber-800/70 hover:text-amber-900"
-                }`}
-              >
-                交给 Harness
-              </button>
-            </div>
-            <button
-              type="button"
-              disabled={clipSaving || (clipTarget === "harness" && harnessSending)}
-              onClick={() =>
-                void (clipTarget === "harness"
-                  ? sendClipRegionToHarness(pageNumber, { x: 0, y: 0, w: 1, h: 1 })
-                  : captureClipRegion(pageNumber, { x: 0, y: 0, w: 1, h: 1 }))
-              }
-              className="nf-compact-btn inline-flex items-center gap-1 rounded-lg border border-amber-600/35 bg-paper-50/70 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-paper-50 disabled:opacity-50"
-            >
-              {clipTarget === "harness" ? (
-                <SparkleIcon className="h-4 w-4" />
-              ) : (
-                <CameraIcon className="h-4 w-4" />
-              )}
-              {clipTarget === "harness" ? "整页交给 Harness" : "整页截图"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setClipMode(false)}
-              className="nf-compact-btn inline-flex items-center gap-1 rounded-lg border border-amber-600/25 bg-amber-400/20 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-400/35"
-            >
-              <XIcon className="h-4 w-4" />
-              取消
-            </button>
-          </div>
-        </div>
-      )}
 
       {selectHintOpen && !inkEnabled && !isEpub && (
         <div
@@ -3558,7 +4023,7 @@ export function DocumentReader({
           className="mx-2 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ocean-500/30 bg-ocean-500/10 px-3 py-2 text-xs text-ocean-900"
         >
           <span className="min-w-0 flex-1">
-            划词模式：长按或拖选页面里的文字，就能「高亮标注」「存为摘录」「加入生词本」或「问 AI」；「查找」搜全书关键词，「手写」切到笔迹批注。
+            划词模式：长按或拖选页面里的文字，就能「高亮标注」「存为摘录」「加入生词本」「收错题」或「问 AI」；「查找」搜全书关键词，「手写」切到笔迹批注。
           </span>
           <button
             type="button"
@@ -3571,14 +4036,139 @@ export function DocumentReader({
         </div>
       )}
 
-      {error && (
-        <p className="mx-2 mt-2 rounded-xl border border-vermilion-500/25 bg-vermilion-500/10 px-3 py-2 text-xs text-vermilion-700">
-          {error}
-        </p>
-      )}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* 阅读器功能面板统一改为独立悬浮层：绝对定位盖在阅读区上方，绝不挤压/推下 PDF 页面。 */}
+        <div
+          data-nf-reader-float="true"
+          className={`pointer-events-none absolute left-3 top-2 z-30 flex flex-col items-center gap-2 ${
+            notePaneOpen && !embedded ? "right-3 lg:right-[432px] xl:right-[472px]" : "right-3"
+          }`}
+        >
+          {clipMode && (
+            <div className="pointer-events-auto flex max-h-[45vh] w-full max-w-4xl flex-wrap items-center justify-between gap-2 overflow-y-auto rounded-xl border border-amber-500/30 bg-paper-50/95 px-3 py-2 text-xs text-amber-900 shadow-lg backdrop-blur-md">
+              <span className="min-w-0 flex-1">
+                {clipTarget === "harness"
+                  ? "框选发给 Harness：拖拽框选区域（只作为 Harness 任务截图，不写入摘录；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"
+                  : clipTarget === "mistake"
+                    ? "收入错题本：拖拽框选题目区域（自动创建错题笔记 + 1 张重刷闪卡，并附原文页码回跳；按 Esc 取消）"
+                    : "截图记笔记：拖拽框选区域（存为图片摘录并插入笔记；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"}
+              </span>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label="截图去向"
+                  className="inline-flex items-center rounded-lg border border-amber-600/30 bg-paper-50/70 p-0.5"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={clipTarget === "note"}
+                    data-testid="clip-target-note"
+                    onClick={() => setClipTarget("note")}
+                    title="截图记笔记：保存为图片摘录 + 插入笔记"
+                    className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
+                      clipTarget === "note"
+                        ? "bg-amber-500/35 text-amber-900"
+                        : "text-amber-800/70 hover:text-amber-900"
+                    }`}
+                  >
+                    截图记笔记
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={clipTarget === "harness"}
+                    data-testid="clip-target-harness"
+                    onClick={() => setClipTarget("harness")}
+                    title="交给 Harness：只创建待整理任务截图，不写入摘录"
+                    className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
+                      clipTarget === "harness"
+                        ? "bg-emerald-500/30 text-emerald-900"
+                        : "text-amber-800/70 hover:text-amber-900"
+                    }`}
+                  >
+                    交给 Harness
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={clipTarget === "mistake"}
+                    data-testid="clip-target-mistake"
+                    onClick={() => setClipTarget("mistake")}
+                    title="收入错题本：创建错题笔记（截图 + OCR + 原文回跳）并自动建 1 张重刷闪卡"
+                    className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
+                      clipTarget === "mistake"
+                        ? "bg-vermilion-500/25 text-vermilion-700"
+                        : "text-amber-800/70 hover:text-amber-900"
+                    }`}
+                  >
+                    收入错题本
+                  </button>
+                </div>
+                {clipTarget === "mistake" && (
+                  <label className="inline-flex items-center gap-1 text-meta font-semibold text-amber-900">
+                    <span className="hidden sm:inline">错因</span>
+                    <select
+                      data-testid="clip-mistake-reason"
+                      aria-label="错题错因"
+                      value={clipMistakeReason}
+                      onChange={(event) => setClipMistakeReason(event.target.value)}
+                      className="min-h-[28px] rounded-md border border-amber-600/30 bg-paper-50/80 px-1.5 py-0.5 text-meta font-semibold text-amber-900"
+                    >
+                      {MISTAKE_REASONS.map((reason) => (
+                        <option key={reason} value={reason}>
+                          {reason}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <button
+                  type="button"
+                  disabled={clipSaving || (clipTarget === "harness" && harnessSending)}
+                  onClick={() => {
+                    if (clipTarget === "harness") {
+                      void sendClipRegionToHarness(pageNumber, { x: 0, y: 0, w: 1, h: 1 });
+                    } else if (clipTarget === "mistake") {
+                      void captureClipAsMistake(pageNumber, { x: 0, y: 0, w: 1, h: 1 });
+                    } else {
+                      void captureClipRegion(pageNumber, { x: 0, y: 0, w: 1, h: 1 });
+                    }
+                  }}
+                  className="nf-compact-btn inline-flex items-center gap-1 rounded-lg border border-amber-600/35 bg-paper-50/70 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-paper-50 disabled:opacity-50"
+                >
+                  {clipTarget === "harness" ? (
+                    <SparkleIcon className="h-4 w-4" />
+                  ) : (
+                    <CameraIcon className="h-4 w-4" />
+                  )}
+                  {clipTarget === "harness"
+                    ? "整页交给 Harness"
+                    : clipTarget === "mistake"
+                      ? "整页收入错题本"
+                      : "整页截图"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClipMode(false)}
+                  className="nf-compact-btn inline-flex items-center gap-1 rounded-lg border border-amber-600/25 bg-amber-400/20 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-400/35"
+                >
+                  <XIcon className="h-4 w-4" />
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
 
-      {(findOpen || bookmarksOpen) && (
-        <div className="mx-2 mt-2 rounded-xl border border-ink-900/10 bg-paper-50/75 px-3 py-2 text-xs">
+          {error && (
+            <p className="pointer-events-auto w-full max-w-4xl rounded-xl border border-vermilion-500/25 bg-paper-50/95 px-3 py-2 text-xs text-vermilion-700 shadow-lg backdrop-blur-md">
+              {error}
+            </p>
+          )}
+
+          {(findOpen || bookmarksOpen) && (
+            <div
+              className={`pointer-events-auto max-h-[45vh] w-full max-w-4xl overflow-y-auto rounded-xl border border-ink-900/15 bg-paper-50/95 p-3 text-xs shadow-lg backdrop-blur-md ${
+                findOpen ? "max-w-3xl" : ""
+              }`}
+            >
           {findOpen && (
             <div data-testid="reader-find-panel">
               <form
@@ -3803,6 +4393,7 @@ export function DocumentReader({
           )}
         </div>
       )}
+        </div>
 
 
       {loading ? (
@@ -3811,8 +4402,8 @@ export function DocumentReader({
           正在解析文档…
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-          <div className="relative flex min-h-0 min-w-0 flex-1 flex-row">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden">
           {/* 独立浮层承载划词操作栏与提示，避免增减 DOM 高度导致阅读器滚动区抖动。 */}
           {(selectedText || selectionNotice) && (
             <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center px-2">
@@ -3851,6 +4442,18 @@ export function DocumentReader({
                     {!penOnly && (
                       <button
                         type="button"
+                        data-testid="reader-ask-ai"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => askAiAboutSelection()}
+                        title="把选中文字带入右侧协同侧栏的 AI 助教提问，无需退出阅读器"
+                        className="rounded-lg border border-violet-500/35 bg-violet-600/10 px-2.5 py-1 text-meta font-semibold text-violet-700 hover:bg-violet-600/20"
+                      >
+                        问 AI
+                      </button>
+                    )}
+                    {!penOnly && (
+                      <button
+                        type="button"
                         data-testid="reader-vocab-add"
                         disabled={vocabOpen}
                         onMouseDown={(event) => event.preventDefault()}
@@ -3858,6 +4461,28 @@ export function DocumentReader({
                         className="rounded-lg border border-ocean-700/30 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-ocean-500/15 disabled:opacity-50"
                       >
                         加入生词本
+                      </button>
+                    )}
+                    {!penOnly && (
+                      <button
+                        type="button"
+                        data-testid="reader-selection-mistake"
+                        disabled={savingSelection || selectionMistakeSaving}
+                        aria-expanded={selectionMistakeOpen}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          setSelectionMistakeOpen((open) => !open);
+                          setVocabOpen(false);
+                          closeQuickLookup();
+                        }}
+                        title="把选中文字收入错题本（附原文页码回跳与错因标签）"
+                        className={`rounded-lg border px-2.5 py-1 text-meta font-semibold transition disabled:opacity-50 ${
+                          selectionMistakeOpen
+                            ? "border-vermilion-500/45 bg-vermilion-500/20 text-vermilion-700"
+                            : "border-vermilion-500/30 bg-vermilion-500/10 text-vermilion-600 hover:bg-vermilion-500/20"
+                        }`}
+                      >
+                        收错题
                       </button>
                     )}
                     {!penOnly && quickLookupMode && (
@@ -3960,6 +4585,58 @@ export function DocumentReader({
                         {quickTranslation}
                       </p>
                     )}
+                  </div>
+                )}
+                {selectedText && selectionMistakeOpen && !penOnly && (
+                  <div
+                    data-testid="reader-mistake-panel"
+                    onMouseDown={(event) => event.preventDefault()}
+                    className="w-full basis-full rounded-xl border border-vermilion-500/25 bg-paper-50/90 p-2.5 text-meta text-ink-700"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="font-semibold text-ink-800">
+                        收入错题本 · 选择错因
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectionMistakeOpen(false)}
+                        className="text-meta text-ink-400 hover:text-ink-700"
+                      >
+                        收起
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {MISTAKE_REASONS.map((reason) => (
+                        <button
+                          key={reason}
+                          type="button"
+                          aria-pressed={selectionMistakeReason === reason}
+                          data-testid={`reader-mistake-reason-${reason}`}
+                          onClick={() => setSelectionMistakeReason(reason)}
+                          className={`rounded-lg border px-2 py-1 text-meta font-semibold transition ${
+                            selectionMistakeReason === reason
+                              ? "border-vermilion-500/45 bg-vermilion-500/20 text-vermilion-700"
+                              : "border-ink-900/10 bg-paper-50 text-ink-600 hover:bg-vermilion-500/10"
+                          }`}
+                        >
+                          {reason}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-meta text-ink-400">
+                        将附原文 P.{pageNumber} 回跳，可在「错题重刷」里遮盖解析重做
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="reader-mistake-save"
+                        disabled={selectionMistakeSaving}
+                        onClick={() => void handleSaveSelectionMistake()}
+                        className="btn-primary !px-3 !py-1.5 text-meta"
+                      >
+                        {selectionMistakeSaving ? "保存中…" : "收入错题本"}
+                      </button>
+                    </div>
                   </div>
                 )}
                 {selectedText && vocabOpen && !penOnly && (
@@ -4195,6 +4872,7 @@ export function DocumentReader({
 
           <div
             ref={containerRef}
+            data-testid="reader-scroll"
             onScroll={capturePdfAnchor}
             onPointerDown={handleReaderPointerDown}
             onPointerMove={handleReaderPointerMove}
@@ -4248,7 +4926,9 @@ export function DocumentReader({
                         clipHint={
                           clipTarget === "harness"
                             ? "拖拽框选要发给 Harness 的区域"
-                            : "拖拽框选要记入笔记的区域"
+                            : clipTarget === "mistake"
+                              ? "拖拽框选要收入错题本的区域"
+                              : "拖拽框选要记入笔记的区域"
                         }
                         estimatedHeight={Math.round(baseW * (pageAspects[pNum] ?? pdfAspect))}
                         annotations={annotations}
@@ -4262,12 +4942,17 @@ export function DocumentReader({
                         onStrokeSaved={onPdfStrokeSaved}
                         onPageAnnotationsCleared={onPdfPageAnnotationsCleared}
                         onUndoLast={handleUndoLast}
+                        onRemoveHighlight={handleRemoveHighlight}
                         onBecameVisible={handlePageBecameVisible}
-                        onClipCaptured={(page, rect) =>
-                          void (clipTarget === "harness"
-                            ? sendClipRegionToHarness(page, rect)
-                            : captureClipRegion(page, rect))
-                        }
+                        onClipCaptured={(page, rect) => {
+                          if (clipTarget === "harness") {
+                            void sendClipRegionToHarness(page, rect);
+                          } else if (clipTarget === "mistake") {
+                            void captureClipAsMistake(page, rect);
+                          } else {
+                            void captureClipRegion(page, rect);
+                          }
+                        }}
                         onToggleEraser={() =>
                           setPdfToolMode((prev) => (prev === "eraser" ? "pen" : "eraser"))
                         }
@@ -4326,6 +5011,27 @@ export function DocumentReader({
                   className="pointer-events-none absolute rounded-sm mix-blend-multiply"
                 />
               ))}
+              {!inkEnabled && !clipMode && highlightRemoveBadges.map((b) => (
+                <button
+                  key={`${b.id}-remove`}
+                  type="button"
+                  data-testid={`reader-highlight-remove-${b.id}`}
+                  title="移除这条高亮批注"
+                  aria-label="移除高亮批注"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void handleRemoveHighlight(b.id);
+                  }}
+                  onMouseDown={(event) => event.preventDefault()}
+                  style={{
+                    left: `${Math.min(0.985, Math.max(0.015, b.anchorX)) * 100}%`,
+                    top: `${Math.min(0.985, Math.max(0.015, b.anchorY)) * 100}%`,
+                  }}
+                  className="pointer-events-auto absolute z-[6] inline-flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-amber-500/60 bg-paper-50 text-ink-500 shadow-sm transition hover:bg-amber-100 hover:text-amber-900"
+                >
+                  <XIcon className="h-3 w-3" />
+                </button>
+              ))}
               <div className={inkEnabled ? "pointer-events-auto h-full w-full" : "pointer-events-none h-full w-full"}>
                 <HandwritingCanvas
                   documentId={document.id}
@@ -4361,15 +5067,23 @@ export function DocumentReader({
                     ? isScratch
                       ? "拖拽框选要发给 Harness 的手写区域"
                       : "拖拽框选要发给 Harness 的图片区域"
-                    : isScratch
-                      ? "拖拽框选要记入笔记的手写区域"
-                      : "拖拽框选要记入笔记的图片区域"
+                    : clipTarget === "mistake"
+                      ? isScratch
+                        ? "拖拽框选要收入错题本的手写区域"
+                        : "拖拽框选要收入错题本的图片区域"
+                      : isScratch
+                        ? "拖拽框选要记入笔记的手写区域"
+                        : "拖拽框选要记入笔记的图片区域"
                 }
-                onCaptured={(rect) =>
-                  void (clipTarget === "harness"
-                    ? sendClipRegionToHarness(pageNumber, rect)
-                    : captureClipRegion(pageNumber, rect))
-                }
+                onCaptured={(rect) => {
+                  if (clipTarget === "harness") {
+                    void sendClipRegionToHarness(pageNumber, rect);
+                  } else if (clipTarget === "mistake") {
+                    void captureClipAsMistake(pageNumber, rect);
+                  } else {
+                    void captureClipRegion(pageNumber, rect);
+                  }
+                }}
               />
             )}
             </div>
@@ -4378,122 +5092,426 @@ export function DocumentReader({
 
           {notePaneOpen && (
             <aside
-              aria-label="侧边笔记编辑器"
-              className="flex h-[30dvh] w-full shrink-0 flex-col border-t border-ink-900/12 bg-paper-50 p-3 lg:h-auto lg:w-[380px] lg:max-w-[42vw] lg:border-l lg:border-t-0"
+              aria-label="协同侧栏"
+              data-testid="reader-side-pane"
+              className={
+                embedded
+                  ? "absolute inset-y-0 right-0 z-30 flex w-full max-w-[420px] flex-col border-l border-ink-900/12 bg-paper-50 shadow-2xl"
+                  : "absolute inset-y-0 right-0 z-30 flex w-full max-w-[420px] flex-col border-l border-ink-900/12 bg-paper-50 shadow-2xl lg:static lg:z-auto lg:max-w-none lg:shrink-0 lg:w-[420px] lg:shadow-none xl:w-[460px]"
+              }
             >
-              <div className="flex items-center justify-between gap-2 pb-2">
-                <span className="text-xs font-bold text-ink-800">边读边记 · Markdown</span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <div
-                    role="group"
-                    aria-label="侧边笔记显示模式"
-                    className="flex items-center rounded-lg border border-ink-900/12 bg-paper-50 p-0.5"
-                  >
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-ink-900/10 px-3 py-2">
+                <div
+                  role="tablist"
+                  aria-label="协同侧栏页签"
+                  className="inline-flex items-center rounded-xl border border-ink-900/12 bg-paper-50 p-0.5"
+                >
+                  {(
+                    [
+                      { id: "notes", label: "笔记" },
+                      { id: "ai", label: "AI 助教" },
+                      { id: "flashcards", label: "闪卡" },
+                    ] as const
+                  ).map((tab) => (
                     <button
+                      key={tab.id}
                       type="button"
-                      aria-pressed={!notePreview}
-                      onClick={() => setNotePreview(false)}
-                      className={`rounded-md px-2 py-0.5 text-meta font-semibold transition ${
-                        !notePreview ? "bg-ink-900 text-paper-50" : "text-ink-500 hover:text-ink-800"
+                      role="tab"
+                      aria-selected={sidePaneTab === tab.id}
+                      data-testid={`reader-side-tab-${tab.id}`}
+                      onClick={() => setSidePaneTab(tab.id)}
+                      className={`rounded-lg px-2.5 py-1 text-meta font-semibold transition ${
+                        sidePaneTab === tab.id
+                          ? "bg-ink-900 text-paper-50 shadow-sm"
+                          : "text-ink-500 hover:text-ink-800"
                       }`}
                     >
-                      编辑
+                      {tab.label}
                     </button>
-                    <button
-                      type="button"
-                      aria-pressed={notePreview}
-                      onClick={() => setNotePreview(true)}
-                      className={`rounded-md px-2 py-0.5 text-meta font-semibold transition ${
-                        notePreview ? "bg-ink-900 text-paper-50" : "text-ink-500 hover:text-ink-800"
-                      }`}
-                    >
-                      预览
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleNewSideNote}
-                    className="rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
-                  >
-                    + 新笔记
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveSideNote()}
-                    disabled={noteSaving}
-                    className="rounded-lg bg-ink-900 px-2.5 py-1 text-meta font-semibold text-paper-50 hover:bg-ink-800 disabled:opacity-50"
-                  >
-                    {noteSaving ? "保存中…" : "保存"}
-                  </button>
+                  ))}
                 </div>
+                <button
+                  type="button"
+                  data-testid="reader-side-pane-close"
+                  onClick={() => setNotePaneOpen(false)}
+                  aria-label="收起协同侧栏"
+                  title="收起协同侧栏"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-ink-500 transition hover:bg-ink-900/[0.06] hover:text-ink-800"
+                >
+                  <XIcon className="h-4 w-4" />
+                </button>
               </div>
 
-              {courseNotes.length > 0 && (
-                <select
-                  value={activeNoteId ?? ""}
-                  onChange={(e) => handleSelectSideNote(e.target.value)}
-                  className="mb-2 rounded-lg border border-ink-900/12 bg-paper-50 px-2.5 py-1.5 text-xs text-ink-700"
-                >
-                  <option value="">— 新建笔记 —</option>
-                  {courseNotes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.title}
-                    </option>
-                  ))}
-                </select>
+              {sidePaneTab === "notes" && (
+                <div className="flex min-h-0 flex-1 flex-col p-3" data-testid="reader-side-notes">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 pb-2">
+                    <span className="text-xs font-bold text-ink-800">边读边记 · Markdown</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div
+                        role="group"
+                        aria-label="侧边笔记显示模式"
+                        className="flex items-center rounded-lg border border-ink-900/12 bg-paper-50 p-0.5"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={!notePreview}
+                          onClick={() => setNotePreview(false)}
+                          className={`rounded-md px-2 py-0.5 text-meta font-semibold transition ${
+                            !notePreview ? "bg-ink-900 text-paper-50" : "text-ink-500 hover:text-ink-800"
+                          }`}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={notePreview}
+                          onClick={() => setNotePreview(true)}
+                          className={`rounded-md px-2 py-0.5 text-meta font-semibold transition ${
+                            notePreview ? "bg-ink-900 text-paper-50" : "text-ink-500 hover:text-ink-800"
+                          }`}
+                        >
+                          预览
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleNewSideNote}
+                        className="rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
+                      >
+                        + 新笔记
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveSideNote()}
+                        disabled={noteSaving}
+                        className="rounded-lg bg-ink-900 px-2.5 py-1 text-meta font-semibold text-paper-50 hover:bg-ink-800 disabled:opacity-50"
+                      >
+                        {noteSaving ? "保存中…" : "保存"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {courseNotes.length > 0 && (
+                    <select
+                      value={activeNoteId ?? ""}
+                      onChange={(e) => handleSelectSideNote(e.target.value)}
+                      className="mb-2 rounded-lg border border-ink-900/12 bg-paper-50 px-2.5 py-1.5 text-xs text-ink-700"
+                    >
+                      <option value="">— 新建笔记 —</option>
+                      {courseNotes.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  <input
+                    type="text"
+                    value={noteTitle}
+                    onChange={(e) => setNoteTitle(e.target.value)}
+                    placeholder="笔记标题"
+                    className="mb-2 rounded-lg border border-ink-900/12 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-900"
+                  />
+
+                  {notePreview ? (
+                    <div
+                      data-nf-side-preview
+                      className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-ink-900/12 bg-paper-50 p-3"
+                    >
+                      {noteContent.trim() ? (
+                        <MarkdownBody markdown={noteContent} expanded />
+                      ) : (
+                        <p className="text-body leading-relaxed text-ink-400">
+                          还没有内容，切到「编辑」开始记录第 {pageNumber} 页的笔记…
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <textarea
+                      value={noteContent}
+                      onChange={(e) => {
+                        setNoteContent(e.target.value);
+                        if (noteStatus) setNoteStatus(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (
+                          (e.ctrlKey || e.metaKey) &&
+                          !e.shiftKey &&
+                          e.key.toLowerCase() === "s"
+                        ) {
+                          e.preventDefault();
+                          void handleSaveSideNote();
+                        }
+                      }}
+                      placeholder={`在此记录第 ${pageNumber} 页的推导、重点或疑问（支持 Markdown / $公式$，Ctrl+S 快速保存）…`}
+                      className="min-h-0 flex-1 resize-none rounded-xl border border-ink-900/12 bg-paper-50 p-3 text-xs leading-relaxed text-ink-800 focus:border-ocean-500/50 focus:outline-none"
+                    />
+                  )}
+
+                  <div className="mt-1.5 flex items-center justify-between text-meta text-ink-400">
+                    <span>{noteStatus ?? "Ctrl+S 快速保存"}</span>
+                    <span>当前第 {pageNumber} 页</span>
+                  </div>
+                </div>
               )}
 
-              <input
-                type="text"
-                value={noteTitle}
-                onChange={(e) => setNoteTitle(e.target.value)}
-                placeholder="笔记标题"
-                className="mb-2 rounded-lg border border-ink-900/12 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-900"
-              />
-
-              {notePreview ? (
+              {sidePaneTab === "ai" && (
                 <div
-                  data-nf-side-preview
-                  className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-ink-900/12 bg-paper-50 p-3"
+                  data-testid="reader-side-ai"
+                  className="min-h-0 flex-1 overflow-y-auto p-2"
                 >
-                  {noteContent.trim() ? (
-                    <MarkdownBody markdown={noteContent} expanded />
+                  <AiPanel
+                    courses={courses}
+                    selectedCourseId={document.courseId}
+                    platform={platform}
+                    refreshKey={aiRefreshKey}
+                    promptSeed={aiPromptSeed}
+                    onSaveAsNote={handleSideAiSaveNote}
+                    onSaveAsFlashcard={
+                      onSaveAsFlashcard || onCreateFlashcard ? handleSideAiSaveFlashcard : undefined
+                    }
+                    onSendToHarness={onSendToHarness}
+                  />
+                </div>
+              )}
+
+              {sidePaneTab === "flashcards" && (
+                <div
+                  data-testid="reader-side-flashcards"
+                  className="min-h-0 flex-1 overflow-y-auto p-3"
+                >
+                  {fcReviewOpen ? (
+                    <div className="space-y-3" data-testid="reader-side-review">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-ink-800">
+                          沉浸复习 · 第 {Math.min(fcReviewIndex + 1, fcReviewQueue.length)} /{" "}
+                          {fcReviewQueue.length} 张
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="reader-side-review-exit"
+                          onClick={() => {
+                            setFcReviewOpen(false);
+                            setFcReviewQueue([]);
+                            setFcReviewIndex(0);
+                            setFcReviewFlipped(false);
+                          }}
+                          className="rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-600 hover:bg-ink-900/[0.04]"
+                        >
+                          退出复习
+                        </button>
+                      </div>
+                      {fcReviewCard ? (
+                        <>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-ink-900/[0.07]">
+                            <div
+                              className="h-full rounded-full bg-ocean-600 transition-all"
+                              style={{
+                                width: `${Math.round(
+                                  (fcReviewIndex / Math.max(1, fcReviewQueue.length)) * 100,
+                                )}%`,
+                              }}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="reader-side-review-card"
+                            onClick={() => setFcReviewFlipped((flipped) => !flipped)}
+                            className="w-full rounded-2xl border border-ink-900/10 bg-paper-50/80 p-3 text-left transition hover:border-ink-900/20"
+                          >
+                            <p className="text-meta font-bold uppercase tracking-wider text-ink-400">
+                              正面 · 问题 {fcReviewFlipped ? "" : "（点击翻面）"}
+                            </p>
+                            <p className="mt-1.5 whitespace-pre-wrap break-words text-sm font-semibold leading-relaxed text-ink-900">
+                              {fcReviewCard.frontMd}
+                            </p>
+                            {fcReviewFlipped && (
+                              <div className="mt-3 border-t border-ink-900/10 pt-2.5">
+                                <p className="text-meta font-bold uppercase tracking-wider text-ink-400">
+                                  背面 · 答案
+                                </p>
+                                <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-ink-700">
+                                  {fcReviewCard.backMd}
+                                </p>
+                              </div>
+                            )}
+                          </button>
+                          {!fcReviewFlipped ? (
+                            <button
+                              type="button"
+                              data-testid="reader-side-review-flip"
+                              onClick={() => setFcReviewFlipped(true)}
+                              className="btn-primary w-full justify-center !py-2 text-xs"
+                            >
+                              显示答案
+                            </button>
+                          ) : (
+                            <div className="grid grid-cols-4 gap-1.5">
+                              {SIDE_REVIEW_RATINGS.map((item) => (
+                                <button
+                                  key={item.rating}
+                                  type="button"
+                                  data-testid={`reader-side-review-rate-${item.rating}`}
+                                  disabled={fcReviewBusy || !onReviewFlashcard}
+                                  onClick={() => void rateSideFlashcard(item.rating)}
+                                  className={`rounded-xl border px-1 py-2 text-meta font-semibold transition disabled:opacity-50 ${item.className}`}
+                                >
+                                  {item.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="rounded-2xl border border-ink-900/10 bg-paper-50 p-4 text-center">
+                          <p className="text-sm font-semibold text-ink-800">本轮复习完成</p>
+                          <p className="mt-1 text-meta text-ink-400">
+                            共复习 {fcReviewQueue.length} 张闪卡
+                          </p>
+                          <div className="mt-3 flex justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={startSideFlashcardReview}
+                              className="rounded-lg bg-ink-900 px-2.5 py-1 text-meta font-semibold text-paper-50 hover:bg-ink-800"
+                            >
+                              再来一轮
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFcReviewOpen(false);
+                                setFcReviewQueue([]);
+                                setFcReviewIndex(0);
+                                setFcReviewFlipped(false);
+                              }}
+                              className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
+                            >
+                              返回列表
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   ) : (
-                    <p className="text-body leading-relaxed text-ink-400">
-                      还没有内容，切到「编辑」开始记录第 {pageNumber} 页的笔记…
-                    </p>
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
+                        <span className="text-xs font-bold text-ink-800">
+                          本课闪卡（{courseFlashcards.length}）
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {onOpenHarness && (
+                            <button
+                              type="button"
+                              data-testid="reader-side-open-harness"
+                              onClick={onOpenHarness}
+                              className="rounded-lg border border-emerald-600/25 bg-emerald-500/10 px-2 py-1 text-meta font-semibold text-emerald-800 hover:bg-emerald-500/20"
+                            >
+                              Harness
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="reader-side-flashcard-new"
+                            onClick={() => {
+                              setFcFormOpen((open) => !open);
+                              setFcNotice(null);
+                            }}
+                            className="rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
+                          >
+                            {fcFormOpen ? "收起" : "+ 新建闪卡"}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="reader-side-flashcard-review"
+                            disabled={courseFlashcards.length === 0 || !onReviewFlashcard}
+                            onClick={startSideFlashcardReview}
+                            className="rounded-lg bg-ink-900 px-2.5 py-1 text-meta font-semibold text-paper-50 hover:bg-ink-800 disabled:opacity-40"
+                          >
+                            一键沉浸复习
+                          </button>
+                        </div>
+                      </div>
+
+                      {fcFormOpen && (
+                        <div className="mb-2 space-y-1.5 rounded-xl border border-ink-900/12 bg-paper-50/70 p-2.5">
+                          <input
+                            value={fcFront}
+                            onChange={(e) => {
+                              setFcFront(e.target.value);
+                              if (fcNotice) setFcNotice(null);
+                            }}
+                            placeholder="正面 · 问题"
+                            data-testid="reader-side-flashcard-front"
+                            className="w-full rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1.5 text-xs text-ink-800"
+                          />
+                          <textarea
+                            rows={3}
+                            value={fcBack}
+                            onChange={(e) => {
+                              setFcBack(e.target.value);
+                              if (fcNotice) setFcNotice(null);
+                            }}
+                            placeholder="背面 · 答案"
+                            data-testid="reader-side-flashcard-back"
+                            className="w-full resize-y rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1.5 text-xs leading-relaxed text-ink-800"
+                          />
+                          <p className="text-meta text-ink-400">
+                            保存时自动绑定原文来源 {docSourceLink}
+                          </p>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="min-w-0 flex-1 truncate text-meta text-ink-500">
+                              {fcNotice ?? ""}
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="reader-side-flashcard-save"
+                              disabled={fcSaving || !fcFront.trim() || !fcBack.trim()}
+                              onClick={() => void handleSaveQuickFlashcard()}
+                              className="rounded-lg bg-ink-900 px-2.5 py-1 text-meta font-semibold text-paper-50 hover:bg-ink-800 disabled:opacity-40"
+                            >
+                              {fcSaving ? "保存中…" : "保存闪卡"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {fcNotice && !fcFormOpen && (
+                        <p className="mb-2 text-meta text-ink-500" data-testid="reader-side-flashcard-notice">
+                          {fcNotice}
+                        </p>
+                      )}
+
+                      {courseFlashcards.length === 0 ? (
+                        <p className="py-4 text-center text-meta text-ink-400">
+                          当前课程还没有闪卡，点「+ 新建闪卡」直接绑定第 {pageNumber} 页。
+                        </p>
+                      ) : (
+                        <ul className="space-y-1.5" data-testid="reader-side-flashcard-list">
+                          {courseFlashcards.map((card) => (
+                            <li
+                              key={card.id}
+                              className="rounded-xl border border-ink-900/10 bg-paper-50 px-2.5 py-2"
+                            >
+                              <p className="line-clamp-2 text-xs font-semibold text-ink-800">
+                                {card.frontMd.replace(/\s+/g, " ")}
+                              </p>
+                              <p className="mt-0.5 line-clamp-2 text-meta text-ink-500">
+                                {card.backMd.replace(/\s+/g, " ")}
+                              </p>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
                   )}
                 </div>
-              ) : (
-                <textarea
-                  value={noteContent}
-                  onChange={(e) => {
-                    setNoteContent(e.target.value);
-                    if (noteStatus) setNoteStatus(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (
-                      (e.ctrlKey || e.metaKey) &&
-                      !e.shiftKey &&
-                      e.key.toLowerCase() === "s"
-                    ) {
-                      e.preventDefault();
-                      void handleSaveSideNote();
-                    }
-                  }}
-                  placeholder={`在此记录第 ${pageNumber} 页的推导、重点或疑问（支持 Markdown / $公式$，Ctrl+S 快速保存）…`}
-                  className="min-h-0 flex-1 resize-none rounded-xl border border-ink-900/12 bg-paper-50 p-3 text-xs leading-relaxed text-ink-800 focus:border-ocean-500/50 focus:outline-none"
-                />
               )}
-
-              <div className="mt-1.5 flex items-center justify-between text-meta text-ink-400">
-                <span>{noteStatus ?? "Ctrl+S 快速保存"}</span>
-                <span>当前第 {pageNumber} 页</span>
-              </div>
             </aside>
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

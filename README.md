@@ -94,12 +94,17 @@ npm run check:licenses
 
 ### 打包发布
 ```bash
-# 桌面端安装包（Windows MSI / NSIS 等）
+# 桌面端安装包（Windows MSI / NSIS）
 npx tauri build
 
-# 独立编译 MCP Server 可执行文件
-cargo build --manifest-path src-tauri/Cargo.toml --bin noteforge-mcp --release
+# 只出桌面端 exe（不生成安装包）
+npx tauri build --no-bundle
+
+# 独立编译 MCP Server 可执行文件（注意带上 custom-protocol 特性，否则会被 build.rs 拦下）
+cargo build --manifest-path src-tauri/Cargo.toml --bin noteforge-mcp --release --features tauri/custom-protocol
 ```
+
+> ⚠️ Windows 桌面端不要直接跑 `cargo build --release`：不经过 `tauri build` 时不会启用 `custom-protocol`，编出来的 exe 会去加载开发地址 `http://127.0.0.1:1420`，打开就是「127.0.0.1 拒绝连接」。`src-tauri/build.rs` 已加编译期防呆，遇到这种情况会直接报错并提示正确命令。
 
 #### Android APK 构建提示
 交叉编译 `libnoteforge_lib.so` 时请务必启用 `tauri/custom-protocol`（否则 APK 会尝试连接开发服务器 `127.0.0.1:1420`）：

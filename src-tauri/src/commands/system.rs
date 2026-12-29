@@ -98,6 +98,70 @@ pub fn open_external_url(url: String) -> AppResult<()> {
     updater::open_external_url(&url)
 }
 
+/// v1.3 Batch 3 学习 Web：桌面端打开独立 WebView 窗口（保留 WebView2 持久化 Cookie，
+/// 不受 iframe 的 X-Frame-Options / CSP 白屏限制）；Android 由原生 StudyWebActivity 接管。
+///
+/// 必须使用 `async fn`：在 Windows 上，同步 `#[tauri::command]` 运行在主 STA 线程，
+/// 直接调用 `WebviewWindowBuilder::build()` 会与 WebView2 消息泵死锁导致窗口卡死。
+#[tauri::command]
+pub async fn open_study_web_window(
+    app: tauri::AppHandle,
+    url: String,
+    title: String,
+) -> AppResult<()> {
+    let safe = updater::validate_external_url(&url)?;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, safe, title);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::{webview::NewWindowResponse, Manager, WebviewUrl, WebviewWindowBuilder};
+        let parsed: tauri::Url = safe
+            .parse()
+            .map_err(|err| AppError::Validation(format!("链接格式无效：{err}")))?;
+        let window_title = if title.trim().is_empty() {
+            "学习 Web · NoteForge".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        if let Some(window) = app.get_webview_window("study-web") {
+            let _ = window.set_title(&window_title);
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            window
+                .navigate(parsed)
+                .map_err(|err| AppError::Validation(format!("导航学习网页失败：{err}")))?;
+            return Ok(());
+        }
+        let mut builder = WebviewWindowBuilder::new(&app, "study-web", WebviewUrl::External(parsed))
+            .title(window_title)
+            .inner_size(1200.0, 800.0)
+            .min_inner_size(720.0, 520.0)
+            .on_new_window(|new_url, _features| {
+                // 允许云盘（夸克/百度/阿里）与网课的 target="_blank" / OAuth 弹窗正常打开
+                if matches!(new_url.scheme(), "http" | "https" | "about" | "blob") {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
+                }
+            });
+        // 独立 WebView2 数据目录：隔离浏览器进程与配置锁，防止重型网盘/视频页卡住主窗口
+        if let Ok(base) = app.path().app_data_dir() {
+            let profile_dir = base.join("study_web_profile");
+            if std::fs::create_dir_all(&profile_dir).is_ok() {
+                builder = builder.data_directory(profile_dir);
+            }
+        }
+        builder
+            .build()
+            .map_err(|err| AppError::Validation(format!("创建学习浏览器窗口失败：{err}")))?;
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub fn get_timetable(state: State<'_, AppState>) -> AppResult<Option<String>> {
     state.db.with_conn(|conn| {

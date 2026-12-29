@@ -34,7 +34,9 @@ android {
     compileSdk = 37
     namespace = "com.noteforge.zhishu"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "false"
+        // NoteForge 支持局域网直连同步（http://192.168.x.x:8765）、局域网 Ollama、
+        // 自建 HTTP WebDAV 以及校内 http:// 教务网，Release 包也需放行明文 HTTP。
+        manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = "com.noteforge.zhishu"
         minSdk = 24
         targetSdk = 37

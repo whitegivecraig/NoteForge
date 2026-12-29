@@ -7,6 +7,9 @@ import type {
   CreateFlashcardInput,
   DocumentItem,
   ExcerptItem,
+  Flashcard,
+  Note,
+  ReviewFlashcardInput,
 } from "../lib/api";
 import { errorMessage, formatRelativeTime } from "../lib/format";
 import {
@@ -150,6 +153,20 @@ interface DocumentPanelProps {
   onHarnessChanged?: () => void;
   /** 生词本独立成课：确保「单词本」课程存在，划词入库统一收在这里。 */
   onEnsureVocabCourse?: () => Promise<{ id: string } | null>;
+  /** 书内「协同侧栏」：AI 助教 / 闪卡所需的数据与回调，由 App 透传。 */
+  notes?: Note[];
+  flashcards?: Flashcard[];
+  aiRefreshKey?: number;
+  onSaveAsNote?: (courseId: string, title: string, contentMd: string) => Promise<boolean>;
+  onSaveAsFlashcard?: (courseId: string, frontMd: string, backMd: string) => Promise<boolean>;
+  onSendToHarness?: (payload: {
+    courseId: string | null;
+    title: string;
+    questionMd: string;
+    targetWorker?: string;
+  }) => Promise<boolean>;
+  onReviewFlashcard?: (input: ReviewFlashcardInput) => Promise<boolean>;
+  onOpenHarness?: () => void;
 }
 
 export function DocumentPanel({
@@ -177,6 +194,14 @@ export function DocumentPanel({
   onToast,
   onHarnessChanged,
   onEnsureVocabCourse,
+  notes,
+  flashcards,
+  aiRefreshKey,
+  onSaveAsNote,
+  onSaveAsFlashcard,
+  onSendToHarness,
+  onReviewFlashcard,
+  onOpenHarness,
 }: DocumentPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingOpenScratchRef = useRef(false);
@@ -265,6 +290,7 @@ export function DocumentPanel({
     void handleOpenDoc(doc, req.page ?? undefined);
   }, [readerRequest, documents]);
   const [formOpen, setFormOpen] = useState(false);
+  const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [courseId, setCourseId] = useState(selectedCourseId ?? courses[0]?.id ?? "");
   const [title, setTitle] = useState("");
   const [filePath, setFilePath] = useState("");
@@ -703,32 +729,60 @@ export function DocumentPanel({
           onToast={onToast}
           onHarnessChanged={onHarnessChanged}
           onEnsureVocabCourse={onEnsureVocabCourse}
+          courses={courses}
+          notes={notes}
+          flashcards={flashcards}
+          platform={platform}
+          aiRefreshKey={aiRefreshKey}
+          onCreateFlashcard={onCreateFlashcard}
+          onSaveAsNote={onSaveAsNote}
+          onSaveAsFlashcard={onSaveAsFlashcard}
+          onSendToHarness={onSendToHarness}
+          onReviewFlashcard={onReviewFlashcard}
+          onOpenHarness={onOpenHarness}
         />
       </Suspense>
     );
   }
 
   return (
-    <section className="card p-4 sm:p-5" aria-labelledby="documents-heading">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-amber-400/20 text-amber-700">
-            <BookOpenIcon className="h-4 w-4" />
-          </span>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 id="documents-heading" className="font-display text-lg font-bold leading-tight text-ink-900">
-                电子书、文档阅读与手写批注
-              </h2>
-              <span className="rounded-full bg-ink-900/[0.06] px-2 py-0.5 text-meta font-semibold text-ink-500">
-                {documents.length} 份
-              </span>
-            </div>
-            <p className="mt-0.5 text-xs text-ink-400">
-              支持导入 PDF / EPUB / Markdown / 图片，内置阅读器与手写演算画布
-            </p>
-          </div>
+    <section className="card p-4 sm:p-5" aria-label="电子书、文档阅读与手写批注">
+      <div className="flex flex-wrap items-center justify-between gap-2" data-testid="documents-header">
+        <div
+          role="tablist"
+          aria-label="阅读与摘录视图切换"
+          className="inline-flex items-center rounded-xl border border-ink-900/10 bg-paper-50 p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={docView === "shelf"}
+            data-testid="docs-subtab-shelf"
+            onClick={() => setDocView("shelf")}
+            className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-lg px-3 text-xs font-semibold transition ${
+              docView === "shelf"
+                ? "bg-ink-900 text-paper-50 shadow-sm"
+                : "text-ink-600 hover:text-ink-900"
+            }`}
+          >
+            书架（{documents.length}）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={docView === "excerpts"}
+            data-testid="docs-subtab-excerpts"
+            onClick={() => setDocView("excerpts")}
+            className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-lg px-3 text-xs font-semibold transition ${
+              docView === "excerpts"
+                ? "bg-ink-900 text-paper-50 shadow-sm"
+                : "text-ink-600 hover:text-ink-900"
+            }`}
+          >
+            摘录汇总{allExcerpts.length > 0 ? `（${allExcerpts.length}）` : ""}
+          </button>
         </div>
+
         <div className="flex flex-wrap items-center gap-1.5">
           <input
             ref={fileInputRef}
@@ -738,15 +792,56 @@ export function DocumentPanel({
             className="hidden"
           />
           {onImportFile && (
-            <button
-              type="button"
-              disabled={courses.length === 0 || importingFile}
-              onClick={() => void triggerImportPicker()}
-              className="btn-primary shrink-0 !px-3 !py-2 text-xs"
-            >
-              {importingFile ? <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> : <PlusIcon className="h-3.5 w-3.5" />}
-              导入电子书 / PDF
-            </button>
+            <div className="relative inline-flex">
+              <button
+                type="button"
+                data-testid="docs-import-btn"
+                disabled={courses.length === 0 || importingFile}
+                onClick={() => {
+                  setImportMenuOpen(false);
+                  void triggerImportPicker();
+                }}
+                className="btn-primary shrink-0 !min-h-[36px] !rounded-r-none !px-3 !py-1.5 text-xs"
+              >
+                {importingFile ? (
+                  <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PlusIcon className="h-3.5 w-3.5" />
+                )}
+                导入
+              </button>
+              <button
+                type="button"
+                data-testid="docs-import-more"
+                aria-label="更多导入方式"
+                aria-expanded={importMenuOpen}
+                disabled={courses.length === 0}
+                onClick={() => setImportMenuOpen((open) => !open)}
+                className="inline-flex h-9 shrink-0 items-center justify-center rounded-r-xl border-l border-paper-50/25 bg-ink-800 px-1.5 text-paper-50 transition hover:bg-ink-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <ChevronDownIcon className="h-3.5 w-3.5" />
+              </button>
+              {importMenuOpen && (
+                <div className="absolute right-0 top-[calc(100%+6px)] z-40 w-48 rounded-2xl border border-ink-900/12 bg-paper-50 p-1.5 shadow-lift">
+                  {platform !== "android" && platform !== "ios" ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImportMenuOpen(false);
+                        setFormOpen(true);
+                      }}
+                      className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.06]"
+                    >
+                      输入本地路径
+                    </button>
+                  ) : (
+                    <p className="px-2.5 py-2 text-meta text-ink-400">
+                      移动端请直接点「导入」选择文件
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
           )}
           {onCreateScratchpad && (
             <button
@@ -758,14 +853,6 @@ export function DocumentPanel({
               新建手写本
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setFormOpen((open) => !open)}
-            disabled={courses.length === 0}
-            className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-2 text-xs font-semibold text-ink-600 transition hover:bg-ink-900/[0.04] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {formOpen ? "收起" : "输入本地路径"}
-          </button>
         </div>
       </div>
 
@@ -881,50 +968,14 @@ export function DocumentPanel({
         </form>
       )}
 
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-b border-ink-900/10 pb-2.5">
-        <div
-          role="tablist"
-          aria-label="阅读与摘录视图切换"
-          className="inline-flex items-center rounded-xl border border-ink-900/10 bg-paper-50 p-0.5"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={docView === "shelf"}
-            data-testid="docs-subtab-shelf"
-            onClick={() => setDocView("shelf")}
-            className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-lg px-3 text-xs font-semibold transition ${
-              docView === "shelf"
-                ? "bg-ink-900 text-paper-50 shadow-sm"
-                : "text-ink-600 hover:text-ink-900"
-            }`}
-          >
-            书架（{documents.length}）
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={docView === "excerpts"}
-            data-testid="docs-subtab-excerpts"
-            onClick={() => setDocView("excerpts")}
-            className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-lg px-3 text-xs font-semibold transition ${
-              docView === "excerpts"
-                ? "bg-ink-900 text-paper-50 shadow-sm"
-                : "text-ink-600 hover:text-ink-900"
-            }`}
-          >
-            摘录汇总{allExcerpts.length > 0 ? `（${allExcerpts.length}）` : ""}
-          </button>
-        </div>
-        {docView === "excerpts" && (
-          <p className="text-meta text-ink-400">
-            点击任意摘录的「原文 P.N」即可直接跳到对应 PDF / 文档页码
-          </p>
-        )}
-      </div>
+      {docView === "excerpts" && (
+        <p className="mt-2 text-meta text-ink-400">
+          点击任意摘录的「原文 P.N」即可直接跳到对应 PDF / 文档页码
+        </p>
+      )}
 
       {docView === "excerpts" ? (
-        <div className="mt-4 space-y-3" data-testid="excerpts-page">
+        <div className="mt-3 space-y-3" data-testid="excerpts-page">
           <div className="flex flex-wrap items-center gap-2">
             <input
               type="search"
@@ -1069,16 +1120,8 @@ export function DocumentPanel({
                             转为笔记
                           </button>
                         )}
-                        {excerptConfirmId === exc.id && (
+                        {excerptConfirmId === exc.id ? (
                           <span className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={excerptDeletingId === exc.id}
-                              onClick={() => void handleDeleteExcerptItem(exc.id)}
-                              className="font-semibold text-red-600 hover:underline disabled:opacity-50"
-                            >
-                              {excerptDeletingId === exc.id ? "删除中…" : "确认删除"}
-                            </button>
                             <button
                               type="button"
                               disabled={excerptDeletingId === exc.id}
@@ -1087,22 +1130,29 @@ export function DocumentPanel({
                             >
                               取消
                             </button>
+                            <button
+                              type="button"
+                              aria-expanded={true}
+                              title="2 秒内再点一次直接删除"
+                              disabled={excerptDeletingId === exc.id}
+                              onClick={() => void handleDeleteExcerptItem(exc.id)}
+                              className="font-semibold text-red-600 hover:underline disabled:opacity-50"
+                            >
+                              {excerptDeletingId === exc.id ? "删除中…" : "确认删除"}
+                            </button>
                           </span>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-expanded={false}
+                            title="删除摘录"
+                            disabled={excerptDeletingId === exc.id}
+                            onClick={() => requestDeleteExcerpt(exc.id)}
+                            className="font-semibold text-ink-400 hover:text-red-600 disabled:opacity-50"
+                          >
+                            删除
+                          </button>
                         )}
-                        <button
-                          type="button"
-                          aria-expanded={excerptConfirmId === exc.id}
-                          title={excerptConfirmId === exc.id ? "2 秒内再点一次直接删除" : "删除摘录"}
-                          disabled={excerptDeletingId === exc.id}
-                          onClick={() => requestDeleteExcerpt(exc.id)}
-                          className={`font-semibold disabled:opacity-50 ${
-                            excerptConfirmId === exc.id
-                              ? "text-red-600"
-                              : "text-ink-400 hover:text-red-600"
-                          }`}
-                        >
-                          删除
-                        </button>
                       </div>
                     </div>
 
@@ -1127,7 +1177,7 @@ export function DocumentPanel({
           })()}
         </div>
       ) : (
-      <div className="mt-4">
+      <div className="mt-3">
         {loading ? (
           <div className="rounded-2xl border border-ink-900/10 bg-paper-50/50 px-4 py-8 text-center text-xs text-ink-400">
             正在加载资料…
@@ -1524,16 +1574,8 @@ export function DocumentPanel({
                           转为笔记
                         </button>
                       )}
-                      {excerptConfirmId === exc.id && (
+                      {excerptConfirmId === exc.id ? (
                         <span className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={excerptDeletingId === exc.id}
-                            onClick={() => void handleDeleteExcerptItem(exc.id)}
-                            className="font-semibold text-red-600 hover:underline disabled:opacity-50"
-                          >
-                            {excerptDeletingId === exc.id ? "删除中…" : "确认删除"}
-                          </button>
                           <button
                             type="button"
                             disabled={excerptDeletingId === exc.id}
@@ -1542,22 +1584,29 @@ export function DocumentPanel({
                           >
                             取消
                           </button>
+                          <button
+                            type="button"
+                            aria-expanded={true}
+                            title="2 秒内再点一次直接删除"
+                            disabled={excerptDeletingId === exc.id}
+                            onClick={() => void handleDeleteExcerptItem(exc.id)}
+                            className="font-semibold text-red-600 hover:underline disabled:opacity-50"
+                          >
+                            {excerptDeletingId === exc.id ? "删除中…" : "确认删除"}
+                          </button>
                         </span>
+                      ) : (
+                        <button
+                          type="button"
+                          aria-expanded={false}
+                          title="删除摘录"
+                          disabled={excerptDeletingId === exc.id}
+                          onClick={() => requestDeleteExcerpt(exc.id)}
+                          className="font-semibold text-ink-400 hover:text-red-600 disabled:opacity-50"
+                        >
+                          删除
+                        </button>
                       )}
-                      <button
-                        type="button"
-                        aria-expanded={excerptConfirmId === exc.id}
-                        title={excerptConfirmId === exc.id ? "2 秒内再点一次直接删除" : "删除摘录"}
-                        disabled={excerptDeletingId === exc.id}
-                        onClick={() => requestDeleteExcerpt(exc.id)}
-                        className={`font-semibold disabled:opacity-50 ${
-                          excerptConfirmId === exc.id
-                            ? "text-red-600"
-                            : "text-ink-400 hover:text-red-600"
-                        }`}
-                      >
-                        删除
-                      </button>
                       </div>
                     </div>
                     {exc.excerptType === "image_crop" && exc.imagePath && (

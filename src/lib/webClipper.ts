@@ -1,0 +1,374 @@
+/**
+ * v1.3 Batch 4「万物输入 · 网页一键剪藏」纯函数：
+ * 把抓取到的 HTML 清洗为干净 Markdown（保留标题 / 段落 / 列表 / 代码块 / 引用 / 链接），
+ * 并判断正文是否以英文为主。不依赖 React / Tauri，便于 qa/pure.mjs 直接用 Node 运行。
+ */
+
+export interface ClippedWebPage {
+  title: string;
+  markdown: string;
+  isMostlyEnglish: boolean;
+}
+
+const REMOVE_BLOCK_TAGS = ["script", "style", "noscript", "nav", "footer", "aside", "svg", "iframe", "form", "template"];
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  mdash: "—",
+  ndash: "–",
+  hellip: "…",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  laquo: "«",
+  raquo: "»",
+  ldquo: "“",
+  rdquo: "”",
+  lsquo: "‘",
+  rsquo: "’",
+  middot: "·",
+  bull: "•",
+};
+
+export function decodeHtmlEntities(raw: string): string {
+  return String(raw ?? "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_match, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_match, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&([a-zA-Z]+);/g, (match, name: string) => {
+      const value = NAMED_ENTITIES[name.toLowerCase()];
+      return value !== undefined ? value : match;
+    });
+}
+
+function stripTags(raw: string): string {
+  return decodeHtmlEntities(String(raw ?? "").replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripBoilerplate(html: string): string {
+  let text = String(html ?? "");
+  text = text.replace(/<!--[\s\S]*?-->/g, " ");
+  text = text.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, " ");
+  for (const tag of REMOVE_BLOCK_TAGS) {
+    const paired = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, "gi");
+    text = text.replace(paired, " ");
+  }
+  // 未闭合的 script/style 也一并去掉，避免脚本内容混入正文。
+  text = text.replace(/<(script|style)\b[^>]*>[\s\S]*$/gi, " ");
+  return text;
+}
+
+function extractTitle(cleanedHtml: string, sourceUrl: string): string {
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(cleanedHtml);
+  if (titleMatch) {
+    const title = stripTags(titleMatch[1]);
+    if (title) return title.slice(0, 120);
+  }
+  const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i.exec(cleanedHtml);
+  if (h1Match) {
+    const title = stripTags(h1Match[1]);
+    if (title) return title.slice(0, 120);
+  }
+  try {
+    const host = new URL(sourceUrl).hostname.replace(/^www\./i, "");
+    if (host) return host;
+  } catch {
+    // ignore invalid source url
+  }
+  return "网页剪藏";
+}
+
+function pickContentHtml(cleanedHtml: string): string {
+  const candidates: string[] = [];
+  for (const tag of ["article", "main"]) {
+    const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}\\s*>`, "gi");
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(cleanedHtml)) !== null) {
+      const inner = match[1];
+      if (stripTags(inner).length > 0) candidates.push(inner);
+    }
+  }
+  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/i.exec(cleanedHtml);
+  const body = bodyMatch ? bodyMatch[1] : "";
+  if (candidates.length > 0) {
+    // 多个 article 时取文字最多的一个（通常是正文主体）。
+    candidates.sort((a, b) => stripTags(b).length - stripTags(a).length);
+    const best = candidates[0];
+    if (body && stripTags(body).length > stripTags(best).length * 3 && stripTags(best).length < 200) {
+      return body;
+    }
+    return best;
+  }
+  return body || cleanedHtml;
+}
+
+function extractPlaceholders(html: string): { html: string; placeholders: string[] } {
+  const placeholders: string[] = [];
+  const put = (markdown: string): string => {
+    const token = `\u0001NFPH${placeholders.length}\u0002`;
+    placeholders.push(markdown);
+    return token;
+  };
+  let text = html;
+
+  // 代码块 <pre>
+  text = text.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre\s*>/gi, (_match, inner: string) => {
+    const code = decodeHtmlEntities(
+      String(inner)
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<[^>]*>/g, ""),
+    )
+      .replace(/\r\n?/g, "\n")
+      .replace(/^\n+|\n+$/g, "");
+    return `\n\n${put(`\`\`\`\n${code}\n\`\`\``)}\n\n`;
+  });
+
+  // 行内代码 <code>
+  text = text.replace(/<code\b[^>]*>([\s\S]*?)<\/code\s*>/gi, (_match, inner: string) => {
+    const code = decodeHtmlEntities(String(inner).replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+    if (!code) return " ";
+    return put(`\`${code}\``);
+  });
+
+  // 链接 <a href="...">text</a>
+  text = text.replace(
+    /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a\s*>/gi,
+    (_match, href: string, inner: string) => {
+      const label = stripTags(inner);
+      const safeHref = decodeHtmlEntities(href).trim();
+      if (!label) return " ";
+      if (!/^https?:\/\//i.test(safeHref)) return label;
+      return put(`[${label.replace(/\[|\]/g, "")}](${safeHref})`);
+    },
+  );
+
+  return { html: text, placeholders };
+}
+
+function htmlFragmentToMarkdown(html: string): string {
+  const { html: withPlaceholders, placeholders } = extractPlaceholders(html);
+  const tokens = withPlaceholders.match(/<\/?[a-zA-Z][^>]*>|[^<]+/g) ?? [];
+  let out = "";
+  let quoteDepth = 0;
+  let linkHref: string | null = null;
+  let linkText = "";
+  const listStack: Array<{ ordered: boolean; index: number }> = [];
+
+  const ensureBlankLine = () => {
+    if (!out) return;
+    if (!/\n\n$/.test(out)) {
+      out = `${out.replace(/[ \t]+$/, "")}\n\n`;
+    }
+  };
+  const newline = () => {
+    if (!out.endsWith("\n")) out += "\n";
+  };
+  const appendText = (raw: string) => {
+    let text = decodeHtmlEntities(raw).replace(/[\t\r\n]+/g, " ").replace(/[ ]{2,}/g, " ");
+    if (!text.trim() && /^\s+$/.test(text)) {
+      if (out && !/[\s\n]$/.test(out)) text = " ";
+      else return;
+    }
+    if (quoteDepth > 0) {
+      text = text
+        .split("\n")
+        .map((line, index) => (index === 0 ? line : `> ${line}`))
+        .join("\n");
+    }
+    out += text;
+  };
+
+  for (const token of tokens) {
+    if (!token.startsWith("<")) {
+      if (linkHref !== null) {
+        linkText += decodeHtmlEntities(token).replace(/\s+/g, " ");
+      } else {
+        appendText(token);
+      }
+      continue;
+    }
+    const closing = /^<\//.test(token);
+    const selfClosing = /\/>\s*$/.test(token);
+    const nameMatch = /^<\/?\s*([a-zA-Z0-9]+)/.exec(token);
+    const tag = (nameMatch?.[1] ?? "").toLowerCase();
+    if (!tag) continue;
+    const attrHref = /\bhref\s*=\s*["']([^"']+)["']/i.exec(token)?.[1] ?? null;
+
+    if (tag === "a") {
+      if (!closing) {
+        linkHref = attrHref ? decodeHtmlEntities(attrHref).trim() : null;
+        linkText = "";
+      } else {
+        const label = linkText.trim();
+        if (linkHref && label && /^https?:\/\//i.test(linkHref)) {
+          appendText(`[${label.replace(/\[|\]/g, "")}](${linkHref})`);
+        } else if (label) {
+          appendText(label);
+        }
+        linkHref = null;
+        linkText = "";
+      }
+      continue;
+    }
+    if (linkHref !== null) continue;
+
+    if (/^h[1-4]$/.test(tag)) {
+      if (!closing) {
+        ensureBlankLine();
+        const level = Number(tag[1]);
+        out += `${"#".repeat(level)} `;
+      } else {
+        out = `${out.replace(/[ \t]+$/, "")}\n\n`;
+      }
+      continue;
+    }
+    if (tag === "p" || tag === "div" || tag === "section" || tag === "article" || tag === "header" || tag === "figure") {
+      if (!closing) ensureBlankLine();
+      else ensureBlankLine();
+      continue;
+    }
+    if (tag === "br") {
+      newline();
+      continue;
+    }
+    if (tag === "hr") {
+      ensureBlankLine();
+      out += "---\n\n";
+      continue;
+    }
+    if (tag === "blockquote") {
+      if (!closing) {
+        ensureBlankLine();
+        quoteDepth += 1;
+        out += "> ";
+      } else {
+        quoteDepth = Math.max(0, quoteDepth - 1);
+        ensureBlankLine();
+      }
+      continue;
+    }
+    if (tag === "ul" || tag === "ol") {
+      if (!closing) {
+        ensureBlankLine();
+        listStack.push({ ordered: tag === "ol", index: 0 });
+      } else {
+        listStack.pop();
+        ensureBlankLine();
+      }
+      continue;
+    }
+    if (tag === "li") {
+      if (!closing) {
+        newline();
+        const list = listStack[listStack.length - 1];
+        if (list) {
+          if (list.ordered) {
+            list.index += 1;
+            out += `${list.index}. `;
+          } else {
+            out += "- ";
+          }
+        } else {
+          out += "- ";
+        }
+      } else {
+        newline();
+      }
+      continue;
+    }
+    if (tag === "strong" || tag === "b") {
+      out += closing ? "**" : "**";
+      continue;
+    }
+    if (tag === "em" || tag === "i") {
+      out += closing ? "*" : "*";
+      continue;
+    }
+    if (tag === "del" || tag === "s") {
+      out += closing ? "~~" : "~~";
+      continue;
+    }
+    if (tag === "img") {
+      const alt = /\balt\s*=\s*["']([^"']*)["']/i.exec(token)?.[1] ?? "";
+      const src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(token)?.[1] ?? "";
+      if (src && /^https?:\/\//i.test(src)) {
+        appendText(`![${decodeHtmlEntities(alt)}](${src})`);
+      }
+      continue;
+    }
+    if (tag === "tr") {
+      if (!closing) newline();
+      else newline();
+      continue;
+    }
+    if (tag === "td" || tag === "th") {
+      out += " | ";
+      continue;
+    }
+    if (selfClosing) continue;
+  }
+
+  let markdown = out;
+  markdown = markdown.replace(/\u0001NFPH(\d+)\u0002/g, (_match, index: string) => placeholders[Number(index)] ?? "");
+  markdown = markdown
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/ {2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^\s+|\s+$/g, "");
+  return markdown;
+}
+
+function detectMostlyEnglish(markdown: string): boolean {
+  const plain = markdown
+    .replace(/^>.*$/gm, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!?\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/https?:\/\/\S+/g, " ");
+  const letters = (plain.match(/[A-Za-z]/g) ?? []).length;
+  const cjk = (plain.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
+  return letters >= 10 && letters > cjk * 2;
+}
+
+/**
+ * 从任意网页 HTML 提取干净 Markdown：
+ * - 清除 script / style / nav / footer / aside 与 HTML 注释；
+ * - 保留标题（h1–h4）、段落、列表、代码块、引用与链接；
+ * - 末尾附 `> 原文链接：<sourceUrl>`；
+ * - 返回标题、Markdown 与是否英文为主。
+ */
+export function extractReadableMarkdownFromHtml(html: string, sourceUrl: string): ClippedWebPage {
+  const source = String(sourceUrl ?? "").trim();
+  const cleaned = stripBoilerplate(String(html ?? ""));
+  const title = extractTitle(cleaned, source);
+  const contentHtml = pickContentHtml(cleaned);
+  let body = htmlFragmentToMarkdown(contentHtml);
+
+  if (!body) {
+    body = stripTags(contentHtml);
+  }
+  if (body && !/^#\s/.test(body)) {
+    body = `# ${title}\n\n${body}`;
+  }
+  const linkLine = `> 原文链接：${source}`;
+  const markdown = body ? `${body}\n\n${linkLine}` : linkLine;
+
+  return {
+    title,
+    markdown,
+    isMostlyEnglish: detectMostlyEnglish(body),
+  };
+}

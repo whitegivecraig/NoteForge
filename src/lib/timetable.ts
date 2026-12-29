@@ -800,6 +800,9 @@ function parseHtmlTableGrid(tableHtml: string): Array<Array<HtmlTableCell | null
     const cellRe = /<(t[dh])\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi;
     let cm: RegExpExecArray | null;
     while ((cm = cellRe.exec(rowHtml))) {
+      // 跳过被上方 rowspan 占用的列，否则「时间(上午/下午/晚上)」跨行分组后，
+      // 从第二行起才出现的课程格会整体左移一列（星期二 → 星期一、星期日 → 星期六）。
+      while (grid[r][c]) c += 1;
       const attrs = cm[2] ?? "";
       const inner = cm[3] ?? "";
       const rowSpanRaw = /(?:^|\s)rowspan\s*=\s*["']?(\d+)/i.exec(attrs);
@@ -887,7 +890,10 @@ function cutMatch(source: string, match: RegExpExecArray): string {
 
 function looksLikeRoomToken(token: string): boolean {
   const t = token.replace(/^[@＠]/, "").trim();
-  if (!t || !/\d/.test(t)) return false;
+  if (!t) return false;
+  // 纯中文地点名（无数字），如「体育馆」「图书馆」「大礼堂」「实验楼」。
+  if (/^[\u4e00-\u9fa5]{2,12}(?:馆|楼|室|场|厅|堂|中心|校区|基地|操场)$/.test(t)) return true;
+  if (!/\d/.test(t)) return false;
   if (/(周|节|老师|教师|教授|讲师|助教)/.test(t)) return false;
   if (/^\d{1,2}[:：]\d{2}/.test(t)) return false;
   if (/^\d{1,2}$/.test(t)) return false;
@@ -941,9 +947,14 @@ function splitCellBlocks(text: string): string[] {
     let cur: string[] = [];
     let curHasName = false;
     let curHasDetail = false;
-    for (const line of lines) {
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+      const line = lines[lineIndex];
       const head = firstToken(stripFieldLabels(line));
-      const startsNew = cur.length > 0 && isCourseNameStartToken(head) && (curHasName || curHasDetail);
+      const nextLine = lines[lineIndex + 1] ?? "";
+      // 新课程名后通常紧跟周次/节次等含数字的详情行；纯中文地点（如「体育馆」）不应被拆成新课程。
+      const nextLooksDetail = nextLine.length > 0 && (/\d/.test(nextLine) || /(周|节)/.test(nextLine));
+      const startsNew =
+        cur.length > 0 && isCourseNameStartToken(head) && (curHasName || curHasDetail) && nextLooksDetail;
       if (startsNew) {
         blocks.push(cur.join("\n"));
         cur = [];
@@ -970,7 +981,7 @@ interface CourseBlockContext {
 
 let htmlSlotSeq = 0;
 
-function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot | null {
+function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot[] {
   let text = block
     .replace(/\u3000/g, " ")
     .replace(/\r/g, " ")
@@ -978,62 +989,64 @@ function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot
     .replace(/[（]/g, "(")
     .replace(/[）]/g, ")")
     .trim();
-  if (!text) return null;
+  if (!text) return [];
+
+  // 先抓带字段标签的教师 / 地点（兼容「3-17周[教师:何晓亮,地点:仙桃数据谷C205]」这种紧贴写法）
+  let location = "";
+  let teacher = "";
+  const teacherLabeled = /(?:任课教师|教师|老师|teacher)\s*[:：]\s*([^\s,，;；|｜、\]\)】｝}]+)/i.exec(text);
+  if (teacherLabeled) {
+    teacher = teacherLabeled[1].trim();
+    text = cutMatch(text, teacherLabeled);
+  }
+  const locationLabeled = /(?:上课地点|教室|地点|room|location)\s*[:：]\s*([^\s,，;；|｜、\]\)】｝}]+)/i.exec(text);
+  if (locationLabeled) {
+    location = locationLabeled[1].trim();
+    text = cutMatch(text, locationLabeled);
+  }
 
   // 字段前缀（教室：/教师：/周次：…）去掉标签，保留其后的值
   text = stripFieldLabels(text);
+  // 括号类字符统一当作分隔符（兼容 ｛3-17周[...]｝ / 【...】 等写法）
+  text = text.replace(/[｛｝［］【】\[\]]/g, " ");
 
-  let weekType: WeekType = "all";
-  let startWeek = 1;
-  let endWeek = ctx.totalWeeks;
-  let weekFound = false;
-
-  const applyWeekType = (raw: string) => {
-    if (/单|odd/i.test(raw)) weekType = "odd";
-    else if (/双|even/i.test(raw)) weekType = "even";
+  const toWeekType = (raw?: string | null): WeekType => {
+    if (!raw) return "all";
+    if (/单|odd/i.test(raw)) return "odd";
+    if (/双|even/i.test(raw)) return "even";
+    return "all";
   };
 
-  const rangeMatch =
-    /(?<![\d\-－A-Za-z])(\d{1,2})[ \t]*[-–—~～至到][ \t]*(\d{1,2})[ \t]*周[ \t]*(?:\([ \t]*(单|双|单周|双周|odd|even)[ \t]*周?[ \t]*\))?/i.exec(text);
-  if (rangeMatch) {
-    startWeek = Number(rangeMatch[1]);
-    endWeek = Number(rangeMatch[2]);
-    weekFound = true;
-    if (rangeMatch[3]) applyWeekType(rangeMatch[3]);
-    text = cutMatch(text, rangeMatch);
-  } else {
-    const listMatch =
-      /(?<![\d\-－A-Za-z])((?:\d{1,2}[ \t]*[-–—~～至][ \t]*\d{1,2}|\d{1,2})(?:[ \t]*[,，、][ \t]*(?:\d{1,2}[ \t]*[-–—~～至][ \t]*\d{1,2}|\d{1,2}))+)[ \t]*周/.exec(text);
-    if (listMatch) {
-      const nums: number[] = [];
-      for (const part of listMatch[1].split(/[,，、]/)) {
-        const r = /^(\d{1,2})[ \t]*[-–—~～至][ \t]*(\d{1,2})$/.exec(part.trim());
-        if (r) nums.push(Number(r[1]), Number(r[2]));
-        else if (/^\d+$/.test(part.trim())) nums.push(Number(part.trim()));
-      }
-      if (nums.length > 0) {
-        startWeek = Math.min(...nums);
-        endWeek = Math.max(...nums);
-        weekFound = true;
-        text = cutMatch(text, listMatch);
-      }
-    } else {
-      const singleMatch =
-        /(?<![\d\-－A-Za-z])第?[ \t]*(\d{1,2})[ \t]*周[ \t]*(?:\([ \t]*(单|双)[ \t]*周?[ \t]*\))?/.exec(text);
-      if (singleMatch) {
-        startWeek = Number(singleMatch[1]);
-        endWeek = startWeek;
-        weekFound = true;
-        if (singleMatch[2]) applyWeekType(singleMatch[2]);
-        text = cutMatch(text, singleMatch);
-      }
+  // 支持连续多段周次，如「4-5、7-9、11-13周」→ 拆成三段各自生成时段（不能连成 4-13 周）
+  const ranges: Array<{ start: number; end: number; type: WeekType }> = [];
+  const yearPart = "\\d{1,2}(?:\\s*[-–—~～至到]\\s*\\d{1,2})?";
+  const modPart = "\\(\\s*(?:单|双|单周|双周|odd|even)\\s*周?\\s*\\)";
+  const weekRe = new RegExp(
+    `(?<![\\d\\-－A-Za-z])第?\\s*(${yearPart}(?:\\s*${modPart})?(?:\\s*周?\\s*[,，、]\\s*${yearPart}(?:\\s*${modPart})?)*)\\s*周\\s*(?:\\(\\s*(单|双|单周|双周|odd|even)\\s*周?\\s*\\)|(单周|双周))?`,
+    "i",
+  );
+  const weekMatch = weekRe.exec(text);
+  if (weekMatch) {
+    const globalMod = weekMatch[2] ?? weekMatch[3] ?? null;
+    for (const rawPart of weekMatch[1].split(/[,，、]/)) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const modMatch = /\(\s*(单|双|单周|双周|odd|even)\s*周?\s*\)/i.exec(part) ?? /(单周|双周)/.exec(part);
+      const numMatch = /(\d{1,2})(?:\s*[-–—~～至到]\s*(\d{1,2}))?/.exec(part);
+      if (!numMatch) continue;
+      const a = Number(numMatch[1]);
+      const b = Number(numMatch[2] ?? numMatch[1]);
+      if (!(a >= 1 && b >= 1)) continue;
+      ranges.push({ start: Math.min(a, b), end: Math.max(a, b), type: toWeekType(modMatch?.[1] ?? globalMod) });
     }
+    if (ranges.length > 0) text = cutMatch(text, weekMatch);
   }
 
-  if (weekType === "all") {
+  let looseWeekType: WeekType = "all";
+  if (ranges.length === 0) {
     const loose = /(单周|双周|\(单\)|\(双\))/.exec(text);
     if (loose) {
-      applyWeekType(loose[1]);
+      looseWeekType = toWeekType(loose[1]);
       text = cutMatch(text, loose);
     }
   }
@@ -1070,20 +1083,19 @@ function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot
 
   const tokens = text.split(/[\s,，;；\/|｜]+/).map((t) => t.trim()).filter(Boolean);
   const nameTokens: string[] = [];
-  let location = "";
-  let teacher = "";
   for (const token of tokens) {
-    const cleaned = token.replace(/^[·•、:：()\[\]【】{}]+/, "").replace(/[·•、:：()\[\]【】{}]+$/, "").trim();
+    const cleaned = token
+      .replace(/^[·•、:：()\[\]【】{}｛｝［］<>《》]+/, "")
+      .replace(/[·•、:：()\[\]【】{}｛｝［］<>《》]+$/, "")
+      .trim();
     if (!cleaned) continue;
     if (/^[·\-—\s{}[\]()|｜,，;；:：]+$/.test(cleaned)) continue;
     if (/^[第共节次周]{1,2}$/.test(cleaned)) continue;
     if (/^(周|星期|礼拜)[一二三四五六日天]$/.test(cleaned)) continue;
     if (/(周|节)$/.test(cleaned) && /\d/.test(cleaned)) continue;
-    if (/(老师|教师|教授|副教授|讲师|助教)$/.test(cleaned) && cleaned.length <= 8) {
-      if (!teacher) {
-        teacher = cleaned;
-        continue;
-      }
+    if (!teacher && /(老师|教师|教授|副教授|讲师|助教)$/.test(cleaned) && cleaned.length <= 8) {
+      teacher = cleaned;
+      continue;
     }
     if (!location && looksLikeRoomToken(cleaned)) {
       location = cleaned.replace(/^[@＠]/, "");
@@ -1099,32 +1111,37 @@ function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot
     else courseName += ` ${t}`;
   }
   courseName = courseName.replace(/\s+/g, " ").trim();
-  if (!courseName || courseName.length > 40) return null;
+  if (!courseName || courseName.length > 40) return [];
 
-  if (!ctx.fromTable && !(weekFound || periodFromText || weekdayFromText || location || teacher)) return null;
+  const weekFound = ranges.length > 0;
+  if (!ctx.fromTable && !(weekFound || periodFromText || weekdayFromText || location || teacher)) return [];
 
   const maxPeriod = Math.max(1, ctx.periods.length);
   const sp = Math.min(maxPeriod, Math.max(1, Math.floor(Number(startPeriod ?? 1) || 1)));
   const ep = Math.min(maxPeriod, Math.max(sp, Math.floor(Number(endPeriod ?? sp) || sp)));
-  const sw = Math.min(ctx.totalWeeks, Math.max(1, Math.floor(Number(startWeek) || 1)));
-  const ew = Math.min(ctx.totalWeeks, Math.max(sw, Math.floor(Number(endWeek) || ctx.totalWeeks)));
   const wd = Math.min(7, Math.max(1, Math.floor(Number(weekday ?? 1) || 1))) as 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
-  htmlSlotSeq += 1;
-  return {
-    id: `html-${Date.now()}-${htmlSlotSeq}`,
-    courseName,
-    courseId: null,
-    weekday: wd,
-    startPeriod: sp,
-    endPeriod: ep,
-    startWeek: sw,
-    endWeek: ew,
-    weekType,
-    location,
-    teacher,
-    color: pickSlotColor(courseName),
-  };
+  const finalRanges = ranges.length > 0 ? ranges : [{ start: 1, end: ctx.totalWeeks, type: looseWeekType }];
+  const now = Date.now();
+  return finalRanges.map((rg) => {
+    const sw = Math.min(ctx.totalWeeks, Math.max(1, Math.floor(Number(rg.start) || 1)));
+    const ew = Math.min(ctx.totalWeeks, Math.max(sw, Math.floor(Number(rg.end) || ctx.totalWeeks)));
+    htmlSlotSeq += 1;
+    return {
+      id: `html-${now}-${htmlSlotSeq}`,
+      courseName,
+      courseId: null,
+      weekday: wd,
+      startPeriod: sp,
+      endPeriod: ep,
+      startWeek: sw,
+      endWeek: ew,
+      weekType: rg.type,
+      location,
+      teacher,
+      color: pickSlotColor(courseName),
+    };
+  });
 }
 
 function dedupeSlots(slots: TimetableSlot[]): TimetableSlot[] {
@@ -1165,14 +1182,21 @@ function parseTimetableTables(html: string, periods: PeriodTime[], totalWeeks: n
     if (headerRow < 0 || colWeekday.size === 0) continue;
 
     const firstWeekdayCol = Math.min(...Array.from(colWeekday.keys()));
-    const labelCol = firstWeekdayCol > 0 ? 0 : -1;
+    // 「节次」列紧邻星期列左侧；有些系统还会在更左侧放「上午/下午/晚上」分组列（跨 4 行合并）
+    const labelCols = Array.from(new Set([firstWeekdayCol - 1, 0])).filter((c) => c >= 0);
 
     const rowPeriods: Array<{ start: number; end: number } | null> = new Array(grid.length).fill(null);
     let seq = 0;
     for (let r = headerRow + 1; r < grid.length; r += 1) {
       const row = grid[r] ?? [];
-      const labelCell = labelCol >= 0 ? row[labelCol] : null;
-      const parsed = labelCell && labelCell.row === r ? parsePeriodLabel(labelCell.text, periods) : null;
+      let parsed: { start: number; end: number } | null = null;
+      for (const lc of labelCols) {
+        const labelCell = row[lc];
+        if (labelCell && labelCell.row === r && labelCell.col === lc) {
+          parsed = parsePeriodLabel(labelCell.text, periods);
+          if (parsed) break;
+        }
+      }
       if (parsed) {
         rowPeriods[r] = parsed;
         seq = parsed.end;
@@ -1198,7 +1222,7 @@ function parseTimetableTables(html: string, periods: PeriodTime[], totalWeeks: n
           if (lastP) endPeriod = Math.max(startPeriod, lastP.end);
         }
         for (const block of splitCellBlocks(cell.text)) {
-          const slot = parseCourseBlock(block, {
+          const parsedSlots = parseCourseBlock(block, {
             weekday,
             startPeriod,
             endPeriod,
@@ -1206,7 +1230,7 @@ function parseTimetableTables(html: string, periods: PeriodTime[], totalWeeks: n
             totalWeeks,
             fromTable: true,
           });
-          if (slot) out.push(slot);
+          for (const slot of parsedSlots) out.push(slot);
         }
       }
     }
@@ -1222,8 +1246,7 @@ function parseTimetableFromText(text: string, periods: PeriodTime[], totalWeeks:
     const lines = block.split(/\n+/).filter(Boolean);
     const candidates = lines.length > 6 ? lines : [block];
     for (const candidate of candidates) {
-      const slot = parseCourseBlock(candidate, { periods, totalWeeks, fromTable: false });
-      if (slot) out.push(slot);
+      out.push(...parseCourseBlock(candidate, { periods, totalWeeks, fromTable: false }));
     }
   }
   // 每行一条完整记录（如「周一 第1-2节 高等数学 1-16周 教一-203 张老师」逐行罗列）时，按行解析往往比按块更准
@@ -1232,8 +1255,7 @@ function parseTimetableFromText(text: string, periods: PeriodTime[], totalWeeks:
     const perLine: TimetableSlot[] = [];
     for (const line of lines) {
       for (const part of splitInlineCourses(line)) {
-        const slot = parseCourseBlock(part, { periods, totalWeeks, fromTable: false });
-        if (slot) perLine.push(slot);
+        for (const slot of parseCourseBlock(part, { periods, totalWeeks, fromTable: false })) perLine.push(slot);
       }
     }
     if (perLine.length > out.length) return perLine;

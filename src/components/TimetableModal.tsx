@@ -43,9 +43,8 @@ type ModalMode = TimetableModalMode;
 /** 与 normalizeTimetableConfig 的默认作息下限保持一致：至少保留 6 节课。 */
 const MIN_PERIODS = 6;
 
-/** 「浏览器打开登录并提取」用的页面提取脚本：复制课表表格（或整页文字）到剪贴板。 */
-const PAGE_EXTRACT_SNIPPET =
-  "javascript:(function(){var t=[];document.querySelectorAll('table').forEach(function(x){t.push(x.outerHTML)});var s=t.length?t.join('\\n'):document.body.innerText;function done(){alert('课表内容已复制，粘贴到 NoteForge 的「网页导入」文本框即可')}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(done,function(){prompt('请手动复制以下内容',s)})}else{prompt('请手动复制以下内容',s)}})()";
+/** 「浏览器打开登录并提取」用的页面提取脚本：只取可见课表表格（跳过系统通知弹窗/隐藏模板），复制到剪贴板。 */
+const PAGE_EXTRACT_SNIPPET = `javascript:(function(){function vis(el){var r=el.getBoundingClientRect(),cs=getComputedStyle(el);return r.width>1&&r.height>1&&cs.display!=='none'&&cs.visibility!=='hidden';}function score(t){if(!vis(t))return -1;if(t.closest&&t.closest('.ui-dialog,.ui-widget,[role="dialog"]'))return -1;var cls=typeof t.className==='string'?t.className:'';if(/ui_(border|dialog|title)/.test(cls))return -1;var txt=(t.innerText||'').replace(/\\s+/g,'');var s=0;if(/星期[一二三四五六日天]|周[一二三四五六日天]/.test(txt))s+=2;if(/第?[一二三四五六七八九十\\d]+大?节/.test(txt))s+=1;if(/周/.test(txt)&&/(节|课|教室|老师|教师)/.test(txt))s+=1;if(/dgListWs|kbtable|kb|kcb|schedule|timetable|course/i.test(t.id||''))s+=3;return s;}var tables=[].slice.call(document.querySelectorAll('table'));var picked=tables.map(function(t){return [t,score(t)];}).filter(function(p){return p[1]>=2;}).sort(function(a,b){return b[1]-a[1];}).slice(0,3).map(function(p){return p[0];});var s=picked.length?picked.map(function(t){return t.outerHTML;}).join('\\n'):document.body.innerText;function done(){alert('已复制 '+s.length+' 字符，去 NoteForge 的「网页导入」文本框粘贴即可');}if(typeof copy==='function'){copy(s);done();return;}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(done,function(){prompt('请手动复制以下内容',s)});}else{var ta=document.createElement('textarea');ta.value=s;ta.style.cssText='position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:2147483647';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');done();}catch(e){prompt('请手动复制以下内容',s);}setTimeout(function(){ta.remove();},800);}})()`;
 
 export function TimetableModal({
   config,

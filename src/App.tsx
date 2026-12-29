@@ -5,6 +5,7 @@ import { ArticleReaderPanel } from "./components/ArticleReaderPanel";
 import { CoursePanel } from "./components/CoursePanel";
 import { DocumentPanel } from "./components/DocumentPanel";
 import { FlashcardPanel } from "./components/FlashcardPanel";
+import { FocusTimerDock } from "./components/FocusTimerDock";
 import { HomePage } from "./components/HomePage";
 import { TodayBar } from "./components/TodayBar";
 import { DeadlineStrip } from "./components/DeadlineStrip";
@@ -17,6 +18,8 @@ import {
   RefreshIcon,
 } from "./components/Icons";
 import { NotePanel } from "./components/NotePanel";
+import { MistakePracticeModal } from "./components/MistakePracticeModal";
+import { WebHubPanel } from "./components/WebHubPanel";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { runBackHandlers } from "./lib/backStack";
 import { saveExportBlob } from "./lib/exportFile";
@@ -69,6 +72,13 @@ import {
 } from "./lib/harness";
 import { clampDailyGoal, computeStudyStats, readDailyGoal, saveDailyGoal } from "./lib/studyStats";
 import { VOCAB_COURSE_NAME, isVocabCourse } from "./lib/vocab";
+import {
+  MISTAKE_REASONS,
+  buildMistakeNoteDraft,
+  isMistakeUnmastered,
+  mistakeMastery,
+} from "./lib/mistake";
+import { normalizeWebUrl, parseWebCapturePayload } from "./lib/webHub";
 import { bumpUsage } from "./lib/usageCounters";
 import { getAutoSyncEnabled, runHarnessRelaySyncNow, runSyncNow, setAutoSyncEnabled } from "./lib/webdavSync";
 import { requestDocCovers } from "./lib/pdfThumb";
@@ -172,6 +182,17 @@ export default function App() {
   // Home "今日" bar: unfiltered flashcards + review days, loaded independently
   // from the scoped list above so course switching never blanks the strip.
   const [allFlashcards, setAllFlashcards] = useState<Flashcard[]>([]);
+  // 首页「待攻克错题」入口与错题重刷台使用跨课程的全量笔记。
+  const [homeNotes, setHomeNotes] = useState<Note[]>([]);
+  const [mistakePracticeOpen, setMistakePracticeOpen] = useState(false);
+  // 学习 Web：截图 / 下载 / 抓取默认归属的目标课程（localStorage 持久化）。
+  const [webTargetCourseId, setWebTargetCourseId] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem("noteforge:web-hub:target-course:v1");
+    } catch {
+      return null;
+    }
+  });
   const [reviewDays, setReviewDays] = useState<string[] | null>(null);
   const [reviewStats, setReviewStats] = useState<ReviewDayStat[] | null>(null);
   const [todayLoading, setTodayLoading] = useState(true);
@@ -542,6 +563,34 @@ export default function App() {
       cancelled = true;
     };
   }, [tauriRuntime, booting, bootError, selectedCourseId, notesRefreshKey, showToast]);
+
+  // 首页「待攻克错题」入口与错题重刷台需要跨课程的全量错题笔记。
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError) return;
+    if (viewMode !== "home" && !mistakePracticeOpen) return;
+    let cancelled = false;
+    api
+      .listNotes(null)
+      .then((list) => {
+        if (!cancelled) setHomeNotes(list);
+      })
+      .catch(() => {
+        // 首页错题入口加载失败时静默隐藏，不打断驾驶舱
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tauriRuntime, booting, bootError, viewMode, mistakePracticeOpen, notesRefreshKey]);
+
+  const homeMistakeNotes = useMemo(
+    () =>
+      homeNotes.filter(
+        (note) =>
+          note.noteType === "mistake" &&
+          isMistakeUnmastered(mistakeMastery(note.id, allFlashcards)),
+      ),
+    [homeNotes, allFlashcards],
+  );
 
   // Debounced full-text search (FTS5 trigram + LIKE fallback in Rust).
   useEffect(() => {
@@ -920,7 +969,10 @@ export default function App() {
             sourcePage?: number | null;
             fileName?: string | null;
             capturePath?: string | null;
+            asMistake?: boolean;
+            mistakeReason?: string | null;
           };
+          const asMistake = payload.asMistake === true;
           const capturePath = (payload.capturePath ?? "").trim() || null;
           const fileName =
             (payload.fileName ?? "").trim() ||
@@ -963,6 +1015,38 @@ export default function App() {
             }
           }
           const markdown = `![${title}](noteforge-clip://${fileName})${ocrBlock}`;
+          if (asMistake) {
+            const reason = (payload.mistakeReason ?? "").trim() || MISTAKE_REASONS[0];
+            const draft = buildMistakeNoteDraft({
+              title,
+              stemMd: markdown,
+              reason,
+              docLink: sourceDocId ? `[[doc:${sourceDocId}#${sourcePage}]]` : undefined,
+              extraTags: ["手写截图"],
+            });
+            const note = await api.createNote({
+              courseId,
+              title: draft.title,
+              contentMd: draft.contentMd,
+              noteType: draft.noteType,
+              tags: draft.tags,
+              ...(sourceDocId && doc ? { documentId: sourceDocId } : {}),
+            });
+            await api.createFlashcard({
+              courseId,
+              noteId: note.id,
+              frontMd: markdown,
+              backMd: ocrExcerptText || "（待补充解析）",
+              sourceType: "manual",
+              tags: draft.tags,
+            });
+            handleReaderDataChanged();
+            showToast(
+              "success",
+              `截图已收入错题本（错因：${reason}），并生成 FSRS 重刷闪卡`,
+            );
+            return;
+          }
           await api.createNote({
             courseId,
             title,
@@ -1042,6 +1126,248 @@ export default function App() {
       }
     };
   }, [tauriRuntime, booting, bootError]);
+
+  // 单写入口：Android 原生手写页擦除同步过来的桌面批注后，通过 Rust delete_annotation 统一写库与触发同步。
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError) return;
+    const win = window as unknown as {
+      __noteforgeNativeDeleteAnnotations?: (raw: string) => void;
+      __pendingNativeDeleteAnnotations?: string;
+    };
+    const handleNativeDeleteAnnotations = (raw: string) => {
+      void (async () => {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          if (!Array.isArray(parsed)) return;
+          const ids = parsed
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => item.trim());
+          if (ids.length === 0) return;
+          for (const id of ids) {
+            try {
+              await api.deleteAnnotation(id);
+            } catch {
+              // 单条可能已被对端删除，继续清理其余条目
+            }
+          }
+          setDocumentsRefreshKey((k) => k + 1);
+        } catch {
+          // 忽略格式错误的原生回调
+        }
+      })();
+    };
+    win.__noteforgeNativeDeleteAnnotations = handleNativeDeleteAnnotations;
+    if (win.__pendingNativeDeleteAnnotations) {
+      const pending = win.__pendingNativeDeleteAnnotations;
+      delete win.__pendingNativeDeleteAnnotations;
+      handleNativeDeleteAnnotations(pending);
+    }
+    return () => {
+      if (win.__noteforgeNativeDeleteAnnotations === handleNativeDeleteAnnotations) {
+        delete win.__noteforgeNativeDeleteAnnotations;
+      }
+    };
+  }, [tauriRuntime, booting, bootError]);
+
+  // v1.3 Batch 3 学习 Web：Android StudyWebActivity 的截屏 / 抓取 / 下载结果回传。
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError) return;
+    const win = window as unknown as {
+      __noteforgeNativeWebCapture?: (raw: string) => void;
+      __pendingNativeWebCapture?: string;
+    };
+    const handleNativeWebCapture = (raw: string) => {
+      void (async () => {
+        const payload = parseWebCapturePayload(raw);
+        if (!payload) {
+          showToast("error", "学习 Web 回传数据格式无效");
+          return;
+        }
+        try {
+          const list = courses.length > 0 ? courses : await api.listCourses();
+          const explicit = payload.courseId
+            ? list.find((course) => course.id === payload.courseId)
+            : undefined;
+          const byName = payload.courseName
+            ? list.find((course) => course.name.trim() === payload.courseName!.trim())
+            : undefined;
+          const target = webTargetCourseId
+            ? list.find((course) => course.id === webTargetCourseId)
+            : undefined;
+          const course =
+            explicit ??
+            byName ??
+            target ??
+            list.find((item) => !item.deletedAt && !isVocabCourse(item)) ??
+            list.find((item) => !item.deletedAt) ??
+            null;
+          if (!course) {
+            showToast("error", "还没有课程，请先创建一门课程再导入");
+            return;
+          }
+
+          if (payload.kind === "screenshot") {
+            const fileName =
+              payload.fileName ||
+              (payload.imagePath
+                ? payload.imagePath.replace(/\\/g, "/").split("/").pop() ?? ""
+                : "");
+            if (!fileName) throw new Error("缺少截图文件名");
+            let ocrText = "";
+            if (payload.imagePath) {
+              try {
+                ocrText = (await api.ocrClipText(payload.imagePath)).trim();
+              } catch {
+                ocrText = "";
+              }
+            }
+            const baseTitle =
+              payload.note?.trim() ||
+              payload.pageTitle?.trim() ||
+              `${course.name} · 网课截图`;
+            const title = baseTitle.length > 40 ? `${baseTitle.slice(0, 40)}…` : baseTitle;
+            const imageMd = `![${title}](noteforge-clip://${fileName})`;
+            const ocrBlock = ocrText
+              ? `> 图内文字（OCR）：${ocrText.length > 1200 ? `${ocrText.slice(0, 1200)}…` : ocrText}`
+              : "";
+            const stemMd = `${imageMd}${ocrBlock ? `\n\n${ocrBlock}` : ""}${
+              payload.pageUrl ? `\n\n来源：${payload.pageUrl}` : ""
+            }`;
+            const action = payload.action ?? "note";
+            if (action === "harness") {
+              await api.createHarnessTask({
+                courseId: course.id,
+                title,
+                questionMd:
+                  payload.note?.trim() ||
+                  `来自学习 Web 的网课截图：${payload.pageUrl || title}`,
+                capturePath: payload.imagePath ?? null,
+                flashcardIds: [],
+              });
+              handleHarnessChanged();
+              showToast("success", `已把网课截图交给 Harness 解题（${course.name}）`, {
+                label: "查看队列",
+                onClick: () => openHarness("queue"),
+              });
+              return;
+            }
+            if (action === "mistake") {
+              const reason = payload.reason?.trim() || MISTAKE_REASONS[0];
+              const draft = buildMistakeNoteDraft({ title, stemMd, reason });
+              const note = await api.createNote({
+                courseId: course.id,
+                title: draft.title,
+                contentMd: draft.contentMd,
+                noteType: draft.noteType,
+                tags: draft.tags,
+              });
+              await api.createFlashcard({
+                courseId: course.id,
+                noteId: note.id,
+                frontMd: stemMd,
+                backMd: ocrText || "（待补充解析）",
+                sourceType: "manual",
+                tags: draft.tags,
+              });
+              handleReaderDataChanged();
+              showToast(
+                "success",
+                `网课截图已收入「${course.name}」错题本（错因：${reason}），并生成重刷闪卡`,
+                { label: "去查看", onClick: () => handleOpenHomeCourse(course.id) },
+              );
+              return;
+            }
+            await api.createNote({
+              courseId: course.id,
+              title,
+              contentMd: stemMd,
+              noteType: "note",
+              tags: ["学习Web"],
+            });
+            handleReaderDataChanged();
+            showToast("success", `网课截图已存为「${course.name}」课程笔记`, {
+              label: "去查看",
+              onClick: () => handleOpenHomeCourse(course.id),
+            });
+            return;
+          }
+
+          if (payload.kind === "text") {
+            const rawTitle = payload.pageTitle?.trim() || "网页正文";
+            const title = rawTitle.length > 40 ? `${rawTitle.slice(0, 40)}…` : rawTitle;
+            const sourceLine = payload.pageUrl ? `> 来源：${payload.pageUrl}\n\n` : "";
+            const contentMd = `# ${rawTitle}\n\n${sourceLine}${payload.text ?? ""}`;
+            await api.createNote({
+              courseId: course.id,
+              title,
+              contentMd,
+              noteType: "note",
+              tags: ["学习Web", "网页抓取"],
+            });
+            handleReaderDataChanged();
+            showToast("success", `已把网页正文存为「${course.name}」课程笔记`, {
+              label: "去查看",
+              onClick: () => handleOpenHomeCourse(course.id),
+            });
+            return;
+          }
+
+          const localPath = payload.localPath ?? "";
+          const rawName =
+            payload.fileName ||
+            localPath.replace(/\\/g, "/").split("/").pop() ||
+            "网盘文件";
+          const ext = rawName.split(".").pop()?.toLowerCase() ?? "";
+          const fileType =
+            ext === "pdf"
+              ? "pdf"
+              : ext === "epub"
+                ? "epub"
+                : ext === "md" || ext === "markdown"
+                  ? "markdown"
+                  : ext === "txt"
+                    ? "txt"
+                    : "other";
+          const title = rawName.replace(/\.[^.]+$/, "") || rawName;
+          await api.importDocumentPath({
+            courseId: course.id,
+            title,
+            filePath: localPath,
+            fileType,
+          });
+          handleReaderDataChanged();
+          showToast("success", `已把下载文件「${title}」导入「${course.name}」书架`, {
+            label: "去书架",
+            onClick: () => handleOpenHomeCourse(course.id),
+          });
+        } catch (error) {
+          showToast("error", `学习 Web 导入失败：${errorMessage(error)}`);
+        }
+      })();
+    };
+    win.__noteforgeNativeWebCapture = handleNativeWebCapture;
+    if (win.__pendingNativeWebCapture) {
+      const pending = win.__pendingNativeWebCapture;
+      delete win.__pendingNativeWebCapture;
+      handleNativeWebCapture(pending);
+    }
+    return () => {
+      if (win.__noteforgeNativeWebCapture === handleNativeWebCapture) {
+        delete win.__noteforgeNativeWebCapture;
+      }
+    };
+  }, [
+    tauriRuntime,
+    booting,
+    bootError,
+    courses,
+    webTargetCourseId,
+    handleReaderDataChanged,
+    handleHarnessChanged,
+    handleOpenHomeCourse,
+    openHarness,
+    showToast,
+  ]);
 
   // Android hardware back button bridge: unwind the topmost layer first
   // (settings / harness / onboarding → registered overlays such as the PDF
@@ -1562,6 +1888,195 @@ export default function App() {
     setSplitMode(false);
     setSidebarOpen(false);
   }, []);
+
+  // 首页「今日行动流」去复习：进入课程工作区的到期卡片复习队列。
+  const handleStartHomeReview = useCallback(() => {
+    setViewMode("course");
+    setSplitMode(false);
+    setSidebarOpen(false);
+    handleStartTodayReview(true);
+  }, [handleStartTodayReview]);
+
+  // 首页「今日行动流」去处理 DDL：进入课程工作区笔记页并定位截止事项清单。
+  const handleOpenHomeDeadlines = useCallback(() => {
+    setViewMode("course");
+    setSplitMode(false);
+    setSidebarOpen(false);
+    setActiveTab("notes");
+    window.setTimeout(() => {
+      document
+        .querySelector('[data-testid="deadline-strip"]')
+        ?.scrollIntoView({ block: "start", behavior: "smooth" });
+    }, 100);
+  }, []);
+
+  // -------------------------------------------------------------------------
+  // v1.3 Batch 3 学习 Web：目标课程、原生打开与 Android 回传闭环
+  // -------------------------------------------------------------------------
+  const webCourses = useMemo(
+    () => courses.filter((course) => !course.deletedAt && !isVocabCourse(course)),
+    [courses],
+  );
+
+  useEffect(() => {
+    if (webTargetCourseId && webCourses.some((course) => course.id === webTargetCourseId)) {
+      return;
+    }
+    if (webCourses.length > 0) setWebTargetCourseId(webCourses[0].id);
+  }, [webCourses, webTargetCourseId]);
+
+  const handleWebTargetCourseChange = useCallback((courseId: string | null) => {
+    setWebTargetCourseId(courseId);
+    try {
+      if (courseId) {
+        window.localStorage.setItem("noteforge:web-hub:target-course:v1", courseId);
+      } else {
+        window.localStorage.removeItem("noteforge:web-hub:target-course:v1");
+      }
+    } catch {
+      // localStorage 不可用时仅保留内存态
+    }
+  }, []);
+
+  const handleOpenStudyWeb = useCallback(
+    async (rawUrl: string, title: string, courseId?: string | null, courseName?: string) => {
+      const url = normalizeWebUrl(rawUrl);
+      if (!url) {
+        showToast("error", "请输入有效的 http / https 网址");
+        return;
+      }
+      const targetId = courseId ?? webTargetCourseId ?? webCourses[0]?.id ?? null;
+      const targetName =
+        (courseName ?? "").trim() ||
+        webCourses.find((course) => course.id === targetId)?.name ||
+        "";
+      const native = (
+        window as unknown as {
+          NoteForgeNative?: {
+            openStudyWeb?: (
+              url: string,
+              title: string,
+              courseId: string,
+              courseName: string,
+            ) => void;
+          };
+        }
+      ).NoteForgeNative;
+      if (native?.openStudyWeb) {
+        try {
+          native.openStudyWeb(url, title, targetId ?? "", targetName);
+          return;
+        } catch {
+          // 原生桥异常时继续走桌面端 / 浏览器降级
+        }
+      }
+      if (!tauriRuntime) {
+        window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      try {
+        await api.openStudyWebWindow(url, title);
+      } catch (error) {
+        try {
+          window.open(url, "_blank", "noopener,noreferrer");
+        } catch {
+          // ignore popup failures
+        }
+        showToast("error", `原生窗口打开失败，已尝试浏览器打开：${errorMessage(error)}`);
+      }
+    },
+    [showToast, tauriRuntime, webCourses, webTargetCourseId],
+  );
+
+  const handleSendClippedToReading = useCallback(
+    (title: string, content: string, sourceUrl: string) => {
+      const trimmed = content.trim();
+      if (!trimmed) {
+        showToast("error", "剪藏内容为空");
+        return;
+      }
+      const article = {
+        id: `clipped-${Date.now().toString(36)}`,
+        title: title.trim() || "网页剪藏",
+        content: trimmed,
+        source: `网页剪藏：${sourceUrl}`,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      try {
+        const raw = window.localStorage.getItem("noteforge:reading_articles:v1");
+        const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+        const list = Array.isArray(parsed)
+          ? parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          : [];
+        const next = [article, ...list].slice(0, 100);
+        window.localStorage.setItem("noteforge:reading_articles:v1", JSON.stringify(next));
+        window.localStorage.setItem("noteforge:reading_current:v1", article.id);
+      } catch {
+        showToast("error", "写入精读文章失败");
+        return;
+      }
+      setViewMode("vocab");
+      setVocabSection("reading");
+      setSplitMode(false);
+      setSidebarOpen(false);
+      showToast("success", `已把「${article.title}」送入英文精读`);
+    },
+    [showToast],
+  );
+
+  const handleSaveDigestNote = useCallback(
+    async (title: string, markdown: string, tags: string[] = []): Promise<boolean> => {
+      try {
+        const target =
+          webCourses[0] ??
+          courses.find((course) => !course.deletedAt && !isVocabCourse(course)) ??
+          null;
+        if (!target) {
+          showToast("error", "还没有课程，请先创建一门课程");
+          return false;
+        }
+        const created = await api.createNote({
+          courseId: target.id,
+          title,
+          contentMd: markdown,
+          noteType: "summary",
+          tags: ["学习复盘", ...tags],
+        });
+        setNotesRefreshKey((key) => key + 1);
+        showToast("success", `复盘已保存到「${target.name}」：${created.title}`);
+        return true;
+      } catch (error) {
+        showToast("error", `保存复盘失败：${errorMessage(error)}`);
+        return false;
+      }
+    },
+    [courses, showToast, webCourses],
+  );
+
+  const handleSendDigestToHarness = useCallback(
+    async (title: string, prompt: string): Promise<boolean> => {
+      try {
+        const target = webCourses[0] ?? null;
+        await api.createHarnessTask({
+          courseId: target?.id ?? null,
+          title: `学习复盘 · ${title}`,
+          questionMd: prompt,
+          sourceDocId: null,
+          sourcePage: null,
+          capturePath: null,
+          flashcardIds: [],
+          targetWorker: null,
+        });
+        handleHarnessChanged();
+        return true;
+      } catch (error) {
+        showToast("error", `交给 Harness 失败：${errorMessage(error)}`);
+        return false;
+      }
+    },
+    [handleHarnessChanged, showToast, webCourses],
+  );
 
   const handleUndoFlashcardReview = async (input: UndoFlashcardReviewInput): Promise<boolean> => {
     try {
@@ -2300,7 +2815,12 @@ export default function App() {
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
         compactSidebar={sidebarOverlay}
         splitMode={splitMode}
-        onToggleSplitMode={() => setSplitMode((v) => !v)}
+        onToggleSplitMode={() => {
+          const next = !splitMode;
+          setSplitMode(next);
+          // 进入书外分屏时自动收起左侧课程栏，把宽度留给「左书 + 右协同面板」。
+          if (next) setSidebarOpen(false);
+        }}
         onOpenTools={() => setToolsOpen(true)}
         onQuickSearch={() => {
           setViewMode("course");
@@ -2322,6 +2842,11 @@ export default function App() {
         harnessOpenCount={countOpenHarnessTasks(harnessTasks)}
         onOpenHarness={() => openHarness("queue")}
         onOpenTimetable={() => openTimetable("grid")}
+        onOpenWeb={() => {
+          setViewMode("web");
+          setSplitMode(false);
+          setSidebarOpen(false);
+        }}
         theme={resolvedTheme}
         onToggleTheme={handleToggleTheme}
       />
@@ -2411,11 +2936,13 @@ export default function App() {
         <main className="min-w-0 flex-1 overflow-y-auto p-3 sm:p-5 lg:p-6">
           <div
             className={`mx-auto ${
-              viewMode !== "course"
-                ? "max-w-6xl"
-                : splitMode
-                  ? "max-w-[1440px]"
-                  : "max-w-5xl"
+              viewMode === "home"
+                ? "max-w-[1640px]"
+                : viewMode !== "course"
+                  ? "max-w-6xl"
+                  : splitMode
+                    ? "max-w-[1440px]"
+                    : "max-w-5xl"
             }`}
           >
             {viewMode === "course" && !splitMode && activeTab === "notes" && (
@@ -2450,6 +2977,7 @@ export default function App() {
                 documents={homeDocuments}
                 documentsLoading={documentsLoading}
                 flashcards={allFlashcards}
+                deadlines={deadlines}
                 now={reminderNow}
                 onOpenTimetable={openTimetable}
                 onEnterCourse={handleJumpToTimetableCourse}
@@ -2458,6 +2986,20 @@ export default function App() {
                 onOpenCourse={handleOpenHomeCourse}
                 onCreateCourse={handleCreateHomeCourse}
                 onStartVocab={() => void handleStartHomeVocab()}
+                onStartReview={handleStartHomeReview}
+                onOpenDeadlines={handleOpenHomeDeadlines}
+                unmasteredMistakeCount={homeMistakeNotes.length}
+                onOpenMistakePractice={() => setMistakePracticeOpen(true)}
+                onOpenWeb={() => {
+                  setViewMode("web");
+                  setSplitMode(false);
+                  setSidebarOpen(false);
+                }}
+                onOpenWebUrl={(url, title) => void handleOpenStudyWeb(url, title)}
+                notes={homeNotes}
+                onSaveDigestNote={handleSaveDigestNote}
+                onSendDigestToHarness={handleSendDigestToHarness}
+                onToast={showToast}
               />
             ) : viewMode === "vocab" ? (
               <div className="space-y-3" data-testid="vocab-center">
@@ -2550,6 +3092,17 @@ export default function App() {
                   />
                 )}
               </div>
+            ) : viewMode === "web" ? (
+              <WebHubPanel
+                courses={webCourses}
+                targetCourseId={webTargetCourseId}
+                onTargetCourseChange={handleWebTargetCourseChange}
+                onOpenWeb={handleOpenStudyWeb}
+                onToast={showToast}
+                onDataChanged={handleReaderDataChanged}
+                onHarnessChanged={handleHarnessChanged}
+                onSendToReading={handleSendClippedToReading}
+              />
             ) : splitMode ? (
               <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
                 <div className="min-w-0">
@@ -2578,6 +3131,18 @@ export default function App() {
                     onToast={showToast}
                     onHarnessChanged={handleHarnessChanged}
                     onEnsureVocabCourse={ensureVocabCourse}
+                    notes={notes}
+                    flashcards={allFlashcards}
+                    aiRefreshKey={aiRefreshKey}
+                    onSaveAsNote={async (courseId, title, contentMd) =>
+                      handleCreateNote({ courseId, title, contentMd, noteType: "summary" })
+                    }
+                    onSaveAsFlashcard={async (courseId, frontMd, backMd) =>
+                      handleCreateFlashcard({ courseId, frontMd, backMd, sourceType: "qa" })
+                    }
+                    onSendToHarness={handleSendQuestionToHarness}
+                    onReviewFlashcard={handleReviewFlashcard}
+                    onOpenHarness={() => openHarness("queue")}
                   />
                 </div>
                 <div className="min-w-0 space-y-3">
@@ -2624,10 +3189,12 @@ export default function App() {
                       onUpdateNote={handleUpdateNote}
                       onDeleteNote={handleDeleteNote}
                       onCreateFlashcard={handleCreateFlashcard}
+                      onReviewFlashcard={handleReviewFlashcard}
                       onNoteRestored={handleNoteRestored}
                       flashcards={allFlashcards}
                       onOpenExtraHit={handleOpenExtraHit}
                       onOpenDocPage={handleOpenDocPage}
+                      onToast={showToast}
                     />
                   ) : (
                     <AiPanel
@@ -2675,10 +3242,12 @@ export default function App() {
                 onUpdateNote={handleUpdateNote}
                 onDeleteNote={handleDeleteNote}
                 onCreateFlashcard={handleCreateFlashcard}
+                onReviewFlashcard={handleReviewFlashcard}
                 onNoteRestored={handleNoteRestored}
                 flashcards={allFlashcards}
                 onOpenExtraHit={handleOpenExtraHit}
                 onOpenDocPage={handleOpenDocPage}
+                onToast={showToast}
               />
             ) : activeTab === "flashcards" ? (
               <FlashcardPanel
@@ -2732,6 +3301,18 @@ export default function App() {
                 onToast={showToast}
                 onHarnessChanged={handleHarnessChanged}
                 onEnsureVocabCourse={ensureVocabCourse}
+                notes={notes}
+                flashcards={allFlashcards}
+                aiRefreshKey={aiRefreshKey}
+                onSaveAsNote={async (courseId, title, contentMd) =>
+                  handleCreateNote({ courseId, title, contentMd, noteType: "summary" })
+                }
+                onSaveAsFlashcard={async (courseId, frontMd, backMd) =>
+                  handleCreateFlashcard({ courseId, frontMd, backMd, sourceType: "qa" })
+                }
+                onSendToHarness={handleSendQuestionToHarness}
+                onReviewFlashcard={handleReviewFlashcard}
+                onOpenHarness={() => openHarness("queue")}
               />
             ) : (
               <AiPanel
@@ -2833,7 +3414,24 @@ export default function App() {
         />
       )}
 
+      {mistakePracticeOpen && (
+        <MistakePracticeModal
+          notes={homeMistakeNotes}
+          courses={courses}
+          flashcards={allFlashcards}
+          onCreateFlashcard={handleCreateFlashcard}
+          onReviewFlashcard={handleReviewFlashcard}
+          onUpdateNote={handleUpdateNote}
+          onOpenDocPage={handleOpenDocPage}
+          onToast={showToast}
+          onClose={() => setMistakePracticeOpen(false)}
+        />
+      )}
+
       {onboardingOpen && <OnboardingModal onClose={handleCloseOnboarding} />}
+
+      {/* 专注计时浮窗：切到课程 / 单词本 / 学习 Web 时番茄钟继续走，可暂停/继续或回首页 */}
+      <FocusTimerDock hidden={viewMode === "home"} onOpenHome={handleExitToHome} />
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>

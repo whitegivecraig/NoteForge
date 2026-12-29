@@ -107,6 +107,7 @@ export default {
         "card-title": ["var(--text-card-title)", { lineHeight: "1.35" }],
       },
       boxShadow: {
+        soft: "0 1px 2px rgba(20, 34, 56, 0.03), 0 4px 14px -10px rgba(20, 34, 56, 0.16)",
         card: "0 1px 2px rgba(20, 34, 56, 0.04), 0 10px 30px -18px rgba(20, 34, 56, 0.28)",
         lift: "0 2px 4px rgba(20, 34, 56, 0.05), 0 18px 40px -20px rgba(20, 34, 56, 0.35)",
       },

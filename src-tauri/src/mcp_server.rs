@@ -19,7 +19,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::db::{ai, documents, harness, repo, Database};
+use crate::db::{ai, deadlines, documents, flashcards, harness, repo, Database};
 use crate::error::AppResult;
 use crate::models::{
     CreateHarnessCardsInput, HarnessCardInput, HarnessTask, SaveHarnessNoteInput,
@@ -37,6 +37,7 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "get_course_context",
     "search_notes",
     "read_note",
+    "get_learning_digest",
     "get_pending_study_tasks",
     "claim_study_task",
     "render_pdf_page",
@@ -799,6 +800,205 @@ impl McpServer {
         }
     }
 
+    fn tool_get_learning_digest(&self, args: &Value) -> ToolOutput {
+        let days = args
+            .get("days")
+            .and_then(Value::as_i64)
+            .unwrap_or(7)
+            .clamp(1, 30);
+        let now = chrono::Utc::now();
+        let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let since = (now - chrono::Duration::days(days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let today = now.date_naive();
+        let result: AppResult<Value> = self.db.with_conn(|conn| {
+            let courses = repo::list_courses(conn)?;
+            let notes = repo::list_notes(conn, None, Some(500))?;
+            let cards = flashcards::list_flashcards(conn, None, false, Some(500))?;
+            let deadline_rows = deadlines::list_deadlines(conn, None, false)?;
+
+            let mut course_names: HashMap<String, String> = HashMap::new();
+            for course in &courses {
+                course_names.insert(course.id.clone(), course.name.clone());
+            }
+
+            let mut note_card_states: HashMap<String, Vec<i64>> = HashMap::new();
+            for card in &cards {
+                if let Some(note_id) = &card.note_id {
+                    note_card_states
+                        .entry(note_id.clone())
+                        .or_default()
+                        .push(card.state);
+                }
+            }
+
+            let mut per_course: HashMap<String, (i64, i64, i64, i64)> = HashMap::new();
+            let mut mistake_total = 0i64;
+            let mut mistake_unmastered = 0i64;
+            let mut reason_counts: HashMap<String, i64> = HashMap::new();
+            for note in &notes {
+                let entry = per_course.entry(note.course_id.clone()).or_default();
+                entry.0 += 1;
+                if note.note_type == "mistake" {
+                    entry.1 += 1;
+                    mistake_total += 1;
+                    for tag in &note.tags {
+                        let trimmed = tag.trim();
+                        if let Some(reason) = trimmed
+                            .strip_prefix("错因：")
+                            .or_else(|| trimmed.strip_prefix("错因:"))
+                        {
+                            let reason = reason.trim();
+                            if !reason.is_empty() {
+                                *reason_counts.entry(reason.to_string()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    let mastered = note_card_states
+                        .get(&note.id)
+                        .map(|states| !states.is_empty() && states.iter().all(|state| *state == 2))
+                        .unwrap_or(false);
+                    if !mastered {
+                        entry.2 += 1;
+                        mistake_unmastered += 1;
+                    }
+                }
+            }
+            for card in &cards {
+                per_course.entry(card.course_id.clone()).or_default().3 += 1;
+            }
+
+            let due_cards = cards
+                .iter()
+                .filter(|card| {
+                    card.due
+                        .as_deref()
+                        .map(|due| due <= now_iso.as_str())
+                        .unwrap_or(true)
+                })
+                .count() as i64;
+            let high_lapse = cards
+                .iter()
+                .filter(|card| card.lapses >= 2 || card.difficulty >= 7.0)
+                .count() as i64;
+
+            let mut upcoming: Vec<Value> = Vec::new();
+            for deadline in &deadline_rows {
+                if deadline.done {
+                    continue;
+                }
+                let Ok(date) = chrono::NaiveDate::parse_from_str(deadline.due_date.trim(), "%Y-%m-%d")
+                else {
+                    continue;
+                };
+                let days_left = (date - today).num_days();
+                if days_left > days {
+                    continue;
+                }
+                upcoming.push(json!({
+                    "id": deadline.id,
+                    "title": deadline.title,
+                    "dueDate": deadline.due_date,
+                    "daysLeft": days_left,
+                    "courseId": deadline.course_id,
+                    "courseName": deadline.course_id.as_ref().and_then(|id| course_names.get(id)).cloned().unwrap_or_default(),
+                }));
+            }
+            upcoming.sort_by_key(|item| item["daysLeft"].as_i64().unwrap_or(0));
+
+            let mut exams: Vec<Value> = Vec::new();
+            for course in &courses {
+                let Some(exam_date) = &course.exam_date else {
+                    continue;
+                };
+                let Ok(date) = chrono::NaiveDate::parse_from_str(exam_date.trim(), "%Y-%m-%d") else {
+                    continue;
+                };
+                let days_left = (date - today).num_days();
+                if days_left > days {
+                    continue;
+                }
+                exams.push(json!({
+                    "courseId": course.id,
+                    "courseName": course.name,
+                    "examDate": exam_date,
+                    "daysLeft": days_left,
+                }));
+            }
+            exams.sort_by_key(|item| item["daysLeft"].as_i64().unwrap_or(0));
+
+            let course_items: Vec<Value> = courses
+                .iter()
+                .map(|course| {
+                    let (note_count, mistake_count, unmastered_count, card_count) =
+                        per_course.get(&course.id).copied().unwrap_or_default();
+                    json!({
+                        "id": course.id,
+                        "name": course.name,
+                        "semester": course.semester,
+                        "status": course.status,
+                        "examDate": course.exam_date,
+                        "noteCount": note_count,
+                        "mistakeCount": mistake_count,
+                        "unmasteredMistakeCount": unmastered_count,
+                        "flashcardCount": card_count,
+                    })
+                })
+                .collect();
+
+            let recent_notes: Vec<Value> = notes
+                .iter()
+                .filter(|note| note.updated_at.as_str() >= since.as_str())
+                .take(10)
+                .map(|note| {
+                    json!({
+                        "id": note.id,
+                        "title": note.title,
+                        "courseId": note.course_id,
+                        "courseName": course_names.get(&note.course_id).cloned().unwrap_or_default(),
+                        "noteType": note.note_type,
+                        "tags": note.tags,
+                        "updatedAt": note.updated_at,
+                    })
+                })
+                .collect();
+
+            let mut reasons: Vec<(String, i64)> = reason_counts.into_iter().collect();
+            reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let top_reasons: Vec<Value> = reasons
+                .into_iter()
+                .take(5)
+                .map(|(reason, count)| json!({ "reason": reason, "count": count }))
+                .collect();
+
+            Ok(json!({
+                "windowDays": days,
+                "generatedAt": now_iso,
+                "courses": course_items,
+                "mistakes": {
+                    "total": mistake_total,
+                    "unmastered": mistake_unmastered,
+                    "topReasons": top_reasons,
+                },
+                "flashcards": {
+                    "total": cards.len(),
+                    "due": due_cards,
+                    "highLapse": high_lapse,
+                },
+                "deadlines": {
+                    "open": deadline_rows.iter().filter(|item| !item.done).count(),
+                    "upcoming": upcoming,
+                },
+                "exams": exams,
+                "recentNotes": recent_notes,
+            }))
+        });
+        match result {
+            Ok(value) => ToolOutput::json(&value),
+            Err(err) => ToolOutput::error(format!("汇总学习摘要失败：{err}")),
+        }
+    }
+
     fn call_tool(&self, name: &str, args: &Value) -> ToolOutput {
         let empty = json!({});
         let args = if args.is_object() { args } else { &empty };
@@ -807,6 +1007,7 @@ impl McpServer {
             "get_course_context" => self.tool_get_course_context(args),
             "search_notes" => self.tool_search_notes(args),
             "read_note" => self.tool_read_note(args),
+            "get_learning_digest" => self.tool_get_learning_digest(args),
             "get_pending_study_tasks" => self.tool_get_pending_study_tasks(args),
             "claim_study_task" => self.tool_claim_study_task(args),
             "render_pdf_page" => self.tool_render_pdf_page(args),
@@ -1042,6 +1243,19 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["note_id"]
+            }
+        },
+        {
+            "name": "get_learning_digest",
+            "description": "只读汇总学习摘要：各课程笔记 / 错题（含未掌握数与错因 Top）/ 闪卡到期与高频遗忘 / 近 N 天临近 DDL 与考试 / 最近更新笔记。适合周报复盘与考前冲刺计划，不会修改任何数据。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "days": {
+                        "type": "integer",
+                        "description": "可选：统计窗口天数（1–30），默认 7；用于筛选最近更新的笔记与临近 DDL / 考试"
+                    }
+                }
             }
         },
         {
@@ -1798,6 +2012,67 @@ mod tests {
         assert!(ctx2["captureHint"].as_str().unwrap().contains("附带本机 ocrText"));
 
         let _ = std::fs::remove_file(&capture_path);
+    }
+
+    #[test]
+    fn learning_digest_tool_summarizes_courses_mistakes_flashcards_and_deadlines() {
+        let server = test_server();
+        let course_id = seed_course(&server, "高等数学");
+        let note_id = server
+            .db
+            .with_conn(|conn| {
+                let note = repo::create_note(
+                    conn,
+                    &crate::models::CreateNoteInput {
+                        course_id: course_id.clone(),
+                        title: "极限错题".into(),
+                        content_md: "## 题干\n\n求极限".into(),
+                        note_type: Some("mistake".into()),
+                        tags: Some(vec!["错因：概念不清".into()]),
+                        document_id: None,
+                        parent_id: None,
+                    },
+                )?;
+                flashcards::create_flashcard(
+                    conn,
+                    &crate::models::CreateFlashcardInput {
+                        course_id: course_id.clone(),
+                        note_id: Some(note.id.clone()),
+                        excerpt_id: None,
+                        front_md: "求极限".into(),
+                        back_md: "用等价无穷小".into(),
+                        source_type: None,
+                        tags: None,
+                    },
+                )?;
+                let due_date = (chrono::Utc::now().date_naive() + chrono::Duration::days(2))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                deadlines::create_deadline(
+                    conn,
+                    &crate::models::CreateDeadlineInput {
+                        title: "高数期中".into(),
+                        due_date,
+                        course_id: Some(course_id.clone()),
+                    },
+                )?;
+                Ok(note.id)
+            })
+            .expect("seed digest data");
+        assert!(!note_id.is_empty());
+
+        let (digest, is_error) = call(&server, "get_learning_digest", json!({ "days": 7 }));
+        assert!(!is_error, "{digest}");
+        assert_eq!(digest["windowDays"], 7);
+        assert_eq!(digest["courses"][0]["name"], "高等数学");
+        assert_eq!(digest["courses"][0]["mistakeCount"], 1);
+        assert_eq!(digest["courses"][0]["unmasteredMistakeCount"], 1);
+        assert_eq!(digest["mistakes"]["total"], 1);
+        assert_eq!(digest["mistakes"]["unmastered"], 1);
+        assert_eq!(digest["mistakes"]["topReasons"][0]["reason"], "概念不清");
+        assert_eq!(digest["flashcards"]["total"], 1);
+        assert_eq!(digest["deadlines"]["upcoming"][0]["title"], "高数期中");
+        assert_eq!(digest["recentNotes"][0]["title"], "极限错题");
     }
 
     #[test]

@@ -265,20 +265,22 @@ export function isTtsAvailable(): boolean {
  * text and machines without an installed voice pack all resolve to
  * `{ ok: false, reason }` so the UI can stay quiet.
  */
-export function speakText(text: string, lang?: string): TtsSpeakResult {
+export function speakText(text: string, lang?: string, rate?: number): TtsSpeakResult {
   try {
     const spoken = cleanTextForSpeech(text);
     if (!spoken) return { ok: false, reason: "empty" };
     const resolvedLang = resolveSpeechLang(spoken, lang);
     const chunks = splitSpeechChunks(spoken);
     if (chunks.length === 0) return { ok: false, reason: "empty" };
+    const safeRate =
+      typeof rate === "number" && Number.isFinite(rate) ? Math.min(2, Math.max(0.5, rate)) : 1;
 
     // Prefer Android native TextToSpeech when running inside the APK bridge
     // (Android WebView frequently omits window.speechSynthesis or has 0 voices).
     const nativeBridge = getNativeTtsBridge();
     if (nativeBridge?.speakText && nativeBridge.isTtsAvailable?.() !== false) {
       nativeBridge.stopTts?.();
-      const ok = nativeBridge.speakText(spoken, resolvedLang, 1.0);
+      const ok = nativeBridge.speakText(spoken, resolvedLang, safeRate);
       if (ok) {
         return { ok: true, lang: resolvedLang, chunks: chunks.length };
       }
@@ -303,7 +305,7 @@ export function speakText(text: string, lang?: string): TtsSpeakResult {
       const utterance = new Utterance(chunk);
       utterance.lang = (voice && voice.lang) || resolvedLang;
       if (voice) utterance.voice = voice;
-      utterance.rate = 1;
+      utterance.rate = safeRate;
       utterance.pitch = 1;
       synth.speak(utterance);
     }

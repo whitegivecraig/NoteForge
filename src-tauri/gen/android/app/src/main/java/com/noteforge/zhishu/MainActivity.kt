@@ -186,6 +186,35 @@ class MainActivity : TauriActivity() {
       openInkWithPdf(docId, title, pageNumber, "")
     }
 
+    /**
+     * v1.3 Batch 3 学习 Web：打开原生学习浏览器 StudyWebActivity，
+     * 保留登录 Cookie，并带上当前目标课程用于截图 / 下载 / 抓取回传。
+     */
+    @JavascriptInterface
+    fun openStudyWeb(url: String, title: String, courseId: String, courseName: String) {
+      try {
+        val target = url.trim()
+        if (!target.startsWith("http://", ignoreCase = true) &&
+          !target.startsWith("https://", ignoreCase = true)
+        ) {
+          return
+        }
+        runOnUiThread {
+          try {
+            val intent = Intent(this@MainActivity, StudyWebActivity::class.java).apply {
+              putExtra(StudyWebActivity.EXTRA_URL, target)
+              putExtra(StudyWebActivity.EXTRA_TITLE, title)
+              putExtra(StudyWebActivity.EXTRA_COURSE_ID, courseId)
+              putExtra(StudyWebActivity.EXTRA_COURSE_NAME, courseName)
+            }
+            startActivity(intent)
+          } catch (_: Exception) {
+          }
+        }
+      } catch (_: Exception) {
+      }
+    }
+
     @JavascriptInterface
     fun openInkWithPdf(docId: String, title: String, pageNumber: Int, pdfPath: String) {
       runOnUiThread {
@@ -1350,6 +1379,45 @@ class MainActivity : TauriActivity() {
           "(function(r){ if (window.__noteforgeNativeOpenSelect) { window.__noteforgeNativeOpenSelect(r); } else { window.__pendingNativeOpenSelect = r; } })($quotedSelect);",
           null,
         )
+      }
+      // 单写入口：将在原生手写页里用橡皮擦掉的桌面批注 ID 队列交回前端，统一走 Rust delete_annotation 写库。
+      val deletedAnnosRaw = inkPrefs.getString("pending_deleted_annotations_json", null)
+      if (!deletedAnnosRaw.isNullOrBlank()) {
+        inkPrefs.edit().remove("pending_deleted_annotations_json").apply()
+        val quotedDel = JSONObject.quote(deletedAnnosRaw)
+        bridgeWebView?.evaluateJavascript(
+          "(function(r){ if (window.__noteforgeNativeDeleteAnnotations) { window.__noteforgeNativeDeleteAnnotations(r); } else { window.__pendingNativeDeleteAnnotations = r; } })($quotedDel);",
+          null,
+        )
+      }
+      // v1.3 Batch 3 学习 Web：StudyWebActivity 的截屏 / 抓取 / 下载结果回传前端；
+      // 冷启时页面还没注册处理器则先暂存在 window.__pendingNativeWebCapture。
+      val webCaptureRaw = inkPrefs.getString("pending_web_capture_json", null)
+      if (!webCaptureRaw.isNullOrBlank()) {
+        inkPrefs.edit().remove("pending_web_capture_json").apply()
+        val captures = mutableListOf<String>()
+        val trimmed = webCaptureRaw.trim()
+        try {
+          if (trimmed.startsWith("[")) {
+            val arr = org.json.JSONArray(trimmed)
+            for (i in 0 until arr.length()) {
+              arr.opt(i)?.let { captures.add(it.toString()) }
+            }
+          } else {
+            captures.add(trimmed)
+          }
+        } catch (_: Exception) {
+          captures.add(trimmed)
+        }
+        captures.forEachIndexed { index, item ->
+          val quotedWeb = JSONObject.quote(item)
+          android.os.Handler(mainLooper).postDelayed({
+            bridgeWebView?.evaluateJavascript(
+              "(function(r){ if (window.__noteforgeNativeWebCapture) { window.__noteforgeNativeWebCapture(r); } else { window.__pendingNativeWebCapture = r; } })($quotedWeb);",
+              null,
+            )
+          }, 160L * index)
+        }
       }
     }, 350)
   }

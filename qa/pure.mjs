@@ -17,8 +17,30 @@ import {
   daysUntilDue,
   describeDeadline,
   formatDeadlineDate,
+  localDateKey,
   sortDeadlines,
 } from "../src/lib/deadlines.ts";
+import {
+  FOCUS_ACTIVE_TIMER_STORAGE_KEY,
+  FOCUS_SESSION_MAX_RECORDS,
+  FOCUS_SESSIONS_STORAGE_KEY,
+  POMODORO_PRESET_MINUTES,
+  appendFocusSession,
+  buildFocusRecord,
+  buildTodayActionItems,
+  computeFocusSummary,
+  focusElapsedSec,
+  focusRemainingSec,
+  formatFocusClock,
+  formatFocusDuration,
+  idleFocusTimer,
+  isPomodoroComplete,
+  loadFocusActiveTimer,
+  loadFocusSessions,
+  normalizeFocusActiveTimer,
+  saveFocusActiveTimer,
+  saveFocusSessions,
+} from "../src/lib/focusTimer.ts";
 import {
   dismissReminderForDay,
   normalizeReminderSettings,
@@ -26,12 +48,47 @@ import {
   shouldShowReminder,
 } from "../src/lib/reminder.ts";
 import {
+  buildMistakeNoteDraft,
+  filterMistakeNotes,
   mistakeMastery,
   mistakeReasonOf,
   mistakeReasonTag,
+  splitMistakeContent,
   splitMistakeTags,
   toggleMistakeReason,
 } from "../src/lib/mistake.ts";
+import {
+  DEFAULT_WEB_BOOKMARKS,
+  WEB_CATEGORY_META,
+  WEB_HUB_STORAGE_KEY,
+  deleteWebBookmark,
+  filterWebBookmarks,
+  loadWebBookmarks,
+  normalizeWebUrl,
+  parseWebCapturePayload,
+  resetDefaultBookmarks,
+  saveWebBookmarks,
+  upsertWebBookmark,
+} from "../src/lib/webHub.ts";
+import { extractReadableMarkdownFromHtml } from "../src/lib/webClipper.ts";
+import {
+  LAST_AUTO_WEEK_STORAGE_KEY,
+  LATEST_DIGEST_STORAGE_KEY,
+  WEEKLY_AUTO_REFRESH_STORAGE_KEY,
+  buildExamSprintPrompt,
+  buildLearningDigest,
+  buildWeeklyReportPrompt,
+  generateLocalExamSprintPlan,
+  generateLocalWeeklyReport,
+  getLastAutoWeekKey,
+  isWeeklyAutoRefreshEnabled,
+  loadLatestDigest,
+  saveLatestDigest,
+  setLastAutoWeekKey,
+  setWeeklyAutoRefreshEnabled,
+  shouldAutoRefreshWeeklyDigest,
+  weekKeyOf,
+} from "../src/lib/learningDigest.ts";
 import {
   cleanDraftBody,
   draftFlashcardFromExcerpt,
@@ -162,13 +219,21 @@ import {
 } from "../src/lib/vocab.ts";
 import {
   DICT_CACHE_KEY,
+  WORD_ENCOUNTERS_STORAGE_KEY,
+  WRITING_LEVELS,
+  buildWritingCorrectionPrompt,
+  extractCorrectionPhrases,
   findLocalVocabCard,
+  getHighFreqWords,
+  getWordEncounter,
   isSingleEnglishWord,
   looksEnglishText,
   lookupWord,
   lookupWordWithAiContext,
   parseAiWordJson,
   parseDictionaryApiJson,
+  recordWordEncounter,
+  splitArticleSentences,
   tokenizeArticleParagraphs,
   translateWithAi,
   wordMatchesVocab,
@@ -394,6 +459,286 @@ check("SG-05 错题掌握状态：无闪卡 / 复习中 / 全部进入复习为�
   assert.deepEqual(mistakeMastery("m1", cards), { state: "learning", cardCount: 2 });
   assert.deepEqual(mistakeMastery("m2", cards), { state: "mastered", cardCount: 1 });
   assert.deepEqual(mistakeMastery("m3", cards), { state: "none", cardCount: 0 });
+});
+
+// v1.3 Batch 2: splitMistakeContent / buildMistakeNoteDraft / filterMistakeNotes
+check("v1.3 错题拆分：识别 ## 解析 / ### 解答 / --- 分隔与旧错题段落回退", () => {
+  const structured = splitMistakeContent(
+    "## 题干\n\n求极限 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$\n\n## 解析\n\n用等价无穷小，结果为 1。",
+  );
+  assert.equal(structured.stemMd, "求极限 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$");
+  assert.equal(structured.solutionMd, "用等价无穷小，结果为 1。");
+
+  const altHeading = splitMistakeContent("题目：判断收敛性\n\n### 解答\n\n由比较判别法可知发散。");
+  assert.equal(altHeading.stemMd, "题目：判断收敛性");
+  assert.equal(altHeading.solutionMd, "由比较判别法可知发散。");
+
+  const dashed = splitMistakeContent("求矩阵的秩\n\n---\n\n先做初等行变换再数非零行。");
+  assert.equal(dashed.stemMd, "求矩阵的秩");
+  assert.equal(dashed.solutionMd, "先做初等行变换再数非零行。");
+
+  const legacyOne = splitMistakeContent("把行阶梯形的非零行数数错了。");
+  assert.equal(legacyOne.stemMd, "把行阶梯形的非零行数数错了。");
+  assert.equal(legacyOne.solutionMd, "");
+
+  const legacyImage = splitMistakeContent(
+    "![第 3 页错题](noteforge-clip://a.png)\n\n![第 3 页补充](noteforge-clip://b.png)\n\n正确做法是先做初等行变换。",
+  );
+  assert.ok(legacyImage.stemMd.includes("noteforge-clip://a.png"));
+  assert.ok(legacyImage.stemMd.includes("noteforge-clip://b.png"));
+  assert.equal(legacyImage.solutionMd, "正确做法是先做初等行变换。");
+
+  const legacyParagraph = splitMistakeContent(
+    "求下列极限。\n\n![配图](noteforge-clip://c.png)\n\n由洛必达法则可得结果。",
+  );
+  assert.ok(legacyParagraph.stemMd.includes("求下列极限。"));
+  assert.ok(legacyParagraph.stemMd.includes("noteforge-clip://c.png"));
+  assert.equal(legacyParagraph.solutionMd, "由洛必达法则可得结果。");
+});
+
+check("v1.3 错题草稿：生成 ## 题干 / ## 解析 / 来源锚点与错因标签，且可被重新拆分", () => {
+  const draft = buildMistakeNoteDraft({
+    stemMd: "求极限 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$",
+    solutionMd: "等价无穷小替换后为 1。",
+    docLink: "doc:d1#9",
+    reason: "计算失误",
+    extraTags: ["高数", "错因：概念不清"],
+  });
+  assert.equal(draft.noteType, "mistake");
+  assert.equal(draft.title, "求极限 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$");
+  assert.ok(draft.contentMd.includes("## 题干"));
+  assert.ok(draft.contentMd.includes("## 解析"));
+  assert.ok(draft.contentMd.includes("[[doc:d1#9]]"));
+  assert.ok(draft.tags.includes("高数"));
+  assert.ok(draft.tags.includes("错因：计算失误"));
+  assert.ok(!draft.tags.includes("错因：概念不清"));
+  const reparsed = splitMistakeContent(draft.contentMd);
+  assert.ok(reparsed.stemMd.includes("求极限"));
+  assert.ok(reparsed.stemMd.includes("[[doc:d1#9]]"));
+  assert.equal(reparsed.solutionMd, "等价无穷小替换后为 1。");
+
+  const noSolution = buildMistakeNoteDraft({
+    stemMd: "![截图](noteforge-clip://shot.png)",
+    docLink: "[[doc:d2#4]]",
+  });
+  assert.equal(noSolution.title, "错题整理");
+  assert.ok(noSolution.contentMd.includes("[[doc:d2#4]]"));
+  assert.equal(splitMistakeContent(noSolution.contentMd).solutionMd, "");
+  assert.equal(noSolution.tags.length, 0);
+});
+
+check("v1.3 错题筛选：仅保留 mistake 笔记，支持课程 / 错因 / 掌握状态，未掌握优先", () => {
+  const notes = [
+    { id: "m2", courseId: "c1", noteType: "mistake", tags: ["错因：概念不清"], updatedAt: "2026-12-20T10:00:00Z" },
+    { id: "m1", courseId: "c1", noteType: "mistake", tags: ["高数", "错因：计算失误"], updatedAt: "2026-12-19T10:00:00Z" },
+    { id: "m3", courseId: "c2", noteType: "mistake", tags: ["错因：计算失误"], updatedAt: "2026-12-18T10:00:00Z" },
+    { id: "n1", courseId: "c1", noteType: "note", tags: ["错因：计算失误"], updatedAt: "2026-12-21T10:00:00Z" },
+  ];
+  const cards = [
+    { id: "c1", noteId: "m1", state: 0 },
+    { id: "c2", noteId: "m2", state: 2 },
+  ];
+  assert.deepEqual(
+    filterMistakeNotes(notes, cards, {}).map((n) => n.id),
+    ["m3", "m1", "m2"],
+  );
+  assert.deepEqual(
+    filterMistakeNotes(notes, cards, { courseId: "c1" }).map((n) => n.id),
+    ["m1", "m2"],
+  );
+  assert.deepEqual(
+    filterMistakeNotes(notes, cards, { reason: "计算失误" }).map((n) => n.id),
+    ["m3", "m1"],
+  );
+  assert.deepEqual(
+    filterMistakeNotes(notes, cards, { mastery: "unmastered" }).map((n) => n.id),
+    ["m3", "m1"],
+  );
+  assert.deepEqual(
+    filterMistakeNotes(notes, cards, { mastery: "none" }).map((n) => n.id),
+    ["m3"],
+  );
+  assert.deepEqual(
+    filterMistakeNotes(notes, cards, { mastery: "learning" }).map((n) => n.id),
+    ["m1"],
+  );
+  assert.deepEqual(
+    filterMistakeNotes(notes, cards, { mastery: "mastered" }).map((n) => n.id),
+    ["m2"],
+  );
+});
+
+// v1.3 Batch 3: Web Hub URL safety, bookmarks, capture payloads
+check("v1.3 学习 Web URL 规范化：自动补 https，仅允许 http/https 并拦截危险协议", () => {
+  assert.equal(normalizeWebUrl("www.bilibili.com"), "https://www.bilibili.com/");
+  assert.equal(normalizeWebUrl("  https://www.icourse163.org/  "), "https://www.icourse163.org/");
+  assert.equal(normalizeWebUrl("http://example.com/a?b=1"), "http://example.com/a?b=1");
+  assert.equal(normalizeWebUrl("example.com:8080/path"), "https://example.com:8080/path");
+  assert.equal(normalizeWebUrl("javascript:alert(1)"), null);
+  assert.equal(normalizeWebUrl("JavaScript:alert(1)"), null);
+  assert.equal(normalizeWebUrl("file:///C:/secret.txt"), null);
+  assert.equal(normalizeWebUrl("data:text/html,<h1>x</h1>"), null);
+  assert.equal(normalizeWebUrl("vbscript:msgbox(1)"), null);
+  assert.equal(normalizeWebUrl("ftp://example.com/file.pdf"), null);
+  assert.equal(normalizeWebUrl(""), null);
+  assert.equal(normalizeWebUrl("not a url"), null);
+});
+
+check("v1.3 学习 Web 内置书签：网课 5 / 网盘 4 / 学术 3 / 免费网页 AI 6，且不含账号凭据", () => {
+  assert.equal(DEFAULT_WEB_BOOKMARKS.length, 18);
+  assert.equal(DEFAULT_WEB_BOOKMARKS.filter((b) => b.category === "course").length, 5);
+  assert.equal(DEFAULT_WEB_BOOKMARKS.filter((b) => b.category === "drive").length, 4);
+  assert.equal(DEFAULT_WEB_BOOKMARKS.filter((b) => b.category === "academic").length, 3);
+  assert.equal(DEFAULT_WEB_BOOKMARKS.filter((b) => b.category === "ai").length, 6);
+  const urls = DEFAULT_WEB_BOOKMARKS.map((b) => b.url);
+  assert.ok(urls.includes("https://www.bilibili.com/v/knowledge/"));
+  assert.ok(urls.includes("https://www.icourse163.org/"));
+  assert.ok(urls.includes("https://www.xuetangx.com/"));
+  assert.ok(urls.includes("https://i.chaoxing.com/"));
+  assert.ok(urls.includes("https://ocw.mit.edu/"));
+  assert.ok(urls.includes("https://pan.quark.cn/"));
+  assert.ok(urls.includes("https://pan.baidu.com/"));
+  assert.ok(urls.includes("https://www.alipan.com/"));
+  assert.ok(urls.includes("https://onedrive.live.com/"));
+  assert.ok(urls.includes("https://arxiv.org/"));
+  assert.ok(urls.includes("https://scholar.google.com/"));
+  assert.ok(urls.includes("https://www.cnki.net/"));
+  assert.ok(DEFAULT_WEB_BOOKMARKS.every((b) => b.builtIn === true));
+  assert.ok(DEFAULT_WEB_BOOKMARKS.every((b) => !b.url.includes("@")));
+  assert.ok(DEFAULT_WEB_BOOKMARKS.every((b) => !/token=|password|passwd/i.test(b.url)));
+});
+
+check("v1.3 学习 Web 书签：增删改 / 分类与关键词过滤 / 恢复默认 / localStorage 持久化", () => {
+  const defaults = loadWebBookmarks();
+  assert.equal(defaults.length, 18);
+  assert.notEqual(defaults, DEFAULT_WEB_BOOKMARKS);
+
+  const added = upsertWebBookmark(defaults, {
+    id: "custom-jw",
+    name: "",
+    url: "jw.example.edu.cn",
+  });
+  assert.equal(added.length, 19);
+  const custom = added.find((b) => b.id === "custom-jw");
+  assert.equal(custom.url, "https://jw.example.edu.cn/");
+  assert.equal(custom.name, "jw.example.edu.cn");
+  assert.equal(custom.category, "custom");
+  assert.equal(custom.builtIn, false);
+
+  const edited = upsertWebBookmark(added, {
+    id: "custom-jw",
+    name: "学校教务系统",
+    url: "https://jw.example.edu.cn/",
+    category: "academic",
+    description: "选课与成绩查询",
+    defaultCourseId: "c1",
+  });
+  const editedItem = edited.find((b) => b.id === "custom-jw");
+  assert.equal(editedItem.name, "学校教务系统");
+  assert.equal(editedItem.category, "academic");
+  assert.equal(editedItem.defaultCourseId, "c1");
+
+  // Invalid URL leaves the list unchanged.
+  const unchanged = upsertWebBookmark(edited, { id: "bad", name: "坏链接", url: "javascript:alert(1)" });
+  assert.equal(unchanged.length, edited.length);
+
+  assert.equal(filterWebBookmarks(edited, "drive", "").length, 4);
+  assert.ok(filterWebBookmarks(edited, "all", "网盘").some((b) => b.name === "夸克网盘"));
+  assert.equal(filterWebBookmarks(edited, "all", "arxiv").length, 1);
+  assert.equal(filterWebBookmarks(edited, "academic", "教务").length, 1);
+
+  const removed = deleteWebBookmark(edited, "custom-jw");
+  assert.equal(removed.length, 18);
+  assert.ok(!removed.some((b) => b.id === "custom-jw"));
+
+  // Stub localStorage to verify persistence, corrupted JSON fallback and reset defaults.
+  const store = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: (key) => store.delete(key),
+    },
+  };
+  try {
+    assert.equal(loadWebBookmarks().length, 18);
+    const saved = saveWebBookmarks(removed);
+    assert.equal(saved.length, 18);
+    assert.ok(store.has(WEB_HUB_STORAGE_KEY));
+    assert.equal(loadWebBookmarks().length, 18);
+    const hidden = saveWebBookmarks(deleteWebBookmark(loadWebBookmarks(), "builtin-bilibili"));
+    assert.equal(hidden.length, 17);
+    assert.equal(loadWebBookmarks().length, 17);
+    const restored = resetDefaultBookmarks();
+    assert.equal(restored.length, 18);
+    assert.ok(restored.some((b) => b.id === "builtin-bilibili"));
+    assert.equal(loadWebBookmarks().length, 18);
+    store.set(WEB_HUB_STORAGE_KEY, "{broken-json");
+    assert.equal(loadWebBookmarks().length, 18);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+check("v1.3 学习 Web 原生回传 payload：校验截屏 / 抓取文字 / 下载三类 JSON", () => {
+  const shot = parseWebCapturePayload(
+    JSON.stringify({
+      kind: "screenshot",
+      action: "mistake",
+      courseId: "c1",
+      courseName: "高等数学",
+      fileName: "web_1.png",
+      imagePath: "/data/clips/web_1.png",
+      pageUrl: "https://www.bilibili.com/video/BV1",
+      pageTitle: "网课",
+      note: "计算失误",
+      reason: "计算失误",
+    }),
+  );
+  assert.equal(shot.kind, "screenshot");
+  assert.equal(shot.action, "mistake");
+  assert.equal(shot.fileName, "web_1.png");
+  assert.equal(shot.courseId, "c1");
+  assert.equal(shot.pageUrl, "https://www.bilibili.com/video/BV1");
+  assert.equal(shot.reason, "计算失误");
+
+  const shotBadAction = parseWebCapturePayload(
+    JSON.stringify({ kind: "screenshot", action: "delete-everything", imagePath: "/x.png" }),
+  );
+  assert.equal(shotBadAction.action, "note");
+  assert.equal(parseWebCapturePayload(JSON.stringify({ kind: "screenshot", action: "note" })), null);
+  assert.equal(parseWebCapturePayload("not-json"), null);
+  assert.equal(parseWebCapturePayload(JSON.stringify({ kind: "unknown" })), null);
+  assert.equal(parseWebCapturePayload("null"), null);
+
+  const shotDangerUrl = parseWebCapturePayload(
+    JSON.stringify({ kind: "screenshot", imagePath: "/x.png", pageUrl: "javascript:alert(1)" }),
+  );
+  assert.equal(shotDangerUrl.pageUrl, null);
+
+  const longText = "正".repeat(60000);
+  const text = parseWebCapturePayload(
+    JSON.stringify({ kind: "text", courseId: "c1", pageTitle: "课表", pageUrl: "jw.example.edu.cn", text: longText }),
+  );
+  assert.equal(text.kind, "text");
+  assert.equal(text.text.length, 50000);
+  assert.equal(text.pageUrl, "https://jw.example.edu.cn/");
+  assert.equal(parseWebCapturePayload(JSON.stringify({ kind: "text", text: "   " })), null);
+
+  const download = parseWebCapturePayload(
+    JSON.stringify({
+      kind: "download",
+      courseId: "c1",
+      courseName: "高等数学",
+      localPath: "/data/cache/web_downloads/book.pdf",
+      fileName: "book.pdf",
+      pageUrl: "https://pan.baidu.com/s/1",
+    }),
+  );
+  assert.equal(download.kind, "download");
+  assert.equal(download.localPath, "/data/cache/web_downloads/book.pdf");
+  assert.equal(download.fileName, "book.pdf");
+  assert.equal(parseWebCapturePayload(JSON.stringify({ kind: "download", fileName: "book.pdf" })), null);
 });
 
 // SG-07: default flashcard drafts
@@ -1888,6 +2233,16 @@ check("v1.4 网页课表：parseHtmlTimetable 解析 HTML 表格 / 文本 / 内�
   assert.equal(physics.weekType, "even");
   assert.equal(physics.location, "理B-101");
 
+  // 1b) 纯中文地点（无数字）不应被拆成第二门课程
+  const venueRes = parseHtmlTimetable(`<html><body><table>
+    <tr><th>节次</th><th>周一</th><th>周二</th><th>周三</th><th>周四</th><th>周五</th></tr>
+    <tr><td>第3-4节</td><td></td><td></td><td></td><td>体育<br>1-16周<br>体育馆<br>刘老师</td><td></td></tr>
+  </table></body></html>`);
+  assert.equal(venueRes.slots.length, 1);
+  assert.equal(venueRes.slots[0].courseName, "体育");
+  assert.equal(venueRes.slots[0].location, "体育馆");
+  assert.equal(venueRes.slots[0].teacher, "刘老师");
+
   // 2) 纯文本模式：课程名 周次(单双) 教室 老师
   const textRes = parseHtmlTimetable("周一 第1-2节 高等数学 1-16周(单) 教一-203 张老师\n周三 第3-4节 线性代数 1-16周 教二-305 李老师");
   assert.equal(textRes.slots.length, 2);
@@ -1945,6 +2300,70 @@ check("v1.4 网页课表：parseHtmlTimetable 解析 HTML 表格 / 文本 / 内�
   const blankRes = parseHtmlTimetable("   ");
   assert.equal(blankRes.slots.length, 0);
   assert.ok(typeof blankRes.message === "string" && blankRes.message.includes("空"));
+});
+
+check("v1.6 课表网页导入：上午/下午/晚上分组列 + 跨行课程格不串列，多段周次拆分，教师/地点/课程名分离", () => {
+  // 还原强智系教务课表：左侧「时间」列用 rowspan 合并 4 行（上午/下午/晚上）+「节次」列 1-12，
+  // 课程格只在起始节次出现一次（rowspan 合并），从分组第二行开始的课程格此前会整体左移一列。
+  const rows = [];
+  for (let p = 1; p <= 12; p += 1) {
+    const cells = [];
+    const dayCells = { 1: "", 2: "", 3: "" };
+    if (p === 1) cells.push(`<td rowspan="4">上午</td>`);
+    if (p === 5) cells.push(`<td rowspan="4">下午</td>`);
+    if (p === 9) cells.push(`<td rowspan="4">晚上</td>`);
+    cells.push(`<td>${p}</td>`);
+    const mon = { 5: [4, "电子产品制造T1｛ 4-5、7-9、11-13周[教师:付蔚,地点:仙桃数据谷C205]｝"], 9: [3, "模式识别理论与技术T2｛ 3-18周[教师:古长军,地点:仙桃数据谷C304]｝"] };
+    const tue = { 3: [2, "新时代中国特色社会主义理论与实践T2｛ 3-17周[教师:何晓亮,地点:仙桃数据谷C205]｝"], 5: [2, "ICT学术英语T3｛ 3-18周[教师:雷雪梅,地点:仙桃数据谷C211]｝"], 9: [3, "线性系统理论T1｛ 3-18周[教师:蔡林沁,地点:仙桃数据谷C304]｝"] };
+    const wed = { 5: [3, "矩阵分析T1｛ 2-17周[教师:秦超,地点:仙桃数据谷C205]｝"] };
+    const sun = { 3: [2, "新时代中国特色社会主义理论与实践T2｛ 16周[教师:何晓亮,地点:仙桃数据谷C211]｝"] };
+    const emit = (spec) => {
+      if (spec[p]) cells.push(`<td rowspan="${spec[p][0]}">${spec[p][1]}</td>`);
+      else if (!Object.keys(spec).some((k) => Number(k) < p && Number(k) + spec[k][0] > p)) cells.push("<td>&nbsp;</td>");
+    };
+    emit(mon);
+    emit(tue);
+    emit(wed);
+    cells.push("<td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td>");
+    emit(sun);
+    rows.push(`<tr>${cells.join("")}</tr>`);
+  }
+  const html = `<html><body>
+    <div class="ui_border ui_state_visible"><table><tr><td><div class="ui_title">系统通知</div></td></tr></table></div>
+    <table id="ctl00_contentParent_dgListWs" border="1">
+      <tr><th>时间</th><th>节次</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th></tr>
+      ${rows.join("\n")}
+    </table>
+  </body></html>`;
+  const res = parseHtmlTimetable(html);
+  assert.equal(res.slots.length, 9); // 电子产品制造T1 的「4-5、7-9、11-13周」拆为 3 条，其余 6 格各 1 条
+  const find = (name, extra) =>
+    res.slots.find((s) => s.courseName === name && (!extra || Object.entries(extra).every(([k, v]) => s[k] === v)));
+  const theoryTue = find("新时代中国特色社会主义理论与实践T2", { weekday: 2, startPeriod: 3, endPeriod: 4, startWeek: 3, endWeek: 17 });
+  assert.ok(theoryTue, "周二 3-17 周的新时代课程应落在星期二（不能因 rowspan 分组左移到星期一）");
+  assert.equal(theoryTue.location, "仙桃数据谷C205");
+  assert.equal(theoryTue.teacher, "何晓亮");
+  const theorySun = find("新时代中国特色社会主义理论与实践T2", { weekday: 7, startWeek: 16, endWeek: 16 });
+  assert.ok(theorySun, "周日 16 周的课程应落在星期日（不能左移到星期六）");
+  assert.equal(theorySun.location, "仙桃数据谷C211");
+  for (const [sw, ew] of [[4, 5], [7, 9], [11, 13]]) {
+    const t = find("电子产品制造T1", { weekday: 1, startPeriod: 5, endPeriod: 8, startWeek: sw, endWeek: ew });
+    assert.ok(t, `电子产品制造T1 应拆出独立时段 ${sw}-${ew} 周`);
+    assert.equal(t.teacher, "付蔚");
+    assert.equal(t.location, "仙桃数据谷C205");
+  }
+  const ict = find("ICT学术英语T3", { weekday: 2, startPeriod: 5, endPeriod: 6, startWeek: 3, endWeek: 18 });
+  assert.ok(ict);
+  assert.equal(ict.teacher, "雷雪梅");
+  const matrix = find("矩阵分析T1", { weekday: 3, startPeriod: 5, endPeriod: 7, startWeek: 2, endWeek: 17 });
+  assert.ok(matrix);
+  assert.equal(matrix.location, "仙桃数据谷C205");
+  const pattern = find("模式识别理论与技术T2", { weekday: 1, startPeriod: 9, endPeriod: 11 });
+  assert.ok(pattern && pattern.teacher === "古长军" && pattern.location === "仙桃数据谷C304");
+  const linear = find("线性系统理论T1", { weekday: 2, startPeriod: 9, endPeriod: 11 });
+  assert.ok(linear && linear.teacher === "蔡林沁" && linear.location === "仙桃数据谷C304");
+  // 课程名不应混入教师 / 地点 / 括号残片
+  assert.ok(res.slots.every((s) => !/[｛｝\[\]【】]|何晓亮|付蔚|仙桃/.test(s.courseName)));
 });
 
 // ---------------------------------------------------------------------------
@@ -2017,6 +2436,255 @@ check("v1.5 英文精读：解析 Free Dictionary API JSON 与 AI 语境 JSON", 
   assert.equal(ai.meaning, "好奇心");
   assert.equal(ai.exampleTranslation, "好奇心是记忆的引擎。");
   assert.equal(parseAiWordJson("纯文本释义").meaning, "纯文本释义");
+});
+
+// ---------------------------------------------------------------------------
+// v1.3 首页学习驾驶舱：专注计时记录 / 周统计 / 今日行动流
+// ---------------------------------------------------------------------------
+
+function focusRecord(overrides = {}) {
+  const base = {
+    id: "focus-1",
+    courseId: "c1",
+    courseName: "高等数学",
+    mode: "pomodoro",
+    durationSec: 1500,
+    startedAt: new Date(2026, 11, 29, 8, 35, 0).toISOString(),
+    endedAt: new Date(2026, 11, 29, 9, 0, 0).toISOString(),
+  };
+  return { ...base, ...overrides };
+}
+
+function actionSlot(overrides = {}) {
+  return {
+    startTime: "10:00",
+    endTime: "10:45",
+    status: "ongoing",
+    ...overrides,
+    slot: {
+      id: "s1",
+      courseName: "高等数学",
+      courseId: "c1",
+      weekday: 2,
+      startPeriod: 3,
+      endPeriod: 4,
+      startWeek: 1,
+      endWeek: 18,
+      weekType: "all",
+      location: "教一-101",
+      teacher: "张老师",
+      color: "#3d5d82",
+      ...(overrides.slot || {}),
+    },
+  };
+}
+
+check("v1.3 专注统计：今日 / 本周分钟数、连续天数与按课程周排行", () => {
+  const now = new Date(2026, 11, 29, 10, 0, 0); // 周二，本周一为 12-28
+  const records = [
+    focusRecord({ id: "r1", endedAt: new Date(2026, 11, 29, 9, 0, 0).toISOString(), durationSec: 1500 }),
+    focusRecord({ id: "r2", courseId: "c2", courseName: "数据结构", endedAt: new Date(2026, 11, 29, 8, 0, 0).toISOString(), durationSec: 900 }),
+    focusRecord({ id: "r3", endedAt: new Date(2026, 11, 28, 20, 0, 0).toISOString(), durationSec: 1800 }),
+    // 上周日 / 周六：不计入本周，但用于连续专注天数
+    focusRecord({ id: "r4", endedAt: new Date(2026, 11, 27, 20, 0, 0).toISOString(), durationSec: 600 }),
+    focusRecord({ id: "r5", courseId: "c2", courseName: "数据结构", endedAt: new Date(2026, 11, 26, 20, 0, 0).toISOString(), durationSec: 1200 }),
+  ];
+  const summary = computeFocusSummary(records, now);
+  assert.equal(summary.todaySec, 2400);
+  assert.equal(summary.todayMinutes, 40);
+  assert.equal(summary.weekSec, 4200);
+  assert.equal(summary.weekMinutes, 70);
+  assert.equal(summary.streakDays, 4);
+  assert.deepEqual(
+    summary.courses.map((c) => [c.courseName, c.durationSec, c.minutes]),
+    [
+      ["高等数学", 3300, 55],
+      ["数据结构", 900, 15],
+    ],
+  );
+
+  // 今天还没开始专注：连续天数仍从昨天延续，今日为 0
+  const nextDay = computeFocusSummary(records, new Date(2026, 11, 30, 10, 0, 0));
+  assert.equal(nextDay.todaySec, 0);
+  assert.equal(nextDay.streakDays, 4);
+  assert.equal(nextDay.weekSec, 4200);
+
+  // 断签后连续天数为 0；0 秒与损坏记录不计入
+  const broken = computeFocusSummary(
+    [
+      focusRecord({ id: "old", endedAt: new Date(2026, 11, 20, 9, 0, 0).toISOString() }),
+      focusRecord({ id: "zero", endedAt: new Date(2026, 11, 29, 9, 0, 0).toISOString(), durationSec: 0 }),
+      focusRecord({ id: "bad", endedAt: "not-a-date" }),
+    ],
+    now,
+  );
+  assert.equal(broken.todaySec, 0);
+  assert.equal(broken.weekSec, 0);
+  assert.equal(broken.streakDays, 0);
+  assert.equal(broken.courses.length, 0);
+});
+
+check("v1.3 专注计时格式化：MM:SS 与 Xh Ym 展示", () => {
+  assert.equal(formatFocusClock(0), "00:00");
+  assert.equal(formatFocusClock(65), "01:05");
+  assert.equal(formatFocusClock(3600), "60:00");
+  assert.equal(formatFocusClock(-5), "00:00");
+  assert.equal(formatFocusDuration(0), "0m");
+  assert.equal(formatFocusDuration(59), "0m");
+  assert.equal(formatFocusDuration(65), "1m");
+  assert.equal(formatFocusDuration(3600), "1h 0m");
+  assert.equal(formatFocusDuration(5400), "1h 30m");
+});
+
+check("v1.3 专注记录持久化：localStorage 键名、容错解析与最近 500 条上限", () => {
+  const store = vocabFakeStore();
+  const many = Array.from({ length: FOCUS_SESSION_MAX_RECORDS + 5 }, (_, i) =>
+    focusRecord({
+      id: `r-${i}`,
+      startedAt: new Date(2026, 11, 29, 8, 0, 0).toISOString(),
+      endedAt: new Date(2026, 11, 29, 8, 25, 0).toISOString(),
+    }),
+  );
+  const saved = saveFocusSessions(many, store);
+  assert.equal(saved.length, FOCUS_SESSION_MAX_RECORDS);
+  const raw = store.getItem(FOCUS_SESSIONS_STORAGE_KEY);
+  assert.ok(raw && JSON.parse(raw).length === FOCUS_SESSION_MAX_RECORDS);
+  const loaded = loadFocusSessions(store);
+  assert.equal(loaded.length, FOCUS_SESSION_MAX_RECORDS);
+  assert.equal(loaded[0].id, "r-5");
+  assert.equal(loaded[loaded.length - 1].id, `r-${FOCUS_SESSION_MAX_RECORDS + 4}`);
+
+  const appended = appendFocusSession(loaded, focusRecord({ id: "r-new" }));
+  assert.equal(appended.length, FOCUS_SESSION_MAX_RECORDS);
+  assert.equal(appended[appended.length - 1].id, "r-new");
+  assert.equal(appended[0].id, "r-6");
+
+  const malformed = vocabFakeStore();
+  malformed.setItem(FOCUS_SESSIONS_STORAGE_KEY, "{not json");
+  assert.deepEqual(loadFocusSessions(malformed), []);
+  malformed.setItem(
+    FOCUS_SESSIONS_STORAGE_KEY,
+    JSON.stringify([{ id: "ok", mode: "stopwatch", durationSec: 120, startedAt: "2026-12-29T08:00:00.000Z", endedAt: "2026-12-29T08:02:00.000Z", courseId: null, courseName: "" }, { id: "bad", mode: "x" }]),
+  );
+  const normalized = loadFocusSessions(malformed);
+  assert.equal(normalized.length, 1);
+  assert.equal(normalized[0].courseName, "自由专注");
+});
+
+check("v1.3 专注计时状态锁：运行中计时器可序列化续走、暂停累计、番茄钟到点判定", () => {
+  assert.deepEqual(POMODORO_PRESET_MINUTES, [25, 45, 60]);
+  const idle = idleFocusTimer();
+  assert.equal(idle.status, "idle");
+  assert.equal(idle.mode, "pomodoro");
+  assert.equal(idle.accumulatedSec, 0);
+  assert.equal(focusElapsedSec(idle, 5000), 0);
+
+  // 运行中：按真实时间差计算，暂停后冻结在已累计秒数
+  const running = {
+    ...idle,
+    status: "running",
+    courseId: "c1",
+    courseName: "高等数学",
+    pomodoroMinutes: 25,
+    accumulatedSec: 30,
+    runStartedAt: 1_000_000,
+  };
+  assert.equal(focusElapsedSec(running, 1_000_000 + 45_999), 75);
+  assert.equal(focusRemainingSec(running, 1_000_000 + 45_000), 1500 - 75);
+  assert.equal(isPomodoroComplete(running, 1_000_000 + 45_000), false);
+  assert.equal(isPomodoroComplete(running, 1_000_000 + 1500 * 1000), true);
+  const paused = { ...running, status: "paused", accumulatedSec: 75, runStartedAt: null };
+  assert.equal(focusElapsedSec(paused, 9_999_999), 75);
+  assert.equal(isPomodoroComplete(paused, 9_999_999), false);
+
+  // 正计时不会"到点"
+  const stopwatch = { ...running, mode: "stopwatch" };
+  assert.equal(isPomodoroComplete(stopwatch, 1_000_000 + 9999 * 1000), false);
+  assert.equal(focusRemainingSec(stopwatch, 1_000_000 + 10_000), 40);
+
+  // 落盘 → 读取：running/paused 可恢复，idle 清空键，损坏回退 idle
+  const data = new Map();
+  const kv = {
+    getItem: (key) => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => data.set(key, value),
+    removeItem: (key) => data.delete(key),
+  };
+  assert.equal(loadFocusActiveTimer(kv).status, "idle");
+  saveFocusActiveTimer(running, kv);
+  assert.ok(data.has(FOCUS_ACTIVE_TIMER_STORAGE_KEY));
+  const restored = loadFocusActiveTimer(kv);
+  assert.equal(restored.status, "running");
+  assert.equal(restored.courseId, "c1");
+  assert.equal(restored.courseName, "高等数学");
+  assert.equal(restored.runStartedAt, 1_000_000);
+  saveFocusActiveTimer(paused, kv);
+  assert.equal(loadFocusActiveTimer(kv).status, "paused");
+  assert.equal(loadFocusActiveTimer(kv).accumulatedSec, 75);
+  saveFocusActiveTimer(idle, kv);
+  assert.equal(data.has(FOCUS_ACTIVE_TIMER_STORAGE_KEY), false);
+
+  data.set(FOCUS_ACTIVE_TIMER_STORAGE_KEY, "{broken");
+  assert.equal(loadFocusActiveTimer(kv).status, "idle");
+  assert.equal(normalizeFocusActiveTimer(null), null);
+  // 非预设时长 / running 但缺 runStartedAt → 纠正
+  const repaired = normalizeFocusActiveTimer({
+    mode: "stopwatch",
+    pomodoroMinutes: 99,
+    status: "running",
+    accumulatedSec: -5,
+    runStartedAt: null,
+    courseId: 123,
+  });
+  assert.equal(repaired.mode, "stopwatch");
+  assert.equal(repaired.pomodoroMinutes, 25);
+  assert.equal(repaired.status, "paused");
+  assert.equal(repaired.accumulatedSec, 0);
+  assert.equal(repaired.courseId, "");
+
+  // 结束记录：startedAt 由 endedAt 倒推，课程名空则记「自由专注」
+  const endedAtMs = Date.parse("2026-12-29T10:25:00.000Z");
+  const rec = buildFocusRecord({ mode: "pomodoro", courseId: "c1", courseName: " ", durationSec: 1500, endedAtMs });
+  assert.equal(rec.courseName, "自由专注");
+  assert.equal(rec.durationSec, 1500);
+  assert.equal(rec.startedAt, "2026-12-29T10:00:00.000Z");
+  assert.equal(rec.endedAt, "2026-12-29T10:25:00.000Z");
+});
+
+check("v1.3 今日行动流：DDL / 上课 / 到期复习合并并按优先级排序", () => {
+  const now = new Date(2026, 11, 29, 10, 0, 0);
+  const todaySlots = [
+    actionSlot({ slot: { id: "s0", courseName: "早八" }, startTime: "08:00", endTime: "08:45", status: "done" }),
+    actionSlot({ slot: { id: "s1", courseName: "高等数学" }, startTime: "10:00", endTime: "10:45", status: "ongoing" }),
+    actionSlot({ slot: { id: "s2", courseName: "线性代数", courseId: "c3" }, startTime: "14:00", endTime: "14:45", status: "later" }),
+  ];
+  const deadlines = [
+    { id: "d-overdue", courseId: "c1", title: "已逾期作业", dueDate: "2026-12-28", done: false, createdAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z" },
+    { id: "d-today", courseId: "c1", title: "今天交报告", dueDate: "2026-12-29", done: false, createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z" },
+    { id: "d-soon", courseId: "c2", title: "两天后小测", dueDate: "2026-12-31", done: false, createdAt: "2026-12-22T00:00:00.000Z", updatedAt: "2026-12-22T00:00:00.000Z" },
+    { id: "d-far", courseId: "c2", title: "五天后截止", dueDate: "2027-01-05", done: false, createdAt: "2026-12-23T00:00:00.000Z", updatedAt: "2026-12-23T00:00:00.000Z" },
+    { id: "d-done", courseId: "c2", title: "已完成事项", dueDate: "2026-12-29", done: true, createdAt: "2026-12-24T00:00:00.000Z", updatedAt: "2026-12-24T00:00:00.000Z" },
+  ];
+  const flashcards = [
+    { id: "f1", courseId: "c1", noteId: null, excerptId: null, frontMd: "a", backMd: "b", sourceType: "manual", tags: [], state: 0, due: "2026-12-29T08:00:00.000Z", stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" },
+    { id: "f2", courseId: "c2", noteId: null, excerptId: null, frontMd: "c", backMd: "d", sourceType: "manual", tags: ["vocab"], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" },
+    { id: "f3", courseId: "c2", noteId: null, excerptId: null, frontMd: "e", backMd: "f", sourceType: "manual", tags: [], state: 2, due: "2027-01-05T08:00:00.000Z", stability: 0, difficulty: 0, reps: 2, lapses: 0, lastReview: null, createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" },
+  ];
+
+  const items = buildTodayActionItems({ todaySlots, deadlines, flashcards, now });
+  assert.deepEqual(
+    items.map((item) => item.id),
+    ["deadline:d-overdue", "deadline:d-today", "class:s1", "review:due", "class:s2", "deadline:d-soon"],
+  );
+  assert.ok(items.every((item, index) => index === 0 || items[index - 1].priority <= item.priority));
+  assert.equal(items[0].tone, "urgent");
+  assert.equal(items[2].actionLabel, "去上课");
+  assert.equal(items[2].subtitle, "10:00 - 10:45 · 教一-101");
+  assert.equal(items[3].title, "复习 2 张到期卡片");
+  assert.equal(items[3].actionLabel, "去复习");
+  assert.equal(items[5].actionLabel, "去处理 DDL");
+  assert.ok(!items.some((item) => item.id.includes("s0") || item.id.includes("d-far") || item.id.includes("d-done")));
+
+  assert.deepEqual(buildTodayActionItems({ todaySlots: [], deadlines: [], flashcards: [], now }), []);
 });
 
 const asyncChecks = [];
@@ -2131,6 +2799,409 @@ await checkAsync("v1.5 英文精读：AI 语境详解与段落翻译，未配置
     () => lookupWord("curiosity", "context", [], { lookupOnline: async () => { throw new Error("网络不可用"); } }, vocabFakeStore()),
     /AI 语境释义|未配置/,
   );
+});
+
+// v1.3 Batch 4: high-frequency words, dictation sentences, web clipper, learning digest, AI bookmarks
+
+check("v1.3 Batch 4 高频生词：跨文章累加次数、记录出处、按次数降序筛选", () => {
+  const store = new Map();
+  const fake = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+  };
+  assert.equal(recordWordEncounter("Curiosity", "Article A", fake).count, 1);
+  assert.equal(recordWordEncounter("curiosity", "Article B", fake).count, 2);
+  assert.equal(recordWordEncounter("Deliberate", "Article A", fake).count, 1);
+  assert.equal(recordWordEncounter("deliberate", "Article B", fake).count, 2);
+  assert.equal(recordWordEncounter("curiosity!", "Article C", fake).count, 3);
+  const freq = getHighFreqWords(2, fake);
+  assert.deepEqual(freq.map((item) => item.word), ["curiosity", "deliberate"]);
+  assert.equal(freq[0].count, 3);
+  assert.ok(freq[0].sources.includes("Article A"));
+  assert.ok(freq[0].sources.includes("Article C"));
+  assert.equal(getWordEncounter("curiosity", fake).count, 3);
+  assert.equal(getHighFreqWords(3, fake).length, 1);
+  assert.ok(store.get(WORD_ENCOUNTERS_STORAGE_KEY).includes("curiosity"));
+  assert.equal(recordWordEncounter("   ", "x", fake), null);
+});
+
+check("v1.3 Batch 4 精听逐句切分：splitArticleSentences 保留句末标点与引号", () => {
+  const sentences = splitArticleSentences(
+    "Curiosity is the engine. It drives memory!\n\nIs it enough?  \n\nYes.",
+  );
+  assert.deepEqual(sentences, [
+    "Curiosity is the engine.",
+    "It drives memory!",
+    "Is it enough?",
+    "Yes.",
+  ]);
+  assert.deepEqual(splitArticleSentences("   "), []);
+  assert.deepEqual(splitArticleSentences(""), []);
+  assert.deepEqual(splitArticleSentences('He said "Go." Then he left.'), [
+    'He said "Go."',
+    "Then he left.",
+  ]);
+  assert.equal(splitArticleSentences("Pi is 3.14 roughly. Done.").length, 2);
+});
+
+check("v1.3 Batch 4 写作批改：Prompt 档位与地道表达提取", () => {
+  const prompt = buildWritingCorrectionPrompt("I very like it.", "ielts");
+  assert.ok(prompt.includes("雅思"));
+  assert.ok(prompt.includes("I very like it."));
+  assert.ok(prompt.includes("逐句修改对照"));
+  assert.equal(WRITING_LEVELS.length, 4);
+  const phrases = extractCorrectionPhrases(
+    "## 地道表达\n- **be fond of**：喜欢\n- **a sense of achievement**：成就感\n| **take delight in** | 乐于 |",
+  );
+  assert.ok(phrases.includes("be fond of"));
+  assert.ok(phrases.includes("a sense of achievement"));
+  assert.ok(phrases.includes("take delight in"));
+});
+
+check("v1.3 Batch 4 网页剪藏：清洗脚本/导航/页脚并保留标题、列表、代码、引用、链接与英文判定", () => {
+  const html = `<!doctype html><html><head><title>Deliberate Practice &amp; Memory</title><style>.x{color:red}</style></head><body>
+    <nav><a href="/home">Home</a></nav>
+    <article>
+      <h1>Deliberate Practice</h1>
+      <p>Learning a language requires <strong>deliberate</strong> practice. See <a href="https://example.com/guide">the guide</a>.</p>
+      <h2>Key Steps</h2>
+      <ul><li>Focus on weakness</li><li>Get feedback</li></ul>
+      <blockquote>Small moments compound.</blockquote>
+      <pre><code>const x = 1 &lt; 2;</code></pre>
+      <!-- hidden comment -->
+      <script>alert("evil")</script>
+    </article>
+    <footer>Copyright 2026</footer>
+    <aside>Ad</aside>
+  </body></html>`;
+  const page = extractReadableMarkdownFromHtml(html, "https://example.com/article");
+  assert.equal(page.title, "Deliberate Practice & Memory");
+  assert.ok(page.markdown.includes("# Deliberate Practice"));
+  assert.ok(page.markdown.includes("**deliberate**"));
+  assert.ok(page.markdown.includes("[the guide](https://example.com/guide)"));
+  assert.ok(page.markdown.includes("## Key Steps"));
+  assert.ok(page.markdown.includes("- Focus on weakness"));
+  assert.ok(page.markdown.includes("- Get feedback"));
+  assert.ok(page.markdown.includes("> Small moments compound."));
+  assert.ok(page.markdown.includes("```\nconst x = 1 < 2;\n```"));
+  assert.ok(page.markdown.endsWith("> 原文链接：https://example.com/article"));
+  assert.ok(!page.markdown.includes("alert"));
+  assert.ok(!page.markdown.includes("Copyright"));
+  assert.ok(!page.markdown.includes("Home"));
+  assert.equal(page.isMostlyEnglish, true);
+
+  const zh = extractReadableMarkdownFromHtml(
+    "<html><body><h1>高等数学笔记</h1><p>这是一段中文内容，包含极限与导数。</p></body></html>",
+    "https://example.cn/note",
+  );
+  assert.equal(zh.isMostlyEnglish, false);
+  assert.ok(zh.markdown.includes("# 高等数学笔记"));
+  assert.ok(zh.markdown.endsWith("> 原文链接：https://example.cn/note"));
+});
+
+check("v1.3 Batch 4 学习摘要：buildLearningDigest 聚合专注/DDL/考试/错题错因/闪卡生词", () => {
+  const fmt = (y, m, d) => `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const now = new Date(2026, 11, 29, 12, 0, 0);
+  const nowMs = now.getTime();
+  const digest = buildLearningDigest({
+    courses: [
+      {
+        id: "c1",
+        name: "高等数学",
+        semester: "2026 秋",
+        color: "#000",
+        status: "active",
+        examDate: fmt(2026, 12, 31),
+        sortOrder: 0,
+        noteCount: 0,
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "c2",
+        name: "大学英语",
+        semester: "2026 秋",
+        color: "#111",
+        status: "active",
+        sortOrder: 1,
+        noteCount: 0,
+        createdAt: "",
+        updatedAt: "",
+      },
+    ],
+    deadlines: [
+      { id: "d1", courseId: "c1", title: "高数期中", dueDate: fmt(2026, 12, 30), done: false, createdAt: "", updatedAt: "" },
+      { id: "d2", courseId: "c1", title: "已完成作业", dueDate: fmt(2026, 12, 30), done: true, createdAt: "", updatedAt: "" },
+      { id: "d3", courseId: "c1", title: "远期 DDL", dueDate: fmt(2027, 2, 1), done: false, createdAt: "", updatedAt: "" },
+    ],
+    notes: [
+      {
+        id: "n1",
+        courseId: "c1",
+        title: "极限错题",
+        contentMd: "## 题干\n\n求极限\n\n## 解析\n\n等价无穷小",
+        noteType: "mistake",
+        tags: ["错因：概念不清"],
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      },
+      {
+        id: "n2",
+        courseId: "c1",
+        title: "积分错题",
+        contentMd: "## 题干\n\n求积分\n\n## 解析\n\n分部积分",
+        noteType: "mistake",
+        tags: ["错因：计算失误"],
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      },
+      {
+        id: "n3",
+        courseId: "c2",
+        title: "阅读错题",
+        contentMd: "## 题干\n\n主旨题\n\n## 解析\n\n定位首段",
+        noteType: "mistake",
+        tags: ["错因：概念不清"],
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      },
+    ],
+    flashcards: [
+      {
+        id: "f1",
+        courseId: "c1",
+        noteId: "n2",
+        frontMd: "求积分",
+        backMd: "分部积分",
+        sourceType: "manual",
+        tags: [],
+        state: 2,
+        due: "2027-01-05T00:00:00.000Z",
+        stability: 5,
+        difficulty: 4,
+        reps: 3,
+        lapses: 0,
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "f2",
+        courseId: "c1",
+        noteId: "n1",
+        frontMd: "求极限",
+        backMd: "等价无穷小",
+        sourceType: "manual",
+        tags: [],
+        state: 1,
+        due: "2026-12-01T00:00:00.000Z",
+        stability: 1,
+        difficulty: 7.5,
+        reps: 2,
+        lapses: 3,
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "f3",
+        courseId: "c2",
+        noteId: null,
+        frontMd: "curiosity",
+        backMd: "好奇心",
+        sourceType: "vocab",
+        tags: ["vocab"],
+        state: 0,
+        due: "2026-12-20T00:00:00.000Z",
+        stability: 0,
+        difficulty: 5,
+        reps: 0,
+        lapses: 0,
+        createdAt: "",
+        updatedAt: "",
+      },
+    ],
+    focusRecords: [
+      {
+        id: "r1",
+        courseId: "c1",
+        courseName: "高等数学",
+        mode: "pomodoro",
+        durationSec: 1800,
+        startedAt: new Date(nowMs - 5400_000).toISOString(),
+        endedAt: new Date(nowMs - 3600_000).toISOString(),
+      },
+      {
+        id: "r2",
+        courseId: "c2",
+        courseName: "大学英语",
+        mode: "pomodoro",
+        durationSec: 900,
+        startedAt: new Date(nowMs - 9000_000).toISOString(),
+        endedAt: new Date(nowMs - 7200_000).toISOString(),
+      },
+      {
+        id: "r3",
+        courseId: "c1",
+        courseName: "高等数学",
+        mode: "pomodoro",
+        durationSec: 3600,
+        startedAt: new Date(nowMs - 9 * 86400_000).toISOString(),
+        endedAt: new Date(nowMs - 9 * 86400_000 + 3600_000).toISOString(),
+      },
+    ],
+    timetableConfig: {
+      semesterStart: "2026-09-01",
+      periods: [],
+      slots: [
+        { id: "s1", weekday: 2, startPeriod: 1, endPeriod: 2, courseName: "高等数学", color: "#000" },
+      ],
+    },
+    now,
+  });
+
+  assert.equal(digest.windowDays, 7);
+  assert.equal(digest.focus.totalMinutes, 45);
+  assert.equal(digest.focus.activeDays, 1);
+  assert.equal(digest.focus.streakDays, 1);
+  assert.equal(digest.focus.courses[0].courseName, "高等数学");
+  assert.equal(digest.focus.courses[0].minutes, 30);
+  assert.equal(digest.focus.courses[0].sharePct, 67);
+  assert.equal(digest.focus.courses[1].sharePct, 33);
+
+  assert.equal(digest.deadlines.length, 1);
+  assert.equal(digest.deadlines[0].title, "高数期中");
+  assert.equal(digest.deadlines[0].daysLeft, 1);
+  assert.equal(digest.exams.length, 1);
+  assert.equal(digest.exams[0].courseName, "高等数学");
+  assert.equal(digest.exams[0].daysLeft, 2);
+
+  assert.equal(digest.mistakes.total, 3);
+  assert.equal(digest.mistakes.unmastered, 2);
+  assert.equal(digest.mistakes.topReasons[0].reason, "概念不清");
+  assert.equal(digest.mistakes.topReasons[0].count, 2);
+  const mathMistakes = digest.mistakes.byCourse.find((item) => item.courseId === "c1");
+  assert.equal(mathMistakes.unmastered, 1);
+  assert.ok(mathMistakes.unmasteredTitles.includes("极限错题"));
+
+  assert.equal(digest.flashcards.total, 3);
+  assert.equal(digest.flashcards.due, 2);
+  assert.equal(digest.flashcards.highLapse, 1);
+  assert.equal(digest.flashcards.vocabTotal, 1);
+  assert.equal(digest.flashcards.vocabDue, 1);
+  assert.equal(digest.notes.total, 3);
+  assert.equal(digest.notes.recentCount, 3);
+  assert.equal(digest.todayClassCount, 1);
+
+  const weekly = generateLocalWeeklyReport(digest);
+  assert.ok(weekly.title.includes("本周学习复盘"));
+  assert.ok(weekly.markdown.includes("分科专注时长"));
+  assert.ok(weekly.markdown.includes("| 高等数学 | 30 分钟 | 67% |"));
+  assert.ok(weekly.markdown.includes("错因 Top 3"));
+  assert.ok(weekly.markdown.includes("概念不清"));
+  assert.ok(weekly.markdown.includes("高数期中"));
+  assert.ok(weekly.markdown.includes("下周行动建议"));
+
+  const sprint = generateLocalExamSprintPlan(digest, "c1");
+  assert.equal(sprint.days, 2);
+  assert.equal(sprint.dailyTasks.length, 2);
+  assert.equal(sprint.courseId, "c1");
+  assert.ok(sprint.title.includes("高等数学"));
+  assert.ok(sprint.title.includes("剩余 2 天"));
+  assert.ok(sprint.markdown.includes("每日冲刺清单"));
+  assert.ok(sprint.markdown.includes("第 1 天"));
+  assert.ok(sprint.markdown.includes("错题重刷"));
+  assert.ok(sprint.markdown.includes("闪卡复习"));
+  assert.ok(sprint.dailyTasks[0].mistakes.some((title) => title.includes("极限错题")));
+  assert.ok(sprint.dailyTasks[0].deadlines.some((title) => title.includes("高数期中")));
+  assert.ok(sprint.dailyTasks.every((task) => task.focusMinutes > 0));
+
+  const farDigest = {
+    ...digest,
+    exams: [{ ...digest.exams[0], daysLeft: 30, dueDate: "2027-01-28" }],
+  };
+  const farPlan = generateLocalExamSprintPlan(farDigest, "c1");
+  assert.equal(farPlan.days, 7);
+  assert.equal(farPlan.dailyTasks.length, 7);
+
+  const weeklyPrompt = buildWeeklyReportPrompt(digest);
+  assert.ok(weeklyPrompt.includes("近 7 天"));
+  assert.ok(weeklyPrompt.includes("高等数学"));
+  assert.ok(weeklyPrompt.includes("概念不清"));
+  const sprintPrompt = buildExamSprintPrompt(digest, "c1");
+  assert.ok(sprintPrompt.includes("高等数学"));
+  assert.ok(sprintPrompt.includes("每日任务清单"));
+});
+
+check("v1.3 Batch 4 学习摘要持久化：latest digest / 每周自动刷新开关与周 key", () => {
+  const store = new Map();
+  const fake = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+  };
+  const saved = saveLatestDigest(
+    { kind: "weekly", title: "本周学习复盘", markdown: "## 测试复盘", savedAt: 123 },
+    fake,
+  );
+  assert.equal(saved.title, "本周学习复盘");
+  assert.ok(store.has(LATEST_DIGEST_STORAGE_KEY));
+  const loaded = loadLatestDigest(fake);
+  assert.equal(loaded.kind, "weekly");
+  assert.equal(loaded.markdown, "## 测试复盘");
+  store.set(LATEST_DIGEST_STORAGE_KEY, "{broken");
+  assert.equal(loadLatestDigest(fake), null);
+
+  assert.equal(isWeeklyAutoRefreshEnabled(fake), false);
+  setWeeklyAutoRefreshEnabled(true, fake);
+  assert.equal(isWeeklyAutoRefreshEnabled(fake), true);
+  assert.ok(store.has(WEEKLY_AUTO_REFRESH_STORAGE_KEY));
+
+  const weekKey = weekKeyOf(new Date(2026, 11, 29));
+  assert.equal(weekKey, "2026-12-28");
+  assert.equal(shouldAutoRefreshWeeklyDigest("", new Date(2026, 11, 29)), true);
+  assert.equal(shouldAutoRefreshWeeklyDigest(weekKey, new Date(2026, 11, 30)), false);
+  assert.equal(shouldAutoRefreshWeeklyDigest(weekKey, new Date(2027, 0, 4)), true);
+  setLastAutoWeekKey(weekKey, fake);
+  assert.equal(getLastAutoWeekKey(fake), weekKey);
+  assert.ok(store.has(LAST_AUTO_WEEK_STORAGE_KEY));
+});
+
+check("v1.3 Batch 4 免费网页 AI 书签：ai 分类、openExternal 标记与系统浏览器外链", () => {
+  const ai = DEFAULT_WEB_BOOKMARKS.filter((b) => b.category === "ai");
+  assert.equal(ai.length, 6);
+  const names = ai.map((b) => b.name);
+  for (const name of ["DeepSeek", "Kimi", "豆包", "通义千问", "Gemini", "ChatGPT"]) {
+    assert.ok(names.includes(name), `missing AI bookmark ${name}`);
+  }
+  const byName = (name) => ai.find((b) => b.name === name);
+  assert.equal(byName("DeepSeek").url, "https://chat.deepseek.com/");
+  assert.equal(byName("Kimi").url, "https://kimi.moonshot.cn/");
+  assert.equal(byName("豆包").url, "https://www.doubao.com/chat/");
+  assert.equal(byName("通义千问").url, "https://tongyi.aliyun.com/qianwen/");
+  assert.equal(byName("Gemini").url, "https://gemini.google.com/");
+  assert.equal(byName("ChatGPT").url, "https://chatgpt.com/");
+  assert.equal(byName("Gemini").openExternal, true);
+  assert.equal(byName("ChatGPT").openExternal, true);
+  assert.ok(!byName("DeepSeek").openExternal);
+  assert.ok(!byName("Kimi").openExternal);
+  assert.ok(WEB_CATEGORY_META.some((item) => item.value === "ai"));
+  assert.equal(filterWebBookmarks(DEFAULT_WEB_BOOKMARKS, "ai", "").length, 6);
+
+  const store = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: (key) => store.delete(key),
+    },
+  };
+  try {
+    saveWebBookmarks(loadWebBookmarks());
+    const loaded = loadWebBookmarks();
+    assert.equal(loaded.find((b) => b.name === "Gemini").openExternal, true);
+    assert.equal(loaded.find((b) => b.name === "ChatGPT").openExternal, true);
+    assert.ok(!loaded.find((b) => b.name === "DeepSeek").openExternal);
+  } finally {
+    delete globalThis.window;
+  }
 });
 
 const failed = checks.filter((item) => !item.ok);

@@ -19,6 +19,9 @@
 # AndroidManifest 中声明的 Activity 入口
 -keep class com.noteforge.zhishu.MainActivity { *; }
 -keep class com.noteforge.zhishu.NativeInkActivity { *; }
+-keep class com.noteforge.zhishu.StudyWebActivity { *; }
+-keep class com.noteforge.zhishu.StudyWebActivity$* { *; }
+-keepclassmembers class com.noteforge.zhishu.StudyWebActivity$* { *; }
 -keep class com.noteforge.zhishu.TauriActivity { *; }
 
 # 原生手写 / PDF 画布 View（XML / 代码反射与 JNI 回调入口）

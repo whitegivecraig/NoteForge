@@ -799,6 +799,9 @@ export const api = {
   checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
   /** v1.1.5：用系统默认浏览器打开 http / https 链接（Release 页或安装包）。 */
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  /** v1.3 Batch 3：桌面端独立学习 Web 窗口（Android 走 NativeBridge.openStudyWeb）。 */
+  openStudyWebWindow: (url: string, title: string) =>
+    invoke<void>("open_study_web_window", { url, title }),
   getTimetable: () => invoke<string | null>("get_timetable"),
   saveTimetable: (payloadJson: string) => invoke<void>("save_timetable", { payloadJson }),
   /** v1.4：直连抓取课表网页（Rust 侧带 15s 超时、4MB 上限与浏览器 UA，规避 WebView CORS）。 */

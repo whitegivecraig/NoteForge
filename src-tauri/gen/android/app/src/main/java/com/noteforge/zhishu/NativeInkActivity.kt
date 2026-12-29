@@ -946,12 +946,18 @@ class NativeInkActivity : AppCompatActivity() {
     var consumed = false
     AlertDialog.Builder(this)
       .setTitle("区域截图（第 $currentPage 页）")
-      .setItems(arrayOf("交给 Harness 解题", "截图记笔记（存为摘录）")) { _, which ->
+      .setItems(
+        arrayOf(
+          "交给 Harness 解题",
+          "截图记笔记（存为摘录）",
+          "收入错题本（联动 FSRS 重刷）",
+        ),
+      ) { _, which ->
         consumed = true
-        if (which == 0) {
-          showHarnessDialog(cropBitmap = bmp)
-        } else {
-          saveRegionClipNote(bmp)
+        when (which) {
+          0 -> showHarnessDialog(cropBitmap = bmp)
+          1 -> saveRegionClipNote(bmp)
+          else -> showMistakeReasonDialog(bmp)
         }
       }
       .setNegativeButton("取消") { _, _ ->
@@ -963,12 +969,40 @@ class NativeInkActivity : AppCompatActivity() {
       .show()
   }
 
-  /** Saves the cropped region as a local excerpt clip and queues it for the note list. */
-  private fun saveRegionClipNote(bmp: Bitmap) {
+  /** Lightweight mistake-reason picker before saving a region clip as a mistake note. */
+  private fun showMistakeReasonDialog(bmp: Bitmap) {
+    val reasons = arrayOf("概念不清", "计算失误", "审题偏差", "记忆遗忘", "方法不会", "暂不选")
+    var handled = false
+    AlertDialog.Builder(this)
+      .setTitle("选择错因（联动 FSRS 重刷）")
+      .setItems(reasons) { _, which ->
+        handled = true
+        val reason = if (which == reasons.size - 1) "" else reasons[which]
+        saveRegionClipNote(bmp, asMistake = true, mistakeReason = reason)
+      }
+      .setNegativeButton("取消") { _, _ ->
+        if (!handled) recycleBitmapQuietly(bmp)
+      }
+      .setOnCancelListener {
+        if (!handled) recycleBitmapQuietly(bmp)
+      }
+      .show()
+  }
+
+  /** Saves the cropped region as a local excerpt clip (or a structured mistake note) and queues it for the main UI. */
+  private fun saveRegionClipNote(
+    bmp: Bitmap,
+    asMistake: Boolean = false,
+    mistakeReason: String = "",
+  ) {
     val docId = intent.getStringExtra(EXTRA_DOC_ID) ?: ""
     val docTitle = intent.getStringExtra(EXTRA_TITLE) ?: "手写演算本"
     val page = currentPage
-    Toast.makeText(this, "正在保存截图摘录…", Toast.LENGTH_SHORT).show()
+    Toast.makeText(
+      this,
+      if (asMistake) "正在保存错题截图…" else "正在保存截图摘录…",
+      Toast.LENGTH_SHORT,
+    ).show()
     Thread {
       val clipsDir = File(filesDir.parentFile ?: filesDir, "clips").apply { mkdirs() }
       val capFile = File(clipsDir, "clip-region-${System.currentTimeMillis()}.png")
@@ -980,18 +1014,33 @@ class NativeInkActivity : AppCompatActivity() {
         return@Thread
       }
       val payload = JSONObject().apply {
-        put("title", "$docTitle · 第 $page 页截图")
+        put(
+          "title",
+          if (asMistake) "$docTitle · 第 $page 页错题截图" else "$docTitle · 第 $page 页截图",
+        )
         put("sourceDocId", if (docId.isNotBlank() && docId != "default") docId else JSONObject.NULL)
         put("sourcePage", page)
         put("fileName", capFile.name)
         put("capturePath", capFile.absolutePath)
+        if (asMistake) {
+          put("asMistake", true)
+          put("mistakeReason", mistakeReason)
+        }
       }
       getSharedPreferences(PREFS_HARNESS_BRIDGE, MODE_PRIVATE)
         .edit()
         .putString("pending_clip_note_json", payload.toString())
         .apply()
       runOnUiThread {
-        Toast.makeText(this, "截图已保存为摘录，回到主界面后自动加入笔记", Toast.LENGTH_LONG).show()
+        Toast.makeText(
+          this,
+          if (asMistake) {
+            "截图已保存为错题，回到主界面后自动收入错题本"
+          } else {
+            "截图已保存为摘录，回到主界面后自动加入笔记"
+          },
+          Toast.LENGTH_LONG,
+        ).show()
         finish()
       }
     }.start()

@@ -45,6 +45,8 @@ interface AiPanelProps {
   }) => Promise<boolean>;
   /** Bumped after sync/import so model configs pulled from other devices show up without leaving the tab. */
   refreshKey?: number;
+  /** 阅读器划词 / 当前页「问 AI」带入的提问草稿；nonce 变化时写入输入框。 */
+  promptSeed?: { text: string; nonce: number } | null;
 }
 
 const HARNESS_PROVIDER_ID = "__harness__";
@@ -483,6 +485,7 @@ export function AiPanel({
   onSaveAsFlashcard,
   onSendToHarness,
   refreshKey = 0,
+  promptSeed = null,
 }: AiPanelProps) {
   const isMobilePlatform = platform === "android" || platform === "ios";
   const [providers, setProviders] = useState<AiProvider[]>([]);
@@ -513,6 +516,8 @@ export function AiPanel({
   const [lastMatchedTitles, setLastMatchedTitles] = useState<string[]>([]);
 
   const [prompt, setPrompt] = useState("");
+  const promptInputRef = useRef<HTMLInputElement | null>(null);
+  const handledPromptSeedRef = useRef(0);
   const [streamSnap, setStreamSnap] = useState<AiStreamSnapshot | null>(() =>
     getActiveAiStreamSnapshot(),
   );
@@ -576,6 +581,16 @@ export function AiPanel({
   useEffect(() => {
     void refreshProviders().catch((e) => setErrorMsg(errorDetail(e)));
   }, [refreshProviders]);
+
+  // 阅读器划词 / 当前页「问 AI」：把带入的上下文写入提问框并聚焦。
+  useEffect(() => {
+    if (!promptSeed || promptSeed.nonce === handledPromptSeedRef.current) return;
+    handledPromptSeedRef.current = promptSeed.nonce;
+    if (!promptSeed.text.trim()) return;
+    setPrompt((prev) => (prev.trim() ? `${promptSeed.text}\n\n${prev}` : promptSeed.text));
+    const timer = window.setTimeout(() => promptInputRef.current?.focus(), 60);
+    return () => window.clearTimeout(timer);
+  }, [promptSeed]);
 
   // Re-read providers after a sync/import brought configs from another device.
   const providersRefreshKeyRef = useRef(refreshKey);
@@ -1643,6 +1658,7 @@ export function AiPanel({
 
       <form onSubmit={(e) => void handleSend(e)} className="mt-2 flex gap-2">
         <input
+          ref={promptInputRef}
           type="text"
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}

@@ -132,6 +132,7 @@ pub fn run() {
             commands::system::export_exam_sprint_pack,
             commands::system::check_app_update,
             commands::system::open_external_url,
+            commands::system::open_study_web_window,
             commands::system::get_timetable,
             commands::system::save_timetable,
             commands::system::fetch_timetable_url,

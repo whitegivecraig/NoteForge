@@ -16,6 +16,16 @@ import { CheckIcon, LoaderIcon, RefreshIcon, SparkleIcon, TrashIcon, XIcon } fro
 
 export type HarnessSection = "queue" | "flashcards" | "connect";
 
+const REVIEW_PROMPT_TEMPLATE = [
+  "请用 NoteForge 知枢的 get_learning_digest(days=7) 只读工具汇总我近 7 天的学习数据，并写一份「本周学习复盘」：",
+  "1) 总评：专注投入、笔记 / 错题 / 闪卡整体状态与最大问题；",
+  "2) 分科诊断：薄弱课程、错因 Top 3、到期与高频遗忘闪卡；",
+  "3) 临近 DDL 与考试：按剩余天数排优先级；",
+  "4) 下周可执行计划：按天给出错题重刷、闪卡复习、DDL 冲刺与专注时长。",
+  "要求：先调用 get_learning_digest，不要编造数据；输出 Markdown；如需考前冲刺，再按剩余天数（最多 7 天）拆成每日清单。",
+  "（每周固定时间自动复盘或考前冲刺时，直接复用本模板即可。）",
+].join("\n");
+
 interface HarnessPanelProps {
   tasks: HarnessTaskSummary[];
   courses: Course[];
@@ -767,6 +777,35 @@ export function HarnessPanel({
   };
 
   const renderConnect = () => {
+    const renderReviewTemplate = () => (
+      <details
+        data-testid="harness-review-template"
+        className="rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2.5"
+      >
+        <summary className="cursor-pointer text-xs font-bold text-ink-800">
+          定期复盘 Prompt 模板（点击展开 · 一键复制）
+        </summary>
+        <div className="mt-2 flex items-start justify-between gap-2">
+          <p className="text-meta leading-relaxed text-ink-500">
+            每周固定时间或考前把这段 Prompt 发给 Harness，它会调用只读工具 get_learning_digest(days=7) 生成周报与冲刺计划。
+          </p>
+          <button
+            type="button"
+            data-testid="harness-copy-review-template"
+            onClick={() =>
+              void handleCopy("review-template", REVIEW_PROMPT_TEMPLATE, "定期复盘 Prompt 模板")
+            }
+            className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+          >
+            {copiedKey === "review-template" ? <CheckIcon className="h-3 w-3" /> : null}
+            {copiedKey === "review-template" ? "已复制" : "复制"}
+          </button>
+        </div>
+        <pre className="mt-2 max-h-56 overflow-auto rounded-lg bg-ink-900/[0.06] px-2.5 py-2 font-mono text-meta leading-relaxed text-ink-700">
+          <code className="whitespace-pre-wrap">{REVIEW_PROMPT_TEMPLATE}</code>
+        </pre>
+      </details>
+    );
     // Android / mobile builds do not host the local stdio MCP server; they only
     // queue tasks and relay them. Show a clear guide instead of desktop-only
     // "noteforge-mcp not found" diagnostics and self-test controls.
@@ -802,6 +841,7 @@ export function HarnessPanel({
               </div>
             </div>
           )}
+          {renderReviewTemplate()}
         </div>
       );
     }
@@ -1107,6 +1147,8 @@ export function HarnessPanel({
             </pre>
           </div>
         ))}
+
+        {renderReviewTemplate()}
       </div>
     );
   };

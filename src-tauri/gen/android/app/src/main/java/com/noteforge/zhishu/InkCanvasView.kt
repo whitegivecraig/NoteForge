@@ -1773,40 +1773,44 @@ class InkCanvasView(
     }
   }
 
+  private fun readPendingDeletedAnnotationIds(): MutableSet<String> {
+    val result = LinkedHashSet<String>()
+    try {
+      val raw = context
+        .getSharedPreferences(NativeInkActivity.PREFS_INK, Context.MODE_PRIVATE)
+        .getString("pending_deleted_annotations_json", null)
+        ?: return result
+      val arr = JSONArray(raw)
+      for (i in 0 until arr.length()) {
+        val id = arr.optString(i, "").trim()
+        if (id.isNotEmpty()) result.add(id)
+      }
+    } catch (_: Exception) {
+    }
+    return result
+  }
+
+  /**
+   * Queues erased desktop annotation IDs for MainActivity → Rust `delete_annotation`
+   * instead of opening a second read-write SQLite connection to `noteforge.db`.
+   */
   private fun softDeleteDesktopAnnotationsAsync(ids: List<String>) {
     if (ids.isEmpty()) return
     pdfExecutor.execute {
-      val candidates = listOf(
-        File(context.filesDir, "noteforge.db"),
-        File(context.filesDir.parentFile ?: context.filesDir, "noteforge.db"),
-      )
-      val dbFile = candidates.firstOrNull { it.isFile } ?: return@execute
-      var db: SQLiteDatabase? = null
-      try {
-        db = SQLiteDatabase.openDatabase(
-          dbFile.absolutePath,
-          null,
-          SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
-        )
-        val nowIso = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
-          timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }.format(java.util.Date())
-        db.beginTransaction()
+      synchronized(InkCanvasView::class.java) {
         try {
+          val merged = readPendingDeletedAnnotationIds()
           for (id in ids) {
-            db.execSQL(
-              "UPDATE annotations SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
-              arrayOf<Any>(nowIso, nowIso, id),
-            )
+            val trimmed = id.trim()
+            if (trimmed.isNotEmpty()) merged.add(trimmed)
           }
-          db.setTransactionSuccessful()
-        } finally {
-          db.endTransaction()
-        }
-      } catch (_: Exception) {
-      } finally {
-        try {
-          db?.close()
+          val arr = JSONArray()
+          for (id in merged) arr.put(id)
+          context
+            .getSharedPreferences(NativeInkActivity.PREFS_INK, Context.MODE_PRIVATE)
+            .edit()
+            .putString("pending_deleted_annotations_json", arr.toString())
+            .apply()
         } catch (_: Exception) {
         }
       }
@@ -1915,8 +1919,10 @@ class InkCanvasView(
             "WHERE document_id = ? AND deleted_at IS NULL AND anno_type IN ('ink', 'highlight', 'underline')",
           arrayOf(docId),
         ).use { cursor ->
+          val pendingDeleted = readPendingDeletedAnnotationIds()
           while (cursor.moveToNext()) {
             val annoId = cursor.getString(0) ?: continue
+            if (pendingDeleted.contains(annoId)) continue
             val pageNum = cursor.getInt(1)
             val annoType = cursor.getString(2) ?: "ink"
             val colorStr = cursor.getString(3) ?: "#142238"

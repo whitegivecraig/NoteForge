@@ -16,6 +16,7 @@ import type {
   Note,
   NoteSearchHit,
   NoteType,
+  ReviewFlashcardInput,
   UpdateNoteInput,
   WorkspaceHit,
 } from "../lib/api";
@@ -46,6 +47,7 @@ import { FlashcardDraftModal } from "./FlashcardDraftModal";
 import { NOTE_TEMPLATES, type NoteTemplate } from "../lib/noteTemplates";
 import {
   MISTAKE_REASONS,
+  filterMistakeNotes,
   isMistakeUnmastered,
   mistakeMastery,
   mistakeReasonOf,
@@ -53,6 +55,7 @@ import {
   splitMistakeTags,
   toggleMistakeReason,
 } from "../lib/mistake";
+import { MistakePracticeModal } from "./MistakePracticeModal";
 import { draftFlashcardFromNote } from "../lib/flashcardDrafts";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import { SpeakButton } from "./SpeakButton";
@@ -74,11 +77,14 @@ interface NotePanelProps {
   onUpdateNote: (input: UpdateNoteInput) => Promise<boolean>;
   onDeleteNote: (note: Note) => Promise<boolean>;
   onCreateFlashcard?: (input: CreateFlashcardInput) => Promise<boolean>;
+  /** 错题重刷评分：更新关联闪卡的 FSRS 调度。 */
+  onReviewFlashcard?: (input: ReviewFlashcardInput) => Promise<boolean>;
   onNoteRestored?: (note: Note) => void;
   /** All flashcards (any course / due state) for mistake mastery and 「生成闪卡」. */
   flashcards?: Flashcard[];
   /** Opens the reader at a document page (used by [[doc:<id>#<page>]] source links). */
   onOpenDocPage?: (docId: string, page?: number) => void;
+  onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
 type MarkdownBlock =
@@ -1145,12 +1151,16 @@ export function NotePanel({
   onUpdateNote,
   onDeleteNote,
   onCreateFlashcard,
+  onReviewFlashcard,
   onNoteRestored,
   flashcards = [],
   onOpenDocPage,
+  onToast,
 }: NotePanelProps) {
   const [formOpen, setFormOpen] = useState(false);
   const [printOpen, setPrintOpen] = useState(false);
+  const [mistakePrintOpen, setMistakePrintOpen] = useState(false);
+  const [practiceOpen, setPracticeOpen] = useState(false);
   const [historyNoteId, setHistoryNoteId] = useState<string | null>(null);
   const [reciteMode, setReciteMode] = useState(false);
   const [autoOpened, setAutoOpened] = useState(false);
@@ -1267,6 +1277,17 @@ export function NotePanel({
       return true;
     });
   }, [notes, typeFilter, tagFilter, unmasteredOnly, flashcards]);
+
+  // 错题重刷 / 导出错题卷的范围：跟随当前错题筛选（错因、只看未掌握），未掌握优先。
+  const mistakeNotesForPractice = useMemo(() => {
+    const base = typeFilter === "mistake" ? filteredNotes : notes;
+    const reasonTag = tagFilter ? mistakeReasonOf(tagFilter) : null;
+    return filterMistakeNotes(base, flashcards, {
+      courseId: null,
+      reason: reasonTag,
+      mastery: typeFilter === "mistake" && unmasteredOnly ? "unmastered" : "all",
+    });
+  }, [notes, filteredNotes, typeFilter, tagFilter, unmasteredOnly, flashcards]);
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1459,7 +1480,31 @@ export function NotePanel({
             </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+          {(mistakeNotesForPractice.length > 0 || typeFilter === "mistake") && (
+            <>
+              <button
+                type="button"
+                data-testid="mistake-practice-open"
+                onClick={() => setPracticeOpen(true)}
+                disabled={mistakeNotesForPractice.length === 0}
+                title="遮盖解析逐题重刷，按 1–4 评分联动 FSRS"
+                className="rounded-xl border border-vermilion-500/35 bg-vermilion-500/10 px-3 py-2 text-xs font-semibold text-vermilion-600 transition hover:bg-vermilion-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                错题重刷 ({mistakeNotesForPractice.length})
+              </button>
+              <button
+                type="button"
+                data-testid="mistake-print-open"
+                onClick={() => setMistakePrintOpen(true)}
+                disabled={mistakeNotesForPractice.length === 0}
+                title="导出纯题干卷 / 答案解析卷（打印或另存为 PDF）"
+                className="rounded-xl border border-ink-900/15 bg-paper-50 px-3 py-2 text-xs font-semibold text-ink-600 transition hover:bg-ink-900/[0.04] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                导出错题卷
+              </button>
+            </>
+          )}
           <button
             type="button"
             data-testid="print-notes-btn"
@@ -2254,6 +2299,35 @@ export function NotePanel({
         notes={filteredNotes}
         courseName={courseName}
         onClose={() => setPrintOpen(false)}
+      />
+    )}
+    {mistakePrintOpen && (
+      <NotePrintModal
+        title={`${selectedCourse ? selectedCourse.name : "全部课程"} · 错题卷`}
+        subtitle={[
+          "错题重刷",
+          unmasteredOnly ? "仅未掌握" : null,
+          tagFilter ? `标签：${tagFilter}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+        notes={mistakeNotesForPractice}
+        courseName={courseName}
+        initialMode="stem"
+        onClose={() => setMistakePrintOpen(false)}
+      />
+    )}
+    {practiceOpen && (
+      <MistakePracticeModal
+        notes={mistakeNotesForPractice}
+        courses={courses}
+        flashcards={flashcards}
+        onCreateFlashcard={onCreateFlashcard}
+        onReviewFlashcard={onReviewFlashcard}
+        onUpdateNote={onUpdateNote}
+        onOpenDocPage={onOpenDocPage}
+        onToast={onToast}
+        onClose={() => setPracticeOpen(false)}
       />
     )}
     {historyNote && (

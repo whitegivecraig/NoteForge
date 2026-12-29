@@ -679,3 +679,227 @@ export function looksEnglishText(text: string): boolean {
   const cjk = (trimmed.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
   return letters >= 4 && letters > cjk * 2;
 }
+
+// ---------------------------------------------------------------------------
+// v1.3 Batch 4：跨文章高频生词追踪（localStorage: noteforge:word-encounters:v1）
+// ---------------------------------------------------------------------------
+
+export const WORD_ENCOUNTERS_STORAGE_KEY = "noteforge:word-encounters:v1";
+export const HIGH_FREQ_WORD_MIN_COUNT = 2;
+const WORD_ENCOUNTERS_MAX_ENTRIES = 1000;
+
+export interface WordEncounter {
+  word: string;
+  count: number;
+  lastSeenAt: number;
+  sources: string[];
+}
+
+type WordEncounterMap = Record<string, WordEncounter>;
+
+export function readWordEncounters(
+  store: CacheStore | null = defaultStore(),
+): WordEncounterMap {
+  if (!store) return {};
+  try {
+    const raw = store.getItem(WORD_ENCOUNTERS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: WordEncounterMap = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue;
+      const item = value as Partial<WordEncounter>;
+      const word = normalizeLookupWord(typeof item.word === "string" ? item.word : key);
+      if (!word) continue;
+      const count = Number(item.count);
+      out[word] = {
+        word,
+        count: Number.isFinite(count) && count > 0 ? Math.round(count) : 1,
+        lastSeenAt: typeof item.lastSeenAt === "number" && Number.isFinite(item.lastSeenAt)
+          ? item.lastSeenAt
+          : 0,
+        sources: Array.isArray(item.sources)
+          ? item.sources.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 5)
+          : [],
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeWordEncounters(
+  encounters: WordEncounterMap,
+  store: CacheStore | null = defaultStore(),
+): void {
+  if (!store) return;
+  try {
+    const keys = Object.keys(encounters);
+    if (keys.length > WORD_ENCOUNTERS_MAX_ENTRIES) {
+      const sorted = keys.sort(
+        (a, b) => (encounters[a]?.lastSeenAt ?? 0) - (encounters[b]?.lastSeenAt ?? 0),
+      );
+      for (const oldKey of sorted.slice(0, keys.length - WORD_ENCOUNTERS_MAX_ENTRIES)) {
+        delete encounters[oldKey];
+      }
+    }
+    store.setItem(WORD_ENCOUNTERS_STORAGE_KEY, JSON.stringify(encounters));
+  } catch {
+    // 存储不可用或配额已满时仅忽略计数持久化
+  }
+}
+
+/** 记录一次查词遭遇：累加次数并保留最近出处，返回更新后的记录。 */
+export function recordWordEncounter(
+  word: string,
+  sourceTitle?: string,
+  store: CacheStore | null = defaultStore(),
+): WordEncounter | null {
+  const normalized = normalizeLookupWord(word);
+  if (!normalized) return null;
+  const all = readWordEncounters(store);
+  const existing = all[normalized];
+  const title = (sourceTitle ?? "").trim();
+  const sources = existing ? [...existing.sources] : [];
+  if (title && !sources.includes(title)) {
+    sources.push(title);
+    while (sources.length > 3) sources.shift();
+  }
+  const next: WordEncounter = {
+    word: normalized,
+    count: (existing?.count ?? 0) + 1,
+    lastSeenAt: Date.now(),
+    sources,
+  };
+  all[normalized] = next;
+  writeWordEncounters(all, store);
+  return next;
+}
+
+export function getWordEncounter(
+  word: string,
+  store: CacheStore | null = defaultStore(),
+): WordEncounter | null {
+  const normalized = normalizeLookupWord(word);
+  if (!normalized) return null;
+  return readWordEncounters(store)[normalized] ?? null;
+}
+
+/** 按遭遇次数降序返回高频陌生词（默认至少遇到 2 次）。 */
+export function getHighFreqWords(
+  minCount: number = HIGH_FREQ_WORD_MIN_COUNT,
+  store: CacheStore | null = defaultStore(),
+): WordEncounter[] {
+  const threshold = Number.isFinite(minCount) && minCount > 1 ? Math.floor(minCount) : 1;
+  return Object.values(readWordEncounters(store))
+    .filter((item) => item.count >= threshold)
+    .sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      if (b.lastSeenAt !== a.lastSeenAt) return b.lastSeenAt - a.lastSeenAt;
+      return a.word.localeCompare(b.word);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// v1.3 Batch 4：精听 / 听写逐句切分与写作批改 Prompt
+// ---------------------------------------------------------------------------
+
+/** 把整篇文章切分为逐句列表（保留句末标点与引号，忽略空行与多余空白）。 */
+export function splitArticleSentences(text: string): string[] {
+  const normalized = String(text ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\u00a0/g, " ");
+  const paragraphs = normalized
+    .split(/\n\s*\n+/)
+    .map((para) => para.replace(/\s*\n\s*/g, " ").trim())
+    .filter(Boolean);
+  const out: string[] = [];
+  for (const para of paragraphs) {
+    let current = "";
+    for (let i = 0; i < para.length; i += 1) {
+      const ch = para[i];
+      current += ch;
+      const isTerminator =
+        ch === "." || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？";
+      if (!isTerminator) continue;
+      const next = para[i + 1];
+      if (ch === "." && next && !/[\s"'”’)\]]/.test(next)) continue;
+      let j = i + 1;
+      while (j < para.length && /["'”’)\]]/.test(para[j])) {
+        current += para[j];
+        j += 1;
+      }
+      const trimmed = current.trim();
+      if (trimmed) out.push(trimmed);
+      current = "";
+      i = j - 1;
+    }
+    const rest = current.trim();
+    if (rest) out.push(rest);
+  }
+  return out;
+}
+
+export const WRITING_LEVELS = [
+  { id: "cet", label: "四六级" },
+  { id: "kaoyan", label: "考研英语" },
+  { id: "ielts", label: "雅思" },
+  { id: "academic", label: "学术论文" },
+] as const;
+
+export type WritingLevelId = (typeof WRITING_LEVELS)[number]["id"];
+
+export function writingLevelLabel(level: string): string {
+  return WRITING_LEVELS.find((item) => item.id === level)?.label ?? level;
+}
+
+/** 构造写作 / 翻译批改 Prompt（自带 AI 与免费网页 AI 共用）。 */
+export function buildWritingCorrectionPrompt(text: string, level: string): string {
+  const label = writingLevelLabel(level);
+  const body = String(text ?? "").trim();
+  return [
+    `你是资深的英语写作与翻译批改老师，请按「${label}」评分标准批改下面的英文习作。`,
+    "请用 Markdown 输出，结构固定为：",
+    "## 总评",
+    "（给出整体档次 / 预估分数、优点与最关键的 2 个提升点）",
+    "## 逐句修改对照",
+    "（逐句列出：原句 → 修改后句子，并用一句话说明原因）",
+    "## 地道表达",
+    "（用 `- **表达**：中文释义与用法` 列出 3-6 个可替换的地道表达）",
+    "## 提分建议",
+    "（给出 3 条可执行的练习建议）",
+    "",
+    "英文习作：",
+    body || "（未提供正文）",
+  ].join("\n");
+}
+
+/** 从批改 Markdown 中提取「地道表达」条目，供一键加入生词本。 */
+export function extractCorrectionPhrases(markdown: string): string[] {
+  const text = String(markdown ?? "").replace(/\r\n?/g, "\n");
+  const phrases: string[] = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^#{1,6}\s/.test(line)) continue;
+    if (/^\|/.test(line)) {
+      const cells = line.split("|").map((cell) => cell.trim()).filter(Boolean);
+      if (cells.length >= 2 && /^[A-Za-z][A-Za-z'’\- ]{2,48}$/.test(cells[0].replace(/\*\*|`/g, ""))) {
+        const phrase = cells[0].replace(/\*\*|`/g, "").trim();
+        if (phrase.length >= 3 && !phrases.includes(phrase)) phrases.push(phrase);
+      }
+      continue;
+    }
+    const match =
+      /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|`)?([A-Za-z][A-Za-z'’\- ]{2,48})(?:\*\*|`)?\s*(?:[—–:：\-|]|\s—)/.exec(
+        line,
+      );
+    if (!match) continue;
+    const phrase = match[1].replace(/\s+/g, " ").trim();
+    if (phrase.length < 3 || phrase.split(/\s+/).length > 6) continue;
+    if (!phrases.includes(phrase)) phrases.push(phrase);
+  }
+  return phrases.slice(0, 8);
+}

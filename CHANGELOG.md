@@ -2,6 +2,31 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v1.3.0（2026-12-29）— 个人学习集中平台：驾驶舱、错题闭环、学习 Web 与外语进阶（次版本）
+
+- **UI 瘦身与首页「个人学习驾驶舱」视觉升级（`TopBar.tsx`、`DocumentPanel.tsx`、`HomePage.tsx`、`FocusTimerDock.tsx`、`src/lib/focusTimer.ts`）**：
+  - 顶栏大幅精简：课程工作区合并独立「课程空间」按钮与课程名为可点击下拉胶囊 `高等数学 ▾`（彻底告别平板竖屏截断成 `高…`），窄屏/平板右侧收拢为「检索 + 更多」菜单；书架头部压缩为紧凑一行；
+  - 首页重构为宽屏等高驾驶舱：顶部 Hero 聚合下一节课与今日时间线（合并课表、临近 DDL 与到期复习），中区课程空间卡片网格 + 侧栏环形专注计时器（番茄钟/正计时，绑定课程自动记时长并展示周统计）与单词书进度，底部快捷条串联学习 Web 与复盘/冲刺；
+  - 清理摘录卡片与弹窗中「确认删除 / 取消 / 删除」并排重复按钮。
+- **错题本与刷题闭环（`src/lib/mistake.ts`、`MistakePracticeModal.tsx`、`NotePrintModal.tsx`、`DocumentReader.tsx`、`NativeInkActivity.kt`）**：
+  - 桌面阅读器（框选截图与划词）及 Android 原生 PDF 手写页均支持一键 **「收入错题本」**（附错因标签、原页码 `P.N` 回跳并自动生成关联 FSRS 重刷卡）；
+  - 新增沉浸式 **「错题重刷」刷题台**：默认遮盖解析重做 → 揭晓解析（支持行内补写解析）→ 按 1–4 评分联动 FSRS 掌握度；
+  - 打印/导出预览新增 **`完整笔记 | 纯题干卷（带答题留白） | 答案解析卷`** 分离排版，支持考前一键导出/打印纯题干卷与解析卷。
+- **内置「学习 Web」空间（`WebHubPanel.tsx`、`src/lib/webHub.ts`、`StudyWebActivity.kt`、`commands/system.rs`）**：
+  - 首页新增独立 `web` 场景入口，内置网课（B 站/中国大学 MOOC/学堂在线/超星/MIT OCW）、网盘（夸克/百度/阿里/OneDrive）、学术文献与免费网页 AI 书签（支持自由增删改与 `openExternal` 系统浏览器标记，零风控、不拦截 Google/Cloudflare 登录）；
+  - Windows 桌面端采用异步 `open_study_web_window` + 独立 WebView2 数据目录 + `on_new_window` 放行云盘与网课弹窗（彻底修复打开卡死与云空间点不开问题），并支持 `Ctrl+V` 一键粘贴网课截图入课程笔记/错题/Harness；
+  - Android 平板端新增原生 `StudyWebActivity.kt`，支持 Cookie 持久化、桌面/移动 UA 切换、顶栏一键截屏入课程/错题/Harness、抓取网页正文以及拦截 PDF/EPUB 下载自动导入课程书架。
+- **外语学习中心进阶 & 网页一键剪藏（`ArticleReaderPanel.tsx`、`src/lib/wordLookup.ts`、`src/lib/webClipper.ts`）**：
+  - 英文精读新增 **跨文章高频生词追踪**、**精听/听写模式**（基于离线 TTS 逐句循环与倍速 + `spellDiff` 逐字标错）与 **英文写作/翻译批改**（支持自带 AI 模型与 0 API 费免费网页 AI 双通道）；
+  - 新增 **URL 一键剪藏 Markdown**，自动清洗正文一键存为课程笔记或送入英文精读。
+- **学习周报 & 考前冲刺（0 服务器 · 0 API 费默认可用，`src/lib/learningDigest.ts`、`src-tauri/src/mcp_server.rs`）**：
+  - 纯本地算法秒出「本周学习复盘」与「考前 7 天自动冲刺排程」，支持免费网页 AI 剪贴板零风控润色、可选自带 API / Ollama 与 Harness 队列；MCP 服务端新增只读工具 `get_learning_digest`。
+- **阅读器独立悬浮层级与书内多能协同侧栏（`DocumentReader.tsx`、`DocumentPanel.tsx`、`App.tsx`）**：
+  - 页内查找、书签/手写页、截图提示条与报错条全部升级为独立悬浮层（`absolute z-30`），开关时零页面跳动；
+  - 全屏阅读器右侧分屏升级为 **`笔记 | AI 助教 | 闪卡`** 三合一协同侧栏；书外分屏自动收起课程侧栏并修复工具栏右侧「交给 Harness」等按钮被裁切问题。
+- **Android 稳定性加固**：统一 `StudyWebActivity` 截图目录至 `<data_dir>/clips`；Release APK 放行明文 HTTP（确保局域网同步、局域网 Ollama 与校内教务网可用）；`InkCanvasView` 移除独立 SQLite 写连接，橡皮擦除桌面批注改走 SharedPreferences → `MainActivity` → Rust `delete_annotation` 单写入口。
+- **版本号与验证**：`npm run version:set -- 1.3.0` 双端同步；`npx tsc -p tsconfig.json --noEmit`、`cargo test --manifest-path src-tauri/Cargo.toml --offline --locked`（63 单测 + 52 集成 + 1 ignored）、UTC 与本地时区 `qa/pure.mjs`（111/111）、`qa/smoke.mjs`（132/132）、`npm run check:licenses`（226 npm + 443 crates）、`npm run build` 及 Kotlin 编译全通过。
+
 ## v1.2.0（2026-12-29）— 首页、课表中枢、单词本闭环与双端拉通（次版本）
 
 - **全新三层极简导航与默认「首页」（`HomePage.tsx`、`TopBar.tsx`、`App.tsx`）**：

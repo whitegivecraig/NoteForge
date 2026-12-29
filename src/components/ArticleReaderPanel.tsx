@@ -9,21 +9,34 @@ import type {
 } from "../lib/api";
 import {
   isVocabCard,
+  isVocabCourse,
   parseVocabEntry,
   serializeVocabEntry,
   VOCAB_TAG,
 } from "../lib/vocab";
 import {
+  WRITING_LEVELS,
+  buildWritingCorrectionPrompt,
+  extractCorrectionPhrases,
+  getHighFreqWords,
   lookupWord,
   lookupWordWithAiContext,
+  recordWordEncounter,
+  splitArticleSentences,
   tokenizeArticleParagraphs,
   translateWithAi,
   wordMatchesVocab,
+  writingLevelLabel,
   type ArticleParagraph,
   type LookupProviders,
+  type WordEncounter,
   type WordLookupResult,
+  type WritingLevelId,
 } from "../lib/wordLookup";
-import { cleanTextForSpeech } from "../lib/tts";
+import { cleanTextForSpeech, speakText, stopSpeaking } from "../lib/tts";
+import { diffSpellingLetters } from "../lib/spellDiff";
+import { extractReadableMarkdownFromHtml } from "../lib/webClipper";
+import { loadWebBookmarks, normalizeWebUrl } from "../lib/webHub";
 import {
   BookOpenIcon,
   CheckIcon,
@@ -33,6 +46,7 @@ import {
   TrashIcon,
   XIcon,
 } from "./Icons";
+import { MarkdownBody } from "./NotePanel";
 import { SpeakButton } from "./SpeakButton";
 
 const ARTICLES_KEY = "noteforge:reading_articles:v1";
@@ -131,6 +145,30 @@ function translationKey(articleId: string, paragraphIndex: number, text: string)
   return `${articleId}:${paragraphIndex}:${hashText(text)}`;
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // WebView 剪贴板权限缺失时回退 execCommand
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function titleFromText(text: string, fallback: string): string {
   const firstLine = text
     .replace(/\r\n?/g, "\n")
@@ -183,6 +221,7 @@ export function ArticleReaderPanel({
     loading: boolean;
     error: string | null;
     aiLoading: boolean;
+    highFreqCount: number;
   } | null>(null);
   const [addedWords, setAddedWords] = useState<Set<string>>(() => new Set());
   const [savingWord, setSavingWord] = useState(false);
@@ -190,6 +229,47 @@ export function ArticleReaderPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const requestIdRef = useRef(0);
+
+  // v1.3 Batch 4：学习模式（精读查词 / 精听听写 / 写作批改）、高频生词与 URL 剪藏
+  const [studyMode, setStudyMode] = useState<"reading" | "listening" | "writing">("reading");
+  const [highFreqOpen, setHighFreqOpen] = useState(false);
+  const [highFreqList, setHighFreqList] = useState<WordEncounter[]>(() => getHighFreqWords());
+  const [highFreqAdding, setHighFreqAdding] = useState(false);
+
+  const [dictationInputs, setDictationInputs] = useState<Record<number, string>>({});
+  const [dictationChecked, setDictationChecked] = useState<Record<number, boolean>>({});
+  const [listenSpeed, setListenSpeed] = useState<number>(1);
+  const [listenLoop, setListenLoop] = useState(false);
+  const [playingSentence, setPlayingSentence] = useState<number | null>(null);
+  const [revealOriginal, setRevealOriginal] = useState(false);
+  const loopTimerRef = useRef<number | null>(null);
+  const listenLoopRef = useRef(false);
+  const listenSpeedRef = useRef(1);
+  listenLoopRef.current = listenLoop;
+  listenSpeedRef.current = listenSpeed;
+
+  const [writingText, setWritingText] = useState("");
+  const [writingLevel, setWritingLevel] = useState<WritingLevelId>("cet");
+  const [writingBusy, setWritingBusy] = useState(false);
+  const [writingReply, setWritingReply] = useState("");
+  const [writingPaste, setWritingPaste] = useState("");
+  const [writingError, setWritingError] = useState<string | null>(null);
+  const [writingNoteBusy, setWritingNoteBusy] = useState(false);
+  const [writingWebAiId, setWritingWebAiId] = useState<string>(() => {
+    const first = loadWebBookmarks().find((item) => item.category === "ai");
+    return first?.id ?? "";
+  });
+
+  const [clipOpen, setClipOpen] = useState(false);
+  const [clipUrl, setClipUrl] = useState("");
+  const [clipBusy, setClipBusy] = useState(false);
+  const [clipError, setClipError] = useState<string | null>(null);
+  const [clipResult, setClipResult] = useState<{
+    title: string;
+    markdown: string;
+    isMostlyEnglish: boolean;
+    sourceUrl: string;
+  } | null>(null);
 
   const providers = useMemo<LookupProviders>(
     () => ({
@@ -244,6 +324,15 @@ export function ArticleReaderPanel({
     [addedWords, vocabWordSet],
   );
 
+  const sentences = useMemo(() => splitArticleSentences(article.content), [article.content]);
+  const aiBookmarks = useMemo(
+    () => loadWebBookmarks().filter((item) => item.category === "ai"),
+    [],
+  );
+  const selectedWebAi =
+    aiBookmarks.find((item) => item.id === writingWebAiId) ?? aiBookmarks[0] ?? null;
+  const writingPhrases = useMemo(() => extractCorrectionPhrases(writingReply), [writingReply]);
+
   useEffect(() => {
     try {
       localStorage.setItem(ARTICLES_KEY, JSON.stringify(articles));
@@ -274,7 +363,28 @@ export function ArticleReaderPanel({
     setTranslationError(null);
     setVocabError(null);
     setImportError(null);
+    setDictationInputs({});
+    setDictationChecked({});
+    setPlayingSentence(null);
+    setRevealOriginal(false);
+    if (loopTimerRef.current !== null) {
+      window.clearTimeout(loopTimerRef.current);
+      loopTimerRef.current = null;
+    }
+    stopSpeaking();
+    setHighFreqList(getHighFreqWords());
   }, [currentId]);
+
+  useEffect(() => {
+    setSelectedWord(null);
+  }, [studyMode]);
+
+  useEffect(() => {
+    return () => {
+      if (loopTimerRef.current !== null) window.clearTimeout(loopTimerRef.current);
+      stopSpeaking();
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedWord) return;
@@ -382,6 +492,8 @@ export function ArticleReaderPanel({
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
     setVocabError(null);
+    const encounter = recordWordEncounter(word, article.title);
+    setHighFreqList(getHighFreqWords());
     setSelectedWord({
       word,
       display,
@@ -392,6 +504,7 @@ export function ArticleReaderPanel({
       loading: true,
       error: null,
       aiLoading: false,
+      highFreqCount: encounter?.count ?? 0,
     });
     try {
       const result = await lookupWord(word, sentence, cards, providers);
@@ -483,6 +596,318 @@ export function ArticleReaderPanel({
     } finally {
       setSavingWord(false);
     }
+  };
+
+  // v1.3 Batch 4：批量加词 / 听写 / 写作批改 / URL 剪藏
+  const addWordsToVocab = async (
+    items: Array<{ word: string; example?: string; tag?: string }>,
+    successLabel?: string,
+  ): Promise<number> => {
+    const seen = new Set<string>();
+    const pending = items.filter((item) => {
+      const word = item.word.trim();
+      if (!word) return false;
+      const key = word.toLowerCase();
+      if (seen.has(key) || isWordInVocab(word)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (pending.length === 0) {
+      onToast?.("info", "这些词都已在生词本中");
+      return 0;
+    }
+    try {
+      const vocabCourse = await onEnsureVocabCourse();
+      if (!vocabCourse?.id) {
+        onToast?.("error", "无法创建或找到独立课程「单词本」");
+        return 0;
+      }
+      let added = 0;
+      for (const item of pending) {
+        const word = item.word.trim();
+        const draft = serializeVocabEntry(
+          {
+            word,
+            phonetic: "",
+            partOfSpeech: "",
+            meanings: ["（待补充释义）"],
+            example: (item.example ?? "").trim(),
+            exampleTranslation: "",
+            roots: "",
+            source: null,
+          },
+          [VOCAB_TAG, item.tag ?? "英文精读"],
+        );
+        const ok = await onCreateFlashcard({
+          courseId: vocabCourse.id,
+          frontMd: draft.frontMd,
+          backMd: draft.backMd,
+          sourceType: draft.sourceType,
+          tags: draft.tags,
+        });
+        if (ok) {
+          added += 1;
+          setAddedWords((prev) => new Set(prev).add(word.toLowerCase()));
+        }
+      }
+      if (added > 0) {
+        onToast?.(
+          "success",
+          successLabel ? successLabel.replace("{n}", String(added)) : `已把 ${added} 个词加入生词本`,
+        );
+      }
+      return added;
+    } catch (err) {
+      onToast?.("error", err instanceof Error ? err.message : String(err));
+      return 0;
+    }
+  };
+
+  const handleBatchAddHighFreq = async () => {
+    if (highFreqAdding) return;
+    setHighFreqAdding(true);
+    try {
+      const items = highFreqList.map((item) => ({
+        word: item.word,
+        example: item.sources[0] ? `高频出处：${item.sources[0]}` : "",
+        tag: "高频生词",
+      }));
+      await addWordsToVocab(items, "已把 {n} 个高频生词加入单词本");
+      setHighFreqList(getHighFreqWords());
+    } finally {
+      setHighFreqAdding(false);
+    }
+  };
+
+  const clearLoopTimer = () => {
+    if (loopTimerRef.current !== null) {
+      window.clearTimeout(loopTimerRef.current);
+      loopTimerRef.current = null;
+    }
+  };
+
+  const stopListening = () => {
+    clearLoopTimer();
+    stopSpeaking();
+    setPlayingSentence(null);
+  };
+
+  function playSentence(index: number): void {
+    const sentence = sentences[index];
+    if (!sentence) return;
+    clearLoopTimer();
+    stopSpeaking();
+    setPlayingSentence(index);
+    const rate = listenSpeedRef.current;
+    const result = speakText(sentence, "en-US", rate);
+    if (!result.ok) {
+      setPlayingSentence(null);
+      onToast?.(
+        "info",
+        result.reason === "no-voice"
+          ? "当前设备没有可用的离线英语语音包"
+          : "当前环境暂不支持语音朗读",
+      );
+      return;
+    }
+    const words = sentence.split(/\s+/).filter(Boolean).length;
+    const durationMs = Math.max(1200, Math.round((words * 430 + 900) / rate));
+    loopTimerRef.current = window.setTimeout(() => {
+      loopTimerRef.current = null;
+      if (listenLoopRef.current) playSentence(index);
+      else setPlayingSentence((cur) => (cur === index ? null : cur));
+    }, durationMs);
+  }
+
+  const wrongWordsForSentence = (index: number): string[] => {
+    const sentence = sentences[index] ?? "";
+    const typed = (dictationInputs[index] ?? "").toLowerCase();
+    const typedSet = new Set(typed.match(/[a-z]+(?:['’-][a-z]+)*/g) ?? []);
+    const expected = sentence.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g) ?? [];
+    const out: string[] = [];
+    for (const raw of expected) {
+      const norm = raw.toLowerCase().replace(/[’]/g, "'");
+      if (typedSet.has(norm)) continue;
+      if (!out.some((word) => word.toLowerCase() === raw.toLowerCase())) out.push(raw);
+    }
+    return out;
+  };
+
+  const openWebAiBookmark = async (bookmark: (typeof aiBookmarks)[number] | null) => {
+    if (!bookmark) {
+      setWritingError("还没有可用的免费网页 AI 书签");
+      return;
+    }
+    const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (bookmark.openExternal) {
+      try {
+        if (inTauri) await api.openExternalUrl(bookmark.url);
+        else window.open(bookmark.url, "_blank", "noopener,noreferrer");
+        return;
+      } catch {
+        // 回退到学习 Web 窗口
+      }
+    }
+    try {
+      if (inTauri) await api.openStudyWebWindow(bookmark.url, bookmark.name);
+      else window.open(bookmark.url, "_blank", "noopener,noreferrer");
+    } catch {
+      try {
+        window.open(bookmark.url, "_blank", "noopener,noreferrer");
+      } catch {
+        // ignore popup failure
+      }
+    }
+  };
+
+  const handleWritingAiCorrect = async () => {
+    const text = writingText.trim();
+    if (!text) {
+      setWritingError("请先输入要批改的英文段落");
+      return;
+    }
+    if (writingBusy) return;
+    setWritingBusy(true);
+    setWritingError(null);
+    try {
+      const list = (await providers.listAiProviders?.()) ?? [];
+      const provider = list.find((item) => item.isDefault) ?? list[0];
+      if (!provider || !providers.aiChat) {
+        throw new Error("还没配置 AI 模型：可先用下方「免费网页 AI 零成本批改」");
+      }
+      const reply = await providers.aiChat(
+        provider.id,
+        [
+          { role: "system", content: "你是专业的英语写作批改老师，只输出 Markdown 批改结果。" },
+          { role: "user", content: buildWritingCorrectionPrompt(text, writingLevel) },
+        ],
+        0.3,
+      );
+      setWritingReply(String(reply ?? "").trim());
+      onToast?.("success", "AI 批改完成，可一键把地道表达加入生词本");
+    } catch (err) {
+      setWritingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWritingBusy(false);
+    }
+  };
+
+  const handleWritingCopyOpen = async () => {
+    const text = writingText.trim();
+    if (!text) {
+      setWritingError("请先输入要批改的英文段落");
+      return;
+    }
+    setWritingError(null);
+    const prompt = buildWritingCorrectionPrompt(text, writingLevel);
+    const copied = await copyTextToClipboard(prompt);
+    if (!copied) {
+      setWritingError("复制失败，请手动复制 Prompt 或检查剪贴板权限");
+      return;
+    }
+    await openWebAiBookmark(selectedWebAi);
+    onToast?.(
+      "info",
+      "已复制批改 Prompt，请在网页 AI 中粘贴发送，再把回复粘贴到下方框",
+    );
+  };
+
+  const handleWritingApplyPaste = () => {
+    const text = writingPaste.trim();
+    if (!text) {
+      setWritingError("请先粘贴网页 AI 的批改回复");
+      return;
+    }
+    setWritingError(null);
+    setWritingReply(text);
+    setWritingPaste("");
+  };
+
+  const handleWritingAddPhrases = async (phrases: string[]) => {
+    await addWordsToVocab(
+      phrases.map((phrase) => ({ word: phrase, tag: "写作地道表达" })),
+      "已把 {n} 个地道表达加入生词本",
+    );
+  };
+
+  const handleWritingSaveNote = async () => {
+    const content = writingReply.trim();
+    if (!content) {
+      setWritingError("还没有可保存的批改结果");
+      return;
+    }
+    if (writingNoteBusy) return;
+    setWritingNoteBusy(true);
+    setWritingError(null);
+    try {
+      let course = courses.find((item) => !item.deletedAt && !isVocabCourse(item));
+      if (!course) course = (await onEnsureVocabCourse()) ?? undefined;
+      if (!course?.id) throw new Error("还没有课程，请先创建一门课程");
+      const title = `英文写作批改 · ${writingLevelLabel(writingLevel)}`;
+      const contentMd = `# ${title}\n\n## 原文\n\n${writingText.trim() || "（未填写原文）"}\n\n## 批改结果\n\n${content}`;
+      await api.createNote({
+        courseId: course.id,
+        title,
+        contentMd,
+        noteType: "summary",
+        tags: ["英文写作", "写作批改"],
+      });
+      onToast?.("success", `批改结果已保存为「${course.name}」课程笔记`);
+    } catch (err) {
+      setWritingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWritingNoteBusy(false);
+    }
+  };
+
+  const handleFetchClip = async () => {
+    const normalized = normalizeWebUrl(clipUrl);
+    if (!normalized) {
+      setClipError("请输入有效的 http / https 网址");
+      return;
+    }
+    if (clipBusy) return;
+    setClipBusy(true);
+    setClipError(null);
+    try {
+      const html = await api.fetchTimetableUrl(normalized);
+      const extracted = extractReadableMarkdownFromHtml(html, normalized);
+      setClipResult({ ...extracted, sourceUrl: normalized });
+    } catch (err) {
+      setClipError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setClipBusy(false);
+    }
+  };
+
+  const handleClipSaveNote = async () => {
+    if (!clipResult) return;
+    setClipError(null);
+    try {
+      let course = courses.find((item) => !item.deletedAt && !isVocabCourse(item));
+      if (!course) course = (await onEnsureVocabCourse()) ?? undefined;
+      if (!course?.id) throw new Error("还没有课程，请先创建一门课程");
+      await api.createNote({
+        courseId: course.id,
+        title: clipResult.title,
+        contentMd: clipResult.markdown,
+        noteType: "note",
+        tags: ["网页剪藏"],
+      });
+      onToast?.("success", `已剪藏为「${course.name}」课程笔记`);
+    } catch (err) {
+      setClipError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClipSendReading = () => {
+    if (!clipResult) return;
+    saveNewArticle(clipResult.title, clipResult.markdown, `网页剪藏：${clipResult.sourceUrl}`);
+    setClipOpen(false);
+    setClipResult(null);
+    setClipUrl("");
+    setStudyMode("reading");
+    setBilingual(false);
   };
 
   const translateParagraph = useCallback(
@@ -616,6 +1041,181 @@ export function ArticleReaderPanel({
         </div>
       </header>
 
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-900/[0.07] bg-paper-50/60 px-4 py-2">
+        <div
+          role="tablist"
+          aria-label="学习模式"
+          data-testid="article-study-modes"
+          className="flex flex-wrap gap-0.5 rounded-xl bg-ink-900/[0.05] p-0.5"
+        >
+          {(
+            [
+              { id: "reading", label: "精读查词" },
+              { id: "listening", label: "精听听写" },
+              { id: "writing", label: "写作批改" },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={studyMode === item.id}
+              data-testid={`article-study-${item.id}`}
+              onClick={() => setStudyMode(item.id)}
+              className={
+                studyMode === item.id
+                  ? "rounded-lg bg-paper-50 px-3 py-1 text-xs font-semibold text-ink-800 shadow-sm"
+                  : "rounded-lg px-3 py-1 text-xs font-semibold text-ink-500 hover:text-ink-700"
+              }
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="article-highfreq-toggle"
+            aria-pressed={highFreqOpen}
+            onClick={() => {
+              setHighFreqOpen((open) => !open);
+              setHighFreqList(getHighFreqWords());
+            }}
+            className="btn-secondary !min-h-[32px] !px-2.5 !py-1 text-meta"
+          >
+            高频生词{highFreqList.length > 0 ? ` (${highFreqList.length})` : ""}
+          </button>
+          <button
+            type="button"
+            data-testid="article-clip-toggle"
+            aria-pressed={clipOpen}
+            onClick={() => {
+              setClipOpen((open) => !open);
+              setClipError(null);
+            }}
+            className="btn-secondary !min-h-[32px] !px-2.5 !py-1 text-meta"
+          >
+            URL 一键剪藏
+          </button>
+        </div>
+      </div>
+
+      {highFreqOpen && (
+        <div
+          data-testid="article-highfreq-panel"
+          className="border-b border-ink-900/[0.07] bg-paper-50/70 px-4 py-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-ink-700">
+              高频生词 · 跨文章查词 ≥ 2 次自动汇总（{highFreqList.length}）
+            </p>
+            <button
+              type="button"
+              data-testid="article-highfreq-add-all"
+              disabled={highFreqAdding || highFreqList.length === 0}
+              onClick={() => void handleBatchAddHighFreq()}
+              className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta disabled:opacity-50"
+            >
+              {highFreqAdding ? "加入中…" : "一键批量加入单词本"}
+            </button>
+          </div>
+          {highFreqList.length === 0 ? (
+            <p className="mt-2 text-meta text-ink-400">
+              还没有高频生词。在「精读查词」里点击单词查词，遇到 ≥ 2 次的词会自动出现在这里。
+            </p>
+          ) : (
+            <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+              {highFreqList.slice(0, 24).map((item) => (
+                <div
+                  key={item.word}
+                  data-testid={`article-highfreq-item-${item.word}`}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-ink-900/10 bg-paper-50 px-2.5 py-1.5"
+                >
+                  <div className="min-w-0">
+                    <span className="font-mono text-xs font-semibold text-ink-800">{item.word}</span>
+                    <span className="ml-1.5 rounded bg-amber-400/25 px-1.5 py-0.5 text-meta font-semibold text-amber-900">
+                      高频生词 ×{item.count}
+                    </span>
+                    {item.sources.length > 0 && (
+                      <p className="truncate text-meta text-ink-400">最近出处：{item.sources.join(" / ")}</p>
+                    )}
+                  </div>
+                  {isWordInVocab(item.word) && (
+                    <CheckIcon className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {clipOpen && (
+        <div
+          data-testid="article-clip-panel"
+          className="border-b border-ink-900/[0.07] bg-paper-50/70 px-4 py-3"
+        >
+          <p className="text-xs font-semibold text-ink-700">URL 一键剪藏 · 抓取网页并清洗为 Markdown</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <input
+              data-testid="article-clip-url-input"
+              value={clipUrl}
+              onChange={(event) => setClipUrl(event.target.value)}
+              placeholder="粘贴文章 URL，例如 https://example.com/article"
+              className="field min-w-[220px] flex-1 !py-2 text-sm"
+            />
+            <button
+              type="button"
+              data-testid="article-clip-fetch"
+              disabled={clipBusy}
+              onClick={() => void handleFetchClip()}
+              className="btn-primary !min-h-[34px] !px-3.5 !py-1.5 text-xs"
+            >
+              {clipBusy ? "抓取清洗中…" : "抓取并清洗"}
+            </button>
+          </div>
+          {clipError && (
+            <p data-testid="article-clip-error" className="mt-1.5 text-meta text-vermilion-600">
+              {clipError}
+            </p>
+          )}
+          {clipResult && (
+            <div
+              data-testid="article-clip-preview"
+              className="mt-2 rounded-xl border border-ink-900/10 bg-paper-50 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="truncate text-xs font-semibold text-ink-800">{clipResult.title}</p>
+                <span className="rounded bg-ocean-500/10 px-1.5 py-0.5 text-meta font-semibold text-ocean-700">
+                  {clipResult.isMostlyEnglish ? "英文为主 · 可送入精读" : "非英文为主"}
+                </span>
+              </div>
+              <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-paper-100/60 px-2.5 py-2 text-meta leading-relaxed text-ink-600">
+                {clipResult.markdown.slice(0, 1200)}
+              </pre>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="article-clip-save-note"
+                  onClick={() => void handleClipSaveNote()}
+                  className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta"
+                >
+                  存为课程笔记
+                </button>
+                <button
+                  type="button"
+                  data-testid="article-clip-send-reading"
+                  onClick={handleClipSendReading}
+                  className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta"
+                >
+                  送入英文精读
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {importOpen && (
         <div className="border-b border-ink-900/[0.07] bg-paper-50/70 px-4 py-3" data-testid="article-import-panel">
           <div className="flex flex-wrap items-center gap-2">
@@ -746,6 +1346,7 @@ export function ArticleReaderPanel({
             {article.source} · {paragraphs.length} 段
           </span>
         </div>
+        {studyMode === "reading" && (
         <div className="flex flex-wrap items-center gap-1.5">
           <div
             role="tablist"
@@ -801,9 +1402,10 @@ export function ArticleReaderPanel({
             )}
           </button>
         </div>
+        )}
       </div>
 
-      {translationError && (
+      {studyMode === "reading" && translationError && (
         <div
           role="status"
           data-testid="article-translation-error"
@@ -821,6 +1423,7 @@ export function ArticleReaderPanel({
         </div>
       )}
 
+      {studyMode === "reading" && (
       <div className="mx-auto max-w-3xl px-4 py-5 sm:px-6">
         <article className="space-y-5 font-serif text-[17px] leading-[1.95] text-ink-800 sm:text-[18px]">
           {paragraphs.map((para, index) => {
@@ -889,6 +1492,392 @@ export function ArticleReaderPanel({
           })}
         </article>
       </div>
+      )}
+
+      {studyMode === "listening" && (
+        <div className="mx-auto max-w-3xl px-4 py-5 sm:px-6" data-testid="article-listening-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 px-3 py-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-ink-700">倍速</span>
+              {[0.75, 1, 1.25].map((speed) => (
+                <button
+                  key={speed}
+                  type="button"
+                  data-testid={`article-listen-speed-${speed}`}
+                  aria-pressed={listenSpeed === speed}
+                  onClick={() => setListenSpeed(speed)}
+                  className={
+                    listenSpeed === speed
+                      ? "rounded-lg bg-ocean-600 px-2 py-1 text-meta font-semibold text-white"
+                      : "rounded-lg border border-ink-900/10 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-600 hover:border-ocean-500/40"
+                  }
+                >
+                  {speed === 1 ? "1.0x" : `${speed}x`}
+                </button>
+              ))}
+              <button
+                type="button"
+                data-testid="article-listen-loop"
+                aria-pressed={listenLoop}
+                onClick={() => setListenLoop((loop) => !loop)}
+                className={
+                  listenLoop
+                    ? "rounded-lg bg-amber-500/20 px-2 py-1 text-meta font-semibold text-amber-900"
+                    : "rounded-lg border border-ink-900/10 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-600 hover:border-amber-500/40"
+                }
+              >
+                单句循环：{listenLoop ? "开" : "关"}
+              </button>
+              <button
+                type="button"
+                data-testid="article-listen-reveal"
+                aria-pressed={revealOriginal}
+                onClick={() => setRevealOriginal((reveal) => !reveal)}
+                className="rounded-lg border border-ink-900/10 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-600 hover:border-ocean-500/40"
+              >
+                {revealOriginal ? "遮盖原文" : "显示原文"}
+              </button>
+              <button
+                type="button"
+                data-testid="article-listen-stop"
+                onClick={stopListening}
+                className="btn-ghost !min-h-[28px] !px-2 !py-1 text-meta"
+              >
+                停止播放
+              </button>
+            </div>
+            <span className="text-meta text-ink-400">
+              共 {sentences.length} 句 · 默认遮盖原文，核对用逐字 diff 标错
+            </span>
+          </div>
+          {sentences.length === 0 ? (
+            <p className="mt-3 text-meta text-ink-400">当前文章没有可切分的句子。</p>
+          ) : (
+            <div className="mt-3 space-y-2.5">
+              {sentences.map((sentence, index) => {
+                const input = dictationInputs[index] ?? "";
+                const checked = Boolean(dictationChecked[index]);
+                const diff = checked ? diffSpellingLetters(input, sentence) : null;
+                const wrongWords = checked ? wrongWordsForSentence(index) : [];
+                const isPlaying = playingSentence === index;
+                return (
+                  <div
+                    key={`${article.id}-sentence-${index}`}
+                    data-testid={`article-sentence-${index}`}
+                    className="rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-meta font-semibold text-ink-500">第 {index + 1} 句</span>
+                        <button
+                          type="button"
+                          data-testid={`article-listen-play-${index}`}
+                          onClick={() => playSentence(index)}
+                          className="btn-secondary !min-h-[30px] !px-2.5 !py-1 text-meta"
+                        >
+                          {isPlaying ? "播放中…" : "▶ 播放"}
+                        </button>
+                        {listenLoop && isPlaying && (
+                          <span className="text-meta font-semibold text-ocean-700">循环中</span>
+                        )}
+                      </div>
+                    </div>
+                    <p
+                      data-testid={`article-sentence-text-${index}`}
+                      className={
+                        revealOriginal || checked
+                          ? "mt-2 font-serif text-[16px] leading-relaxed text-ink-800"
+                          : "mt-2 select-none font-mono text-sm tracking-[0.25em] text-ink-300"
+                      }
+                    >
+                      {revealOriginal || checked ? sentence : "•••• ••••• •••• ••••••••"}
+                    </p>
+                    <textarea
+                      data-testid={`article-dictation-input-${index}`}
+                      value={input}
+                      onChange={(event) =>
+                        setDictationInputs((prev) => ({ ...prev, [index]: event.target.value }))
+                      }
+                      rows={2}
+                      placeholder="听写这一句，然后点「核对听写」…"
+                      className="field mt-2 w-full !py-2 text-sm leading-relaxed"
+                    />
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid={`article-dictation-check-${index}`}
+                        disabled={!input.trim()}
+                        onClick={() => setDictationChecked((prev) => ({ ...prev, [index]: true }))}
+                        className="btn-primary !min-h-[30px] !px-3 !py-1 text-meta disabled:opacity-50"
+                      >
+                        核对听写
+                      </button>
+                      {checked && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDictationInputs((prev) => ({ ...prev, [index]: "" }));
+                            setDictationChecked((prev) => ({ ...prev, [index]: false }));
+                          }}
+                          className="btn-ghost !min-h-[30px] !px-2.5 !py-1 text-meta"
+                        >
+                          重写
+                        </button>
+                      )}
+                    </div>
+                    {checked && diff && (
+                      <div
+                        data-testid={`article-dictation-diff-${index}`}
+                        className="mt-2 space-y-1.5 rounded-xl border border-ink-900/[0.07] bg-paper-50 px-3 py-2"
+                      >
+                        <p
+                          className={
+                            diff.ok
+                              ? "text-meta font-semibold text-emerald-700"
+                              : "text-meta font-semibold text-amber-800"
+                          }
+                        >
+                          {diff.ok ? "完全正确！" : diff.hint}
+                        </p>
+                        <div>
+                          <p className="text-meta text-ink-400">你的听写</p>
+                          <p className="whitespace-pre-wrap font-mono text-sm leading-relaxed">
+                            {diff.typedSegments.map((segment, segIndex) => (
+                              <span
+                                key={`typed-${segIndex}`}
+                                className={
+                                  segment.kind === "ok"
+                                    ? "text-ink-800"
+                                    : segment.kind === "wrong"
+                                      ? "bg-amber-300/40 text-amber-900 underline decoration-amber-600"
+                                      : segment.kind === "extra"
+                                        ? "bg-rose-200/60 text-rose-800 line-through"
+                                        : "text-ink-400"
+                                }
+                              >
+                                {segment.text}
+                              </span>
+                            ))}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-meta text-ink-400">标准原文</p>
+                          <p className="whitespace-pre-wrap font-mono text-sm leading-relaxed">
+                            {diff.answerSegments.map((segment, segIndex) => (
+                              <span
+                                key={`answer-${segIndex}`}
+                                className={
+                                  segment.kind === "ok"
+                                    ? "text-ink-800"
+                                    : segment.kind === "missing"
+                                      ? "bg-rose-200/60 text-rose-800 underline"
+                                      : "bg-amber-300/40 text-amber-900"
+                                }
+                              >
+                                {segment.text}
+                              </span>
+                            ))}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                    {checked && wrongWords.length > 0 && (
+                      <div
+                        data-testid={`article-dictation-wrong-${index}`}
+                        className="mt-2 flex flex-wrap items-center gap-1.5"
+                      >
+                        <span className="text-meta text-ink-500">错词：</span>
+                        {wrongWords.slice(0, 12).map((word) => (
+                          <span
+                            key={word}
+                            className="rounded-md bg-rose-100/70 px-1.5 py-0.5 font-mono text-meta text-rose-800"
+                          >
+                            {word}
+                          </span>
+                        ))}
+                        <button
+                          type="button"
+                          data-testid={`article-dictation-add-wrong-${index}`}
+                          onClick={() =>
+                            void addWordsToVocab(
+                              wrongWords.map((word) => ({
+                                word,
+                                example: sentence,
+                                tag: "听写错词",
+                              })),
+                              "已把 {n} 个听写错词加入单词本",
+                            )
+                          }
+                          className="btn-secondary !min-h-[28px] !px-2.5 !py-1 text-meta"
+                        >
+                          错词加入单词本
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {studyMode === "writing" && (
+        <div className="mx-auto max-w-3xl space-y-3 px-4 py-5 sm:px-6" data-testid="article-writing-panel">
+          <div className="rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-ink-700">英文写作 / 翻译批改</p>
+              <label className="flex items-center gap-1.5 text-meta text-ink-500">
+                目标档位
+                <select
+                  data-testid="article-writing-level"
+                  value={writingLevel}
+                  onChange={(event) => setWritingLevel(event.target.value as WritingLevelId)}
+                  className="rounded-lg border border-ink-900/[0.14] bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-800 outline-none focus:border-ocean-500"
+                >
+                  {WRITING_LEVELS.map((level) => (
+                    <option key={level.id} value={level.id}>
+                      {level.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <textarea
+              data-testid="article-writing-input"
+              value={writingText}
+              onChange={(event) => setWritingText(event.target.value)}
+              rows={6}
+              placeholder="粘贴你的英文作文 / 翻译段落…"
+              className="field mt-2 w-full !py-2 text-sm leading-relaxed"
+            />
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="article-writing-ai-correct"
+                disabled={writingBusy}
+                onClick={() => void handleWritingAiCorrect()}
+                className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta disabled:opacity-50"
+              >
+                {writingBusy ? "AI 批改中…" : "自带 AI 一键批改"}
+              </button>
+              <span className="text-meta text-ink-400">或</span>
+              <select
+                data-testid="article-writing-webai-select"
+                value={selectedWebAi?.id ?? ""}
+                onChange={(event) => setWritingWebAiId(event.target.value)}
+                aria-label="选择免费网页 AI"
+                className="rounded-lg border border-ink-900/[0.14] bg-paper-50 px-2 py-1.5 text-meta font-semibold text-ink-800 outline-none focus:border-ocean-500"
+              >
+                {aiBookmarks.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                    {item.openExternal ? "（系统浏览器）" : ""}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="article-writing-copy-open"
+                onClick={() => void handleWritingCopyOpen()}
+                className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta"
+              >
+                复制 Prompt 并打开网页 AI
+              </button>
+            </div>
+            <p className="mt-1.5 text-meta leading-relaxed text-ink-400">
+              免费网页 AI 零成本批改：只复制 Prompt 并打开官方页面，不代理请求、不自动填表；把网页 AI 回复粘贴到下方框即可渲染并保存为笔记。
+            </p>
+          </div>
+
+          {writingError && (
+            <p
+              data-testid="article-writing-error"
+              className="rounded-xl border border-amber-500/35 bg-amber-400/15 px-3 py-2 text-meta text-amber-900"
+            >
+              {writingError}
+            </p>
+          )}
+
+          {writingReply && (
+            <div
+              data-testid="article-writing-result"
+              className="rounded-2xl border border-ink-900/[0.08] bg-paper-50 p-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-ink-700">批改结果</p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {writingPhrases.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="article-writing-add-all-phrases"
+                      onClick={() => void handleWritingAddPhrases(writingPhrases)}
+                      className="btn-secondary !min-h-[30px] !px-2.5 !py-1 text-meta"
+                    >
+                      地道表达全部加词本
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="article-writing-save-note"
+                    disabled={writingNoteBusy}
+                    onClick={() => void handleWritingSaveNote()}
+                    className="btn-primary !min-h-[30px] !px-3 !py-1 text-meta disabled:opacity-50"
+                  >
+                    {writingNoteBusy ? "保存中…" : "保存为笔记"}
+                  </button>
+                </div>
+              </div>
+              {writingPhrases.length > 0 && (
+                <div
+                  data-testid="article-writing-phrases"
+                  className="mt-2 flex flex-wrap items-center gap-1.5"
+                >
+                  {writingPhrases.map((phrase) => (
+                    <button
+                      key={phrase}
+                      type="button"
+                      data-testid={`article-writing-add-phrase-${phrase}`}
+                      onClick={() => void handleWritingAddPhrases([phrase])}
+                      className="rounded-lg border border-ocean-500/30 bg-ocean-500/[0.06] px-2 py-1 text-meta font-semibold text-ocean-800 transition hover:bg-ocean-500/15"
+                    >
+                      + {phrase}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div
+                data-testid="article-writing-rendered"
+                className="mt-2 rounded-xl border border-ink-900/[0.07] bg-paper-50 px-3 py-2.5"
+              >
+                <MarkdownBody markdown={writingReply} expanded />
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5">
+            <p className="text-xs font-semibold text-ink-700">粘贴网页 AI 回复写回</p>
+            <textarea
+              data-testid="article-writing-paste"
+              value={writingPaste}
+              onChange={(event) => setWritingPaste(event.target.value)}
+              rows={4}
+              placeholder="把网页 AI 返回的批改 Markdown 粘贴到这里…"
+              className="field mt-2 w-full !py-2 text-sm leading-relaxed"
+            />
+            <div className="mt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-testid="article-writing-render"
+                onClick={handleWritingApplyPaste}
+                className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta"
+              >
+                渲染批改结果
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {selectedWord && (
         <div
@@ -916,6 +1905,14 @@ export function ArticleReaderPanel({
                   label={`朗读单词 ${selectedWord.result?.word || selectedWord.word}`}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
                 />
+                {selectedWord.highFreqCount >= 2 && (
+                  <span
+                    data-testid="article-popover-highfreq"
+                    className="rounded bg-amber-400/25 px-1.5 py-0.5 text-meta font-semibold text-amber-900"
+                  >
+                    高频生词 ×{selectedWord.highFreqCount}
+                  </span>
+                )}
               </div>
               {selectedWord.result?.source && (
                 <span className="mt-0.5 inline-block text-meta text-ink-400">

@@ -1,16 +1,27 @@
 import { useEffect, useState } from "react";
 import type { Note } from "../lib/api";
 import { NOTE_TYPE_META } from "../lib/format";
+import { splitMistakeContent } from "../lib/mistake";
 import { MarkdownBody } from "./NotePanel";
 import { XIcon } from "./Icons";
+
+export type PrintMode = "full" | "stem" | "solution";
 
 interface NotePrintModalProps {
   title: string;
   subtitle: string;
   notes: Note[];
   courseName: (courseId: string) => string;
+  /** 默认「完整笔记」；错题卷入口可传 "stem" 直接打开纯题干卷。 */
+  initialMode?: PrintMode;
   onClose: () => void;
 }
+
+const PRINT_MODES: Array<{ value: PrintMode; label: string }> = [
+  { value: "full", label: "完整笔记" },
+  { value: "stem", label: "纯题干卷（刷题）" },
+  { value: "solution", label: "答案解析卷" },
+];
 
 /**
  * Clean A4 print / Save-as-PDF preview for notes, mistake sheets, and review packs (SG-11).
@@ -22,10 +33,12 @@ export function NotePrintModal({
   subtitle,
   notes,
   courseName,
+  initialMode = "full",
   onClose,
 }: NotePrintModalProps) {
   const [blankCloze, setBlankCloze] = useState(false);
   const [showMeta, setShowMeta] = useState(true);
+  const [printMode, setPrintMode] = useState<PrintMode>(initialMode);
 
   useEffect(() => {
     document.body.classList.add("nf-printing-sheet");
@@ -44,6 +57,15 @@ export function NotePrintModal({
     month: "2-digit",
     day: "2-digit",
   });
+
+  const modeNote =
+    printMode === "stem"
+      ? " · 纯题干卷（刷题留白）"
+      : printMode === "solution"
+        ? " · 答案解析卷"
+        : blankCloze
+          ? " · 自测留白版"
+          : "";
 
   return (
     <div
@@ -68,6 +90,31 @@ export function NotePrintModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="打印排版模式"
+              data-testid="print-mode-tabs"
+              className="flex items-center gap-0.5 rounded-lg border border-ink-900/10 bg-paper-50 p-0.5"
+            >
+              {PRINT_MODES.map((mode) => (
+                <button
+                  key={mode.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={printMode === mode.value}
+                  aria-pressed={printMode === mode.value}
+                  data-testid={`print-mode-${mode.value}`}
+                  onClick={() => setPrintMode(mode.value)}
+                  className={`rounded-md px-2 py-1 text-meta font-semibold transition ${
+                    printMode === mode.value
+                      ? "bg-ink-900 text-paper-50 shadow-sm"
+                      : "text-ink-600 hover:text-ink-900"
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              ))}
+            </div>
             <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5 text-xs font-medium text-ink-700">
               <input
                 type="checkbox"
@@ -124,7 +171,7 @@ export function NotePrintModal({
               </h1>
               <p className="mt-1 text-xs text-[#4a5d75]">
                 {subtitle} · 导出日期：{today} · 共 {notes.length} 题 / 篇
-                {blankCloze ? " · 自测留白版" : ""}
+                {modeNote}
               </p>
             </div>
 
@@ -134,32 +181,77 @@ export function NotePrintModal({
               </p>
             ) : (
               <div className="space-y-6">
-                {notes.map((note, idx) => (
-                  <section
-                    key={note.id}
-                    className="nf-print-item border-b border-[#142238]/12 pb-5 last:border-b-0"
-                  >
-                    <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-                      <h2 className="font-display text-base font-bold text-[#142238]">
-                        {idx + 1}. {note.title || "未命名笔记"}
-                      </h2>
-                      {showMeta && (
-                        <span className="text-xs text-[#64748b]">
-                          {courseName(note.courseId)} ·{" "}
-                          {NOTE_TYPE_META[note.noteType]?.label ?? note.noteType}
-                          {note.tags.length > 0 ? ` · ${note.tags.join(" / ")}` : ""}
-                        </span>
+                {notes.map((note, idx) => {
+                  const split =
+                    printMode === "full"
+                      ? null
+                      : splitMistakeContent(note.contentMd);
+                  return (
+                    <section
+                      key={note.id}
+                      className="nf-print-item border-b border-[#142238]/12 pb-5 last:border-b-0"
+                    >
+                      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                        <h2 className="font-display text-base font-bold text-[#142238]">
+                          {idx + 1}. {note.title || "未命名笔记"}
+                        </h2>
+                        {showMeta && (
+                          <span className="text-xs text-[#64748b]">
+                            {courseName(note.courseId)} ·{" "}
+                            {NOTE_TYPE_META[note.noteType]?.label ?? note.noteType}
+                            {note.tags.length > 0 ? ` · ${note.tags.join(" / ")}` : ""}
+                          </span>
+                        )}
+                      </div>
+
+                      {printMode === "full" ? (
+                        <div className="nf-print-body text-sm leading-relaxed text-[#1e293b]">
+                          <MarkdownBody
+                            markdown={note.contentMd}
+                            reciteMode={blankCloze}
+                            className="text-[#1e293b]"
+                          />
+                        </div>
+                      ) : printMode === "stem" ? (
+                        <div>
+                          <div className="nf-print-body text-sm leading-relaxed text-[#1e293b]">
+                            <MarkdownBody
+                              markdown={split?.stemMd || note.contentMd}
+                              reciteMode={blankCloze}
+                              expanded={true}
+                              className="text-[#1e293b]"
+                            />
+                          </div>
+                          <div
+                            data-testid={`print-answer-box-${idx}`}
+                            className="nf-answer-box mt-3 min-h-[140px] rounded-lg border border-dashed border-[#142238]/35 bg-[#fbfbf9] p-3"
+                          >
+                            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8]">
+                              答题区
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="nf-print-body text-sm leading-relaxed text-[#1e293b]">
+                          {split?.solutionMd ? (
+                            <MarkdownBody
+                              markdown={split.solutionMd}
+                              expanded={true}
+                              className="text-[#1e293b]"
+                            />
+                          ) : (
+                            <p
+                              data-testid={`print-no-solution-${idx}`}
+                              className="text-sm italic text-[#64748b]"
+                            >
+                              暂无解析
+                            </p>
+                          )}
+                        </div>
                       )}
-                    </div>
-                    <div className="nf-print-body text-sm leading-relaxed text-[#1e293b]">
-                      <MarkdownBody
-                        markdown={note.contentMd}
-                        reciteMode={blankCloze}
-                        className="text-[#1e293b]"
-                      />
-                    </div>
-                  </section>
-                ))}
+                    </section>
+                  );
+                })}
               </div>
             )}
           </article>
