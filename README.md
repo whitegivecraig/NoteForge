@@ -167,6 +167,8 @@ env = { NOTEFORGE_DATA_DIR = "C:\\Users\\<你>\\AppData\\Roaming\\com.noteforge.
 - **Codex CLI** `~/.codex/config.toml`：`[mcp_servers.noteforge]` `url = "http://127.0.0.1:8766/mcp"` + `http_headers = { Authorization = "Bearer <token>" }`
 
 > 在知枢「Harness → 接入 Harness」页可以直接一键复制本机实际路径/端口/Token 的完整配置，并点「一键自检 MCP」实测 `initialize` / `tools/list` / `list_bookshelf`。
+>
+> 如需接入 **Gemini 网页版（自定义关联应用 / Remote HTTPS MCP）**，详见实战指南与避坑总结：[docs/mcp-gemini-web.md](docs/mcp-gemini-web.md)。
 
 ### 提供的 MCP 工具（11 个）
 

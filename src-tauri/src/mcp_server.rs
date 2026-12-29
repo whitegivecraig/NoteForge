@@ -55,6 +55,7 @@ const INSTRUCTIONS: &str = "NoteForge（知枢）本地学习 MCP 服务。学�
    -【单题解题】（有题目/截图）：按「看题抓信号 → 直觉与试错（先走容易想到的路，说明卡在哪里）→ 关键破局与动机 → 严谨推导（每个关键等号 = / 变形 / 极限 → 或推理节点必须标明依据：数学标定理/变换如【洛必达】【等价替换】【泰勒2阶】，理工科标定律与前提如【KCL】【换路定则】【边界条件】，医农科标机制/规律/原则如【病理生理】【元素移动性】，文科标原理/概念/史料/排除依据）→ 迁移套路（看到 X → 想到 Y）与易错点」组织。\
    -【闪卡批量总结】（flashcards 非空且要求整理/复盘/总结）：禁止逐条复读重写；按「盘点主线与缺口 → 织成知识网（用前置依赖/因果链/对比表串联，并标明关系依据如【推导】【前提】【易混对比】）→ 修补只背结论的烂卡（补触发条件与由来）→ 2 道最小辨析自检」组织。\
    -【专题讲课】（要求讲概念/从头教）：禁止一上来甩教科书定义；按「痛点引入 → 最小直觉/类比（说明类比失效边界）→ 正式定义与拆件（删掉某条件会出什么反例）→ 易混对比与反例 → 1 道入门微练习与下一节钩子」组织。\
+   -【单词本近义词与相近词例句对比】（flashcards 含单词本词卡，或任务要求近义词/相近词/形近词例句对比、补全文章生词）：先调用 get_course_context(folder=\"单词本\") 读取学生真实单词本学习记录（重点关注 lapses 遗忘次数高、difficulty 高、或仍标「待补充释义」的词），按「易混词群分组 → 细微差别对比表（核心义项 / 语域与感情色彩 / 常见搭配 / 误用雷区）→ 同场景对比例句（用 2 组真实语境说明为何此处用 A 而不用 B）→ 词根词缀助记」写回辨析笔记（save_markdown_note），并用 create_flashcards 生成配套语境辨析卡（正面给出带语境的二选一/填空，背面精炼写明区分点与例句，标签带 vocab）。\
    用 create_flashcards 生成闪卡时，正面问“看到什么信号/卡在哪一步该怎么办”，背面精炼写出触发条件、依据方法与核心步骤，而不是只贴结论；\
 5) 最后调用 complete_study_task 标记完成（失败则 fail_study_task）。写回的笔记/闪卡与任务状态会同步回学生的设备。";
 
@@ -680,15 +681,15 @@ impl McpServer {
                 .collect();
             let weak_cards: Vec<Value> = {
                 let sql = if course_id.is_some() {
-                    "SELECT id, front_md, back_md, state, due, reps, lapses
+                    "SELECT id, front_md, back_md, state, due, reps, lapses, difficulty, tags
                        FROM flashcards
                       WHERE course_id = ?1 AND deleted_at IS NULL
-                      ORDER BY lapses DESC, due ASC LIMIT 12"
+                      ORDER BY lapses DESC, difficulty DESC, due ASC LIMIT 20"
                 } else {
-                    "SELECT id, front_md, back_md, state, due, reps, lapses
+                    "SELECT id, front_md, back_md, state, due, reps, lapses, difficulty, tags
                        FROM flashcards
                       WHERE deleted_at IS NULL
-                      ORDER BY lapses DESC, due ASC LIMIT 12"
+                      ORDER BY lapses DESC, difficulty DESC, due ASC LIMIT 20"
                 };
                 let mut stmt = conn.prepare(sql)?;
                 let mapper = |row: &rusqlite::Row<'_>| {
@@ -702,15 +703,19 @@ impl McpServer {
                         3 => "relearning",
                         _ => "review",
                     };
+                    let tags_raw: String = row.get::<_, Option<String>>(8)?.unwrap_or_default();
+                    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
                     Ok(json!({
                         "id": row.get::<_, String>(0)?,
                         "front": front.chars().take(120).collect::<String>(),
                         "back": back.chars().take(160).collect::<String>(),
                         "state": state,
                         "stateLabel": state_label,
-                        "due": row.get::<_, String>(4)?,
+                        "due": row.get::<_, Option<String>>(4)?,
                         "reps": row.get::<_, i64>(5)?,
                         "lapses": row.get::<_, i64>(6)?,
+                        "difficulty": row.get::<_, f64>(7)?,
+                        "tags": tags,
                     }))
                 };
                 let rows = if let Some(id) = course_id.as_deref() {
@@ -1279,6 +1284,10 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Vec
 
 fn handle_http_client(stream: TcpStream, server: Arc<McpServer>, token: String) {
     let mut stream = stream;
+    // Windows Winsock inherits non-blocking mode from the listening socket;
+    // switch accepted client sockets back to blocking so read_line/read_exact
+    // don't fail immediately with WSAEWOULDBLOCK before network bytes arrive.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let Ok(cloned) = stream.try_clone() else {
@@ -1359,6 +1368,14 @@ fn handle_http_client(stream: TcpStream, server: Arc<McpServer>, token: String) 
             if content_length > MAX_HTTP_BODY {
                 let _ = http_json(&mut stream, 413, "Payload Too Large", &json!({"error":"body too large"}), &[]);
                 return;
+            }
+            if headers
+                .get("expect")
+                .map(|v| v.to_ascii_lowercase().contains("100-continue"))
+                .unwrap_or(false)
+            {
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = stream.flush();
             }
             let body: Option<Vec<u8>> = if chunked {
                 read_chunked_body(&mut reader).unwrap_or(None)
