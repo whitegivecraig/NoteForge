@@ -2,6 +2,47 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v1.2.0（2026-12-29）— 首页、课表中枢、单词本闭环与双端拉通（次版本）
+
+- **全新三层极简导航与默认「首页」（`HomePage.tsx`、`TopBar.tsx`、`App.tsx`）**：
+  - 区分 **干净首页（`home`）/ 独立单词本（`vocab`）/ 课程工作区（`course`）** 三层场景：首页顶栏隐藏课程 4 Tab 与侧栏开关，一屏汇总「今日课表」「课程空间快捷选课」「单词书 · 每日背词」；点进课程才出现课程专属 `笔记 | 阅读·手写 | 闪卡 | AI 助教`；
+  - 课程空间列表隐藏内部「单词本」占位课程，彻底消除与《大学英语》等真实英语课的冲突，同时保持划词入词本与「原文 P.N」跨端回跳打通。
+- **扇贝式英文精读与多级查词（`ArticleReaderPanel.tsx`、`src/lib/wordLookup.ts`、`lookup_word_online`）**：
+  - 纯单词本模式新增「英文精读」子页签，支持导入/粘贴/读取课程英文文章、生词高亮、**点击任意单词即刻弹出释义浮窗**（本地生词本 → 免费在线词典/本地缓存 → AI 语境详解，支持 TTS 发音与自动带原句加入生词本）；
+  - 支持**段落翻译与「纯英文 / 中英双语」全文对照切换**（译文按段缓存），并在 PDF/文档划词浮动条补充「查词 / 翻译」快捷入口。
+- **学期课表中枢（`src/lib/timetable.ts`、`TimetableModal.tsx`、`commands/system.rs`）**：
+  - 周课表网格（周一~周日 × 1~12 节、起止周、单双周），支持 `get_timetable` / `save_timetable` 持久化；
+  - 支持**自定义作息时间表**（修改单节起止时间、一键顺延、增删节次，实时同步周课表时间轴与今日课表）；
+  - 支持多渠道导入与导出：`.ics`（iCalendar）、WakeUp / CSV / JSON 文件与粘贴、AI 课表截图识图、以及**网页直连导入**（后端 `fetch_timetable_url` 规避 CORS + 浏览器登录提取/HTML 解析）；
+  - 课表课程可直接绑定课程空间课程，首页点击「上课」直达对应课程资料/文件夹视图。
+- **EXE ↔ APK 双端功能拉通**：
+  - Android 接入 ML Kit 中文离线 OCR（`text-recognition-chinese:16.0.1`）与磁盘 OCR 缓存（`read_page_ocr_cache` / `write_page_ocr_cache`），不再翻页重复识别；
+  - 双端手写笔迹互看、支持互相擦除（`delete_native_ink_strokes`）；
+  - Android 补齐原生 `TextToSpeech` 离线朗读、原生 `PrintManager` 打印、SAF 导出保存与递归 Markdown 目录导入。
+- **阅读器、摘录与手势稳定性升级**：
+  - 书架顶栏新增独立 **「摘录汇总」** 页面，支持点击 **`原文 P.N`** 直跳对应 PDF 页码（`DocumentPanel.tsx`）；
+  - 划词操作条改为独立悬浮层（`z-30`），消除划词时阅读滚动区抖动（`DocumentReader.tsx`）；
+  - 修复平板 PDF 高缩放位图缓存循环导致的白屏闪烁，并实现水平滑动死区阈值与松手后不自动回正（`InkCanvasView.kt`）。
+- **APK 极限瘦身构建与双平台发版流水线**：
+  - 新增 `scripts/build-android-slim.ps1`、Rust `[profile.release]` strip 优化与 Android Release R8 压缩（`isMinifyEnabled` / `isShrinkResources` / `arm64-v8a` / `proguard-rules.pro`）；
+  - Release 流水线拆分为 `.github/workflows/release-windows.yml` 与 `.github/workflows/release-android.yml`（支持 `v1.2.0` 与 `android-v1.2.0` 独立发版）。
+- **单词本双轨模式（`FlashcardPanel.tsx`、`WordbookPanel.tsx`）**：闪卡工作区新增「学科闪卡 / 单词本」切换（记住上次轨道，存 `noteforge:flashcard-track`），单词本轨道只列带单词本标签的卡片；列表、计数、沉浸复习队列、翻面快捷键、空态与新建表单文案都按当前轨道取数，切到单词本时自动关闭「仅看到期」，避免刚导入的新词看起来没进来。单词本用标签区分而不新增 `source_type`：写入统一 `vocab`，读取互认「单词 / 生词 / vocab / vocabulary / wordbook」，Rust `FLASHCARD_SOURCE_TYPES` 仍只有 4 种。
+- **新增 `src/lib/vocabImport.ts`（纯函数，MIT 合规，不内置任何版权词库）**：`detectVocabFormat` 识别 JSON / CSV(TSV、分号) / Anki 文本；`parseVocabJson` 支持对象数组、`{words:[…]}` 包裹、JSONL 与字段别名（含「单词 / 释义 / 音标 / 例句 / 标签」中文键、数组型条目）；`parseVocabCsv` 自带引号 / 转义引号 / 单元格内换行解析，表头列名可乱序，无表头按「单词, 释义, 音标, 例句, 标签」位置取；`parseAnkiText` 认 `#separator:` / `#columns:` / `#html:` / `#notetype` 头，`<br>`、`&nbsp;`、`<b>` 还原为纯文本；`buildVocabPreview` 做去重（小写、去引号与首尾标点，先比单词本已有、再比文件内重复）并给出新增 / 重复 / 无效计数与明细，单次上限 500 词、超过即标 `truncated`；`vocabDraft` 生成正面「单词 + 换行音标」、背面「释义 + `> 例句`」的建卡草稿，自动带 `vocab` 与文件内标签。
+- **导入入口（单词本轨道）**：「导入词表」→ 选文件 → 预览（新增 / 重复 / 无效计数 + 前 8 条明细，可展开全部，重复项标注「单词本里已有 / 文件内重复」，无效项标注「缺单词 / 缺释义 / 单词列过长」）→ 确认后批量调用既有 `create_flashcard`；`App.tsx` 新增 `handleCreateFlashcards` 一次落库、只刷一次列表、只弹一次提示（失败会汇总成功 / 失败条数）。没有批量入口时自动退回逐条创建。
+- **单词表独立成课**：单词不再塞进线性代数等学科课程——首次导入或手动新建单词时自动确保存在独立课程「单词本」（`vocab.ts`：`VOCAB_COURSE_NAME` / `isVocabCourse`；`App.tsx`：`ensureVocabCourse`，没有就创建、已有就复用），导入/新建表单的归属课程固定显示「单词本 · 独立课程」；单词本轨道改从全量闪卡取单词（不受左侧学科课程筛选影响），并补齐冷启动恢复单词本轨道自动关闭「仅看到期」、手动开「仅看到期」时按全量词库判断空态；`SpeakButton` 朗读降级提示靠近右缘时改右对齐。
+- **单测**：`qa/pure.mjs` 新增 5 组断言（JSON 各形态与缺字段、CSV 引号/换行/表头乱序/位置约定、Anki 头与 HTML 还原、按单词去重与大小写/引号归一、上限截断与草稿排版闭环）。
+- **导入与词书解析互认**：导入卡正面首行是单词，`vocabWordFromFront` / `parseVocabEntry` 能直接读回单词、音标、释义与例句；同一份词表重复导入会全部判重复。
+- **APK 左侧笔列表新增「划词」按钮（Android 原生手写页 → WebView 划词阅读器）**：`NativeInkActivity.buildToolRail()` 在 48dp 笔栏顶部加入「划词」按钮（仅 PDF 显示，空白手写本无文字层不显示；笔栏外层包 `ScrollView`，短屏横屏也能滑到全部控件）。点击先落盘手写笔迹，把 `{docId, title, page}` 写入 `noteforge_ink_prefs / pending_select_reader_json` 并关闭原生页；`MainActivity.onResume` 读取后经 `window.__noteforgeNativeOpenSelect`（未注册时暂存 `window.__pendingNativeOpenSelect`，冷启不丢）交给前端。前端 `readerRequest` 新增 `tool: "select"`：切到资料页并以划词模式打开同一文档、同一页的 WebView 阅读器（`DocumentReader` 在 Android 上只对 `initialTool="select"` 放开划词，其余 PDF 仍保持手写默认；当前课程筛选里找不到文档时全量查一次）。划词结果（高亮标注 / 存为摘录 / 加入生词本 / 问 AI）复用桌面实现。`qa/smoke.mjs` 新增「v1.2.0 APK 划词」断言（Android UA 下经原生回调打开同一 PDF 的划词模式、带划词/手写切换与用法提示且不显示手写工具栏）。
+- **APK 左侧笔栏统一（原生手写页 ↔ WebView 文本阅读器）**：TXT / Markdown 在 APK 上用 WebView 阅读器，左侧「手写工具栏」原本是图标风格且没有「划词」；现在与原生手写页像素对齐——同一顺序「划词 → 笔 / 荧 / 擦 → 线宽 → 颜色 → 撤销 / 重做 / 清空」，同为 48px 竖栏 `bg-paper-50`、38×36「划词」蓝底药丸（激活深色）、36×36 单字粗体笔工具（激活深底白字）、24px 细分隔线、34×34 线宽圆点（直径 `min(w×1.8+3,18)`）、26×26 颜色圆点（选中 3px 深色描边），并加 `nf-compact-btn` 让粗指针设备也保持 36px 紧凑（与原生 36dp 一致）。`HandwritingCanvas` 新增 `selectMode`（`active` / `onSelect` / `onEnterInk`）：划词模式下「划词」高亮激活，点笔 / 线宽 / 颜色会先切回手写模式再生效，点「划词」切回划词；`DocumentReader` 抽出 `enterSelectMode` / `enterInkMode` 供顶部「划词 | 手写」切换与左侧笔栏共用，并把「划词」补进 WebView 的 PDF 手写工具栏（Android 纯手写环境 `penOnly` 下仍隐藏）。原生 `NativeInkActivity` 笔栏底部补「撤销 / 重做 / 清空」小按钮（有笔迹后点亮），与 WebView 笔栏完全一致。`qa/smoke.mjs` 新增「v1.2.0 统一笔栏」断言（Android UA 打开 TXT：笔栏顺序、激活态、点「笔」切手写、点「划词」切回划词）。
+- **EXE 桌面端 v1.2 单词本与划词闭环完善**：
+  - **生词回跳原文页码**：`App.tsx` 向 `FlashcardPanel` 透传 `onOpenDocPage`，补齐单词本列表卡片「原文 P.N」按钮、沉浸复习（`study-vocab-source-link` 与普通闪卡 `<RichText>`）、以及 `WordbookPanel` 速刷/例句挖空/拼写默写揭晓后的「回到原文 · 第 N 页」按钮，点击直达对应 PDF / 文档原页；`MathRichText` 的 wikilink 按钮补 `stopPropagation()` 防止误触翻面。
+  - **阅读器「加入生词本」增强（`DocumentReader.tsx`）**：预览面板新增离线「试听发音」按钮（`SpeakButton`，Windows WebView2 可直接调用本机离线语音）、可编辑「语境例句」文本框（支持裁剪/补写抓取到的例句），以及打开草稿时自动查重提示（单词本已有同词时温和提醒）。
+  - **单词本列表搜索与练习台自动朗读**：`src/lib/vocab.ts` 新增纯函数 `filterVocabCards`（按单词、音标、释义、例句、标签多词过滤），单词本列表新增实时搜索框与命中计数；`WordbookPanel` 新增「自动朗读」开关（`noteforge:vocab-auto-speak`，默认关闭），开启后在速刷换词或挖空/默写揭晓时自动调用离线 TTS 朗读。
+  - **词卡支持自由粘贴词单与英文文章提词（`src/lib/vocabImport.ts` + `FlashcardPanel.tsx`）**：导入面板升级为「词表文件 / 粘贴单词 / 文章提词」三模式——「粘贴单词」支持每行一词、`word - 释义`、`word /音标/ 释义`、CSV/JSON 自由粘贴并自动去重；「文章提词」支持粘贴英文文章或读取 `.txt/.md`，自动过滤常见停用词与已有单词、保留频次与原文语境例句，勾选后一键批量入词卡（默认标「待补充释义」，零内置版权词库）。
+  - **Harness 结合学习记录做近义词 / 相近词例句对比（`HarnessPanel.tsx` + `src-tauri/src/mcp_server.rs`）**：Harness「发送闪卡」新增「全部 / 单词本」筛选、展示每张卡的遗忘/复习次数，提供一键「按学习记录选易忘词做近义词对比」按钮与「近义词 / 相近词例句对比」「补全文章生词音标与释义」「闪卡织网与变式题」快捷指令模板；MCP `get_course_context` 修复 `due IS NULL` 新词读取并补齐 `difficulty` / `tags`（上限增至 20 条），`INSTRUCTIONS` 新增【单词本近义词与相近词例句对比】教学模板，指导 Harness 结合真实学习记录写回对比表、同场景对比例句与语境辨析闪卡。
+- **版本号**：`npm run version:set -- 1.2.0` 同步 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` / `package-lock.json` / Android `tauri.properties`（versionName 1.2.0 / versionCode 12000），`src-tauri/Cargo.lock` 同步 1.2.0。
+- **验证**：`npx tsc -p tsconfig.json --noEmit`、`npm run qa`（pure 91/91 + smoke 82/82）、`cargo test --manifest-path src-tauri/Cargo.toml --offline --locked`（62 单测 + 52 集成 + 1 ignored）、`npm run check:licenses`（226 npm + 443 crates）、`npm run build` 全通过。
+
 ## v1.1.6（2026-12-28）— CI 自动校验与 Release 发版流水线（补丁版）
 
 - **CI 核查与加固（`.github/workflows/ci.yml`）**：保留 `push` / `pull_request` / `workflow_dispatch` 触发与 `frontend-qa`（`npm run qa` + `npm run check:licenses`）、`rust-tests`（`cargo test --manifest-path src-tauri/Cargo.toml --locked`）两个 job；`frontend-qa` 补装 Rust 工具链，确保 `npm run check:licenses` 的 `cargo metadata` 许可证审计不会因缺少 `cargo` 被静默跳过。

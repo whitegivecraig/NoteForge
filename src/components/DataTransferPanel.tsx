@@ -7,6 +7,7 @@ import {
   type ImportTextFile,
 } from "../lib/api";
 import { errorMessage } from "../lib/format";
+import { saveExportBlob } from "../lib/exportFile";
 import { DatabaseIcon, LoaderIcon } from "./Icons";
 
 interface DataTransferPanelProps {
@@ -19,15 +20,13 @@ type PreviewState =
   | { kind: "markdown"; preview: ImportPreview; files: ImportTextFile[] }
   | { kind: "flashcards"; preview: ImportPreview; content: string };
 
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+interface NativeFolderBridge {
+  pickMarkdownFolder?: (requestId: string) => void;
+}
+
+function getNativeFolderBridge(): NativeFolderBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as unknown as { NoteForgeNative?: NativeFolderBridge }).NoteForgeNative;
 }
 
 function safeFileName(raw: string, fallback: string): string {
@@ -124,7 +123,11 @@ export function DataTransferPanel({
         // Attachment export is best-effort; notes are still exported.
       }
       const blob = await zip.generateAsync({ type: "blob" });
-      downloadBlob(blob, `noteforge-obsidian-${todayStamp()}.zip`);
+      const saved = await saveExportBlob(blob, `noteforge-obsidian-${todayStamp()}.zip`);
+      if (saved.cancelled) {
+        setNotice({ ok: true, text: "已取消保存 Obsidian 库" });
+        return;
+      }
       setNotice({
         ok: true,
         text: `已导出 Obsidian 库：${res.courseCount} 门课程、${res.noteCount} 篇笔记、${attachmentCount} 个附件${
@@ -149,7 +152,11 @@ export function DataTransferPanel({
         return;
       }
       const blob = new Blob([res.content], { type: "text/csv;charset=utf-8" });
-      downloadBlob(blob, `noteforge-anki-${todayStamp()}.csv`);
+      const saved = await saveExportBlob(blob, `noteforge-anki-${todayStamp()}.csv`);
+      if (saved.cancelled) {
+        setNotice({ ok: true, text: "已取消保存闪卡 CSV" });
+        return;
+      }
       setNotice({
         ok: true,
         text: `已导出 ${res.cardCount} 张闪卡（Anki CSV：正面, 背面, 标签）；在 Anki 中选择「文件 → 导入」并启用 HTML 即可`,
@@ -191,6 +198,67 @@ export function DataTransferPanel({
       setNotice({ ok: false, text: `读取 Markdown 失败：${errorMessage(error)}` });
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleMarkdownFolderClick = () => {
+    if (busy || !importTargetValid) return;
+    const bridge = getNativeFolderBridge();
+    if (!bridge?.pickMarkdownFolder) {
+      mdFolderInputRef.current?.click();
+      return;
+    }
+    const requestId = `folder-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setBusy("markdown");
+    setNotice(null);
+    setPreview(null);
+    const win = window as unknown as {
+      __onNativeFolderPicked?: (id: string, rawJson: string) => void;
+    };
+    const prev = win.__onNativeFolderPicked;
+    win.__onNativeFolderPicked = (id: string, rawJson: string) => {
+      if (id !== requestId) {
+        prev?.(id, rawJson);
+        return;
+      }
+      if (prev) win.__onNativeFolderPicked = prev;
+      else delete win.__onNativeFolderPicked;
+      void (async () => {
+        try {
+          const parsed = JSON.parse(rawJson) as {
+            ok?: boolean;
+            cancelled?: boolean;
+            error?: string;
+            files?: ImportTextFile[];
+          };
+          if (parsed.cancelled) {
+            return;
+          }
+          if (!parsed.ok) {
+            setNotice({ ok: false, text: parsed.error || "读取文件夹失败" });
+            return;
+          }
+          const files = Array.isArray(parsed.files) ? parsed.files : [];
+          if (files.length === 0) {
+            setNotice({ ok: false, text: "该文件夹下没有找到 .md / .markdown 文件" });
+            return;
+          }
+          const result = await api.previewMarkdownImport(importTarget, files);
+          setPreview({ kind: "markdown", preview: result, files });
+        } catch (error) {
+          setNotice({ ok: false, text: `读取 Markdown 文件夹失败：${errorMessage(error)}` });
+        } finally {
+          setBusy(null);
+        }
+      })();
+    };
+    try {
+      bridge.pickMarkdownFolder(requestId);
+    } catch (error) {
+      if (prev) win.__onNativeFolderPicked = prev;
+      else delete win.__onNativeFolderPicked;
+      setBusy(null);
+      setNotice({ ok: false, text: `打开文件夹选择器失败：${errorMessage(error)}` });
     }
   };
 
@@ -254,7 +322,7 @@ export function DataTransferPanel({
               : "处理中…";
 
   return (
-    <section className="card mt-3 p-4 sm:p-5" aria-labelledby="transfer-heading">
+    <section className="card p-4 sm:p-5" aria-labelledby="transfer-heading">
       <div className="flex min-w-0 items-center gap-2.5">
         <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-ocean-500/10 text-ocean-700">
           <DatabaseIcon className="h-4 w-4" />
@@ -333,7 +401,7 @@ export function DataTransferPanel({
         </button>
         <button
           type="button"
-          onClick={() => mdFolderInputRef.current?.click()}
+          onClick={handleMarkdownFolderClick}
           disabled={busy !== null || !importTargetValid}
           className="rounded-lg border border-emerald-600/30 bg-emerald-600/10 px-2.5 py-1 text-meta font-semibold text-emerald-700 transition hover:bg-emerald-600/15 disabled:opacity-60"
         >

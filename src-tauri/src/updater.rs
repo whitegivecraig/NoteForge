@@ -17,11 +17,29 @@ use crate::error::{AppError, AppResult};
 
 pub const GITHUB_RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/whitegivecraig/NoteForge/releases/latest";
+pub const GITHUB_RELEASES_LIST_URL: &str =
+    "https://api.github.com/repos/whitegivecraig/NoteForge/releases?per_page=30";
 pub const GITHUB_RELEASES_PAGE_URL: &str =
-    "https://github.com/whitegivecraig/NoteForge/releases/latest";
+    "https://github.com/whitegivecraig/NoteForge/releases";
+
+/// Current platform's app version: Android reads `NOTEFORGE_ANDROID_VERSION`
+/// (injected from `src-tauri/tauri.android.conf.json` by `build.rs`), while
+/// desktop reads `CARGO_PKG_VERSION`.
+pub fn current_app_version() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        option_env!("NOTEFORGE_ANDROID_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        env!("CARGO_PKG_VERSION")
+    }
+}
 
 /// GitHub rejects requests without a User-Agent with HTTP 403.
-const USER_AGENT: &str = concat!("NoteForge/", env!("CARGO_PKG_VERSION"));
+fn user_agent() -> String {
+    format!("NoteForge/{}", current_app_version())
+}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RELEASE_NOTES_CHARS: usize = 4000;
@@ -240,9 +258,43 @@ pub struct AppUpdateInfo {
     pub platform: String,
 }
 
-pub fn parse_github_release(json: &str) -> Result<GithubRelease, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("响应不是有效 JSON：{e}"))?;
+/// Parses a release tag into an optional platform channel and its SemVer.
+/// Supported forms:
+/// - `android-v1.2.3` / `android-1.2.3` -> `(Some("android"), 1.2.3)`
+/// - `win-v1.2.3` / `windows-v1.2.3` / `desktop-v1.2.3` -> `(Some("windows"), 1.2.3)`
+/// - `v1.2.3` / `1.2.3` -> `(None, 1.2.3)` (legacy unified release tag)
+pub fn parse_platform_tag(raw: &str) -> Option<(Option<&'static str>, SemVer)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for (prefix, platform) in [
+        ("android-", "android"),
+        ("windows-", "windows"),
+        ("win-", "windows"),
+        ("desktop-", "windows"),
+    ] {
+        if lower.starts_with(prefix) {
+            let rest = &trimmed[prefix.len()..];
+            return parse_version(rest).map(|v| (Some(platform), v));
+        }
+    }
+    parse_version(trimmed).map(|v| (None, v))
+}
+
+fn normalize_platform_name(platform: &str) -> &'static str {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win" | "win32" | "desktop" => "windows",
+        "android" => "android",
+        "macos" | "mac" | "darwin" | "osx" => "macos",
+        "linux" => "linux",
+        "ios" => "ios",
+        _ => "",
+    }
+}
+
+fn parse_github_release_value(value: &serde_json::Value) -> Result<GithubRelease, String> {
     let tag_name = value
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -317,6 +369,74 @@ pub fn parse_github_release(json: &str) -> Result<GithubRelease, String> {
     })
 }
 
+pub fn parse_github_release(json: &str) -> Result<GithubRelease, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("响应不是有效 JSON：{e}"))?;
+    parse_github_release_value(&value)
+}
+
+/// Parses either a GitHub `/releases` JSON array or a single `/releases/latest`
+/// JSON object so callers and fixtures work seamlessly across both formats.
+pub fn parse_github_releases(json: &str) -> Result<Vec<GithubRelease>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("响应不是有效 JSON：{e}"))?;
+    if let Some(arr) = value.as_array() {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Ok(release) = parse_github_release_value(item) {
+                out.push(release);
+            }
+        }
+        return Ok(out);
+    }
+    Ok(vec![parse_github_release_value(&value)?])
+}
+
+/// Selects the highest stable SemVer release that belongs to `platform`.
+/// - Platform-prefixed tags (`android-v*`, `win-v*`, `windows-v*`, `desktop-v*`)
+///   only match their own platform.
+/// - Legacy unified tags (`v*`) match `platform` when they contain a matching
+///   installer asset (or have no assets at all for Windows, preserving
+///   compatibility with release-page-only entries).
+pub fn select_latest_release_for_platform<'a>(
+    releases: &'a [GithubRelease],
+    platform: &str,
+) -> Option<&'a GithubRelease> {
+    let target = normalize_platform_name(platform);
+    let mut best: Option<(&'a GithubRelease, SemVer)> = None;
+
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Some((tag_platform, semver)) = parse_platform_tag(&release.tag_name) else {
+            continue;
+        };
+        let matches = match tag_platform {
+            Some(explicit) => explicit == target,
+            None => {
+                if select_asset_for_platform(&release.assets, platform).is_some() {
+                    true
+                } else {
+                    target == "windows" && release.assets.is_empty()
+                }
+            }
+        };
+        if !matches {
+            continue;
+        }
+        let is_better = match &best {
+            None => true,
+            Some((_, current_best)) => compare_semver(&semver, current_best) == Ordering::Greater,
+        };
+        if is_better {
+            best = Some((release, semver));
+        }
+    }
+
+    best.map(|(release, _)| release)
+}
+
 /// Preferred installer extensions per platform, highest priority first.
 /// Windows ships both `.msi` (WiX) and `.exe` (NSIS): prefer `.msi`.
 pub fn platform_asset_extensions(platform: &str) -> &'static [&'static str] {
@@ -355,6 +475,23 @@ fn clip_release_notes(body: &str) -> String {
     format!("{}…", clipped.trim_end())
 }
 
+fn format_semver(v: &SemVer) -> String {
+    let mut out = format!("{}.{}.{}", v.major, v.minor, v.patch);
+    if !v.pre.is_empty() {
+        out.push('-');
+        let ids: Vec<String> = v
+            .pre
+            .iter()
+            .map(|id| match id {
+                PreId::Numeric(n) => n.to_string(),
+                PreId::Alpha(s) => s.clone(),
+            })
+            .collect();
+        out.push_str(&ids.join("."));
+    }
+    out
+}
+
 pub fn build_update_info(
     release: &GithubRelease,
     current_version: &str,
@@ -362,11 +499,10 @@ pub fn build_update_info(
 ) -> Result<AppUpdateInfo, String> {
     let current = parse_version(current_version)
         .ok_or_else(|| format!("当前版本号无法识别：{current_version}"))?;
-    let latest = parse_version(&release.tag_name)
+    let (_, latest) = parse_platform_tag(&release.tag_name)
         .ok_or_else(|| format!("最新发布版本号无法识别：{}", release.tag_name))?;
-    let latest_version = normalize_version(&release.tag_name).unwrap_or_else(|| release.tag_name.clone());
-    let current_normalized =
-        normalize_version(current_version).unwrap_or_else(|| current_version.to_string());
+    let latest_version = format_semver(&latest);
+    let current_normalized = format_semver(&current);
     let update_available = compare_semver(&current, &latest) == Ordering::Less;
     let asset = select_asset_for_platform(&release.assets, platform);
     let release_name = if release.name.trim().is_empty() {
@@ -427,11 +563,12 @@ pub fn github_status_message(status: u16) -> String {
 pub fn fetch_latest_release_json() -> AppResult<String> {
     let mut req = attohttpc::RequestBuilder::try_new(
         attohttpc::Method::GET,
-        GITHUB_RELEASES_LATEST_URL,
+        GITHUB_RELEASES_LIST_URL,
     )
     .map_err(|err| AppError::Validation(humanize_transport_error(&err)))?;
+    let ua = user_agent();
     req = req
-        .try_header("User-Agent", USER_AGENT)
+        .try_header("User-Agent", ua.as_str())
         .and_then(|r| r.try_header("Accept", "application/vnd.github+json"))
         .and_then(|r| r.try_header("X-GitHub-Api-Version", "2022-11-28"))
         .map_err(|_| AppError::Validation("检查更新失败：无法构造请求头".to_string()))?;
@@ -452,7 +589,8 @@ pub fn fetch_latest_release_json() -> AppResult<String> {
         .map_err(|_| AppError::Validation("检查更新失败：GitHub 返回内容不是有效文本".to_string()))
 }
 
-/// Testable orchestration: `fetch` supplies the raw GitHub JSON.
+/// Testable orchestration: `fetch` supplies raw GitHub JSON (either a
+/// `/releases` array or a single `/releases/latest` object).
 pub fn check_for_update_with_fetcher<F>(
     current_version: &str,
     platform: &str,
@@ -462,9 +600,12 @@ where
     F: FnOnce() -> AppResult<String>,
 {
     let json = fetch()?;
-    let release = parse_github_release(&json)
+    let releases = parse_github_releases(&json)
         .map_err(|err| AppError::Validation(format!("检查更新失败：{err}")))?;
-    build_update_info(&release, current_version, platform).map_err(AppError::Validation)
+    let release = select_latest_release_for_platform(&releases, platform).ok_or_else(|| {
+        AppError::Validation("GitHub 仓库还没有发布当前平台的正式版本".to_string())
+    })?;
+    build_update_info(release, current_version, platform).map_err(AppError::Validation)
 }
 
 pub fn check_for_update_blocking(current_version: &str, platform: &str) -> AppResult<AppUpdateInfo> {
@@ -825,6 +966,138 @@ mod tests {
         let parse_err = check_for_update_with_fetcher("1.1.4", "windows", || Ok("oops".into()))
             .unwrap_err();
         assert!(parse_err.to_string().contains("检查更新失败"));
+    }
+
+    #[test]
+    fn platform_tag_parsing_and_split_release_selection() {
+        assert_eq!(
+            parse_platform_tag("android-v1.3.0"),
+            Some((Some("android"), parse_version("1.3.0").unwrap()))
+        );
+        assert_eq!(
+            parse_platform_tag("win-v1.2.5"),
+            Some((Some("windows"), parse_version("1.2.5").unwrap()))
+        );
+        assert_eq!(
+            parse_platform_tag("windows-v1.2.6"),
+            Some((Some("windows"), parse_version("1.2.6").unwrap()))
+        );
+        assert_eq!(
+            parse_platform_tag("v1.2.0"),
+            Some((None, parse_version("1.2.0").unwrap()))
+        );
+        assert_eq!(parse_platform_tag("android-nightly"), None);
+
+        let mixed_json = r#"[
+            {
+                "tag_name": "android-v1.3.0",
+                "name": "NoteForge Android v1.3.0",
+                "body": "平板手写升级",
+                "html_url": "https://github.com/whitegivecraig/NoteForge/releases/tag/android-v1.3.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "NoteForge_1.3.0_android_arm64-release.apk", "browser_download_url": "https://example.com/1.3.0.apk", "size": 50000000}
+                ]
+            },
+            {
+                "tag_name": "v1.4.0",
+                "name": "Draft Windows",
+                "body": "草稿",
+                "html_url": "https://github.com/whitegivecraig/NoteForge/releases/tag/v1.4.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": [
+                    {"name": "NoteForge_1.4.0_x64.msi", "browser_download_url": "https://example.com/1.4.0.msi", "size": 12000000}
+                ]
+            },
+            {
+                "tag_name": "win-v1.2.5",
+                "name": "NoteForge Windows v1.2.5",
+                "body": "桌面端 MCP 升级",
+                "html_url": "https://github.com/whitegivecraig/NoteForge/releases/tag/win-v1.2.5",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "NoteForge_1.2.5_x64_en-US.msi", "browser_download_url": "https://example.com/1.2.5.msi", "size": 11000000}
+                ]
+            },
+            {
+                "tag_name": "v1.2.1",
+                "name": "Legacy Windows-only v1.2.1",
+                "body": "仅含 Windows 安装包",
+                "html_url": "https://github.com/whitegivecraig/NoteForge/releases/tag/v1.2.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "NoteForge_1.2.1_x64-setup.exe", "browser_download_url": "https://example.com/1.2.1.exe", "size": 11000000}
+                ]
+            },
+            {
+                "tag_name": "v1.1.5",
+                "name": "Legacy unified v1.1.5",
+                "body": "双端包",
+                "html_url": "https://github.com/whitegivecraig/NoteForge/releases/tag/v1.1.5",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "NoteForge_1.1.5_x64.msi", "browser_download_url": "https://example.com/1.1.5.msi", "size": 11000000},
+                    {"name": "NoteForge_1.1.5_arm64.apk", "browser_download_url": "https://example.com/1.1.5.apk", "size": 48000000}
+                ]
+            }
+        ]"#;
+
+        // Windows ignores android-v1.3.0 and draft v1.4.0, picks win-v1.2.5.
+        let win = check_for_update_with_fetcher("1.2.0", "windows", || Ok(mixed_json.into()))
+            .expect("windows update");
+        assert!(win.update_available);
+        assert_eq!(win.latest_version, "1.2.5");
+        assert_eq!(win.asset_name.as_deref(), Some("NoteForge_1.2.5_x64_en-US.msi"));
+
+        // Android picks android-v1.3.0 and ignores win-v1.2.5.
+        let android = check_for_update_with_fetcher("1.2.0", "android", || Ok(mixed_json.into()))
+            .expect("android update");
+        assert!(android.update_available);
+        assert_eq!(android.latest_version, "1.3.0");
+        assert_eq!(
+            android.asset_name.as_deref(),
+            Some("NoteForge_1.3.0_android_arm64-release.apk")
+        );
+
+        // When no android-v* exists, Android skips Windows-only v1.2.1 and falls back to v1.1.5 (has .apk).
+        let legacy_only = r#"[
+            {
+                "tag_name": "v1.2.1",
+                "name": "Windows only",
+                "body": "",
+                "html_url": "https://example.com/v1.2.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "NoteForge_1.2.1_x64.msi", "browser_download_url": "https://example.com/1.2.1.msi", "size": 11000000}
+                ]
+            },
+            {
+                "tag_name": "v1.1.5",
+                "name": "With APK",
+                "body": "",
+                "html_url": "https://example.com/v1.1.5",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "NoteForge_1.1.5_arm64.apk", "browser_download_url": "https://example.com/1.1.5.apk", "size": 48000000}
+                ]
+            }
+        ]"#;
+        let android_legacy =
+            check_for_update_with_fetcher("1.1.5", "android", || Ok(legacy_only.into()))
+                .expect("android legacy");
+        assert!(!android_legacy.update_available);
+        assert_eq!(android_legacy.latest_version, "1.1.5");
+        assert_eq!(
+            android_legacy.asset_name.as_deref(),
+            Some("NoteForge_1.1.5_arm64.apk")
+        );
     }
 
     #[test]

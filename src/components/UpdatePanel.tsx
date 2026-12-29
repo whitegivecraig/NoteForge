@@ -108,7 +108,7 @@ export function UpdatePanel({ currentVersion = "" }: UpdatePanelProps) {
 
   return (
     <section
-      className="card mt-4 p-4 sm:p-5"
+      className="card p-4 sm:p-5"
       aria-labelledby="settings-update-heading"
       data-testid="app-update-panel"
     >

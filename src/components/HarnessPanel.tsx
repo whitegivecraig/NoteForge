@@ -11,7 +11,8 @@ import {
 } from "../lib/api";
 import { buildMcpHttpBlocks } from "../lib/harness";
 import { errorDetail } from "../lib/format";
-import { CheckIcon, LoaderIcon, RefreshIcon, TrashIcon } from "./Icons";
+import { isVocabCard } from "../lib/vocab";
+import { CheckIcon, LoaderIcon, RefreshIcon, SparkleIcon, TrashIcon, XIcon } from "./Icons";
 
 export type HarnessSection = "queue" | "flashcards" | "connect";
 
@@ -119,6 +120,7 @@ export function HarnessPanel({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [cardFilter, setCardFilter] = useState<"all" | "vocab">("all");
   const [instruction, setInstruction] = useState("");
   const [targetWorkerPreset, setTargetWorkerPreset] = useState("");
   const [customWorker, setCustomWorker] = useState("");
@@ -144,10 +146,41 @@ export function HarnessPanel({
     return map;
   }, [courses]);
 
-  const sortedCards = useMemo(
-    () => [...flashcards].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+  const sortedCards = useMemo(() => {
+    const base =
+      cardFilter === "vocab" ? flashcards.filter((card) => isVocabCard(card)) : flashcards;
+    return [...base].sort((a, b) => {
+      if (b.lapses !== a.lapses) return b.lapses - a.lapses;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+  }, [flashcards, cardFilter]);
+
+  const vocabCardCount = useMemo(
+    () => flashcards.filter((card) => isVocabCard(card)).length,
     [flashcards],
   );
+
+  const selectWeakVocabByHistory = () => {
+    const vocabCards = flashcards.filter((card) => isVocabCard(card));
+    if (vocabCards.length === 0) {
+      onToast("info", "单词本里还没有词卡，先导入词表或从文章提词");
+      return;
+    }
+    setCardFilter("vocab");
+    // 按学习记录优先选：遗忘次数 > 0 或重学态，再按难度/创建时间补足最多 12 个词。
+    const ranked = [...vocabCards].sort((a, b) => {
+      if (b.lapses !== a.lapses) return b.lapses - a.lapses;
+      if (b.difficulty !== a.difficulty) return b.difficulty - a.difficulty;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+    const picked = ranked.slice(0, 12);
+    setSelectedIds(new Set(picked.map((card) => card.id)));
+    if (!instruction.trim()) {
+      setInstruction(
+        "请结合我的单词本学习记录（重点关注遗忘次数高与近期复习的词），给出所选词的近义词与形近易混词对比表、同场景对比例句（标出搭配差异与误用雷区），若含「待补充释义」的词请顺手补全音标与语境释义，写回《易混词辨析笔记》并生成配套语境辨析闪卡。",
+      );
+    }
+  };
 
   const openCount = tasks.filter((task) => task.status === "pending" || task.status === "running").length;
   const doneCount = tasks.filter((task) => task.status === "done").length;
@@ -472,18 +505,61 @@ export function HarnessPanel({
     return (
       <div className="space-y-3">
         <p className="text-meta leading-relaxed text-ink-500">
-          勾选需要 Harness 处理的闪卡（正面与当前背面会一起放进任务），可附一句整理要求，例如「补全背面推导并各出 1
-          张变式卡」。发送后在队列里等待 Harness 取走。
+          勾选需要 Harness 处理的闪卡（正面、背面与学习记录会一起提供给 Harness），可一键选用「近义词/相近词例句对比」或自定义要求。
         </p>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            data-testid="harness-select-all"
-            onClick={toggleAll}
-            className="btn-ghost !px-3 !py-1.5 text-xs"
-          >
-            {allSelected ? "取消全选" : `全选（${sortedCards.length}）`}
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {vocabCardCount > 0 && (
+              <div
+                role="group"
+                aria-label="筛选闪卡范围"
+                className="flex gap-0.5 rounded-lg bg-ink-900/[0.05] p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => setCardFilter("all")}
+                  className={
+                    cardFilter === "all"
+                      ? "rounded-md bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-800 shadow-sm"
+                      : "rounded-md px-2 py-1 text-meta font-semibold text-ink-500"
+                  }
+                >
+                  全部 ({flashcards.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="harness-filter-vocab"
+                  onClick={() => setCardFilter("vocab")}
+                  className={
+                    cardFilter === "vocab"
+                      ? "rounded-md bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-800 shadow-sm"
+                      : "rounded-md px-2 py-1 text-meta font-semibold text-ink-500"
+                  }
+                >
+                  单词本 ({vocabCardCount})
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              data-testid="harness-select-all"
+              onClick={toggleAll}
+              className="btn-ghost !px-2.5 !py-1.5 text-xs"
+            >
+              {allSelected ? "取消全选" : `全选（${sortedCards.length}）`}
+            </button>
+            {vocabCardCount > 0 && (
+              <button
+                type="button"
+                data-testid="harness-pick-weak-vocab"
+                onClick={selectWeakVocabByHistory}
+                className="inline-flex items-center gap-1 rounded-lg border border-ocean-500/30 bg-ocean-500/10 px-2.5 py-1.5 text-meta font-semibold text-ocean-700 transition hover:bg-ocean-500/20"
+              >
+                <SparkleIcon className="h-3.5 w-3.5" />
+                按学习记录选易忘词做近义词对比
+              </button>
+            )}
+          </div>
           <span className="text-meta text-ink-500">已选 {selectedIds.size} 张</span>
         </div>
         <ul
@@ -515,8 +591,17 @@ export function HarnessPanel({
                     <span className="mt-0.5 block truncate text-meta text-ink-500">
                       {card.backMd}
                     </span>
-                    <span className="mt-0.5 block text-meta text-ink-400">
-                      {courseNameById.get(card.courseId) ?? "未知课程"}
+                    <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-ink-400">
+                      <span>{courseNameById.get(card.courseId) ?? "未知课程"}</span>
+                      {isVocabCard(card) && (
+                        <span className="rounded bg-ocean-500/10 px-1 text-ocean-700">单词本</span>
+                      )}
+                      {card.lapses > 0 && (
+                        <span className="font-semibold text-vermilion-600">
+                          遗忘 {card.lapses} 次
+                        </span>
+                      )}
+                      {card.reps > 0 && <span>复习 {card.reps} 次</span>}
                     </span>
                   </span>
                 </label>
@@ -556,14 +641,45 @@ export function HarnessPanel({
         </div>
         <label className="block">
           <span className="text-meta font-bold text-ink-600">补充要求 / 题目（可选）</span>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {(
+              [
+                {
+                  id: "synonyms",
+                  label: "近义词 / 相近词例句对比",
+                  text: "请结合我的单词本学习记录，为所选词整理近义词与形近易混词对比表，给出同场景对比例句（标出搭配差异与常见误用），并生成配套语境辨析闪卡。",
+                },
+                {
+                  id: "enrich-vocab",
+                  label: "补全文章生词音标与释义",
+                  text: "请为所选单词补全音标、结合原句的中文释义与词根词缀，并附 1 组近义词对比。",
+                },
+                {
+                  id: "weave-cards",
+                  label: "闪卡织网与变式题",
+                  text: "请梳理这些闪卡的前置依赖与易混点，补全推导步骤，并各出 1 张变式自测卡。",
+                },
+              ] as const
+            ).map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                data-testid={`harness-preset-${preset.id}`}
+                onClick={() => setInstruction(preset.text)}
+                className="rounded-lg border border-ink-900/12 bg-paper-50 px-2 py-1 text-meta font-medium text-ink-600 transition hover:border-ocean-500/35 hover:text-ocean-700"
+              >
+                + {preset.label}
+              </button>
+            ))}
+          </div>
           <textarea
             data-testid="harness-instruction"
             value={instruction}
             onChange={(event) => setInstruction(event.target.value)}
             rows={2}
             maxLength={4000}
-            className="field mt-1 w-full resize-y text-xs leading-relaxed"
-            placeholder="例如：补全每张卡的背面推导，并给每张卡各出 1 张变式题卡"
+            className="field mt-1.5 w-full resize-y text-xs leading-relaxed"
+            placeholder="例如：结合学习记录给出近义词/相近词例句对比，或补全背面推导"
           />
         </label>
         <div className="flex items-center justify-end gap-2">
@@ -1005,7 +1121,7 @@ export function HarnessPanel({
         aria-modal="true"
         aria-labelledby="harness-panel-title"
         data-testid="harness-panel"
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border border-ink-900/10 bg-paper-50 shadow-card"
+        className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border border-ink-900/15 bg-paper-50 shadow-lift"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 border-b border-ink-900/10 px-4 py-3 sm:px-5">
@@ -1022,8 +1138,9 @@ export function HarnessPanel({
             type="button"
             data-testid="harness-close"
             onClick={onClose}
-            className="min-h-[32px] shrink-0 rounded-lg px-2.5 text-xs font-semibold text-ink-500 hover:bg-ink-900/[0.06]"
+            className="btn-ghost shrink-0 !px-2.5 !py-1.5 text-xs"
           >
+            <XIcon className="h-4 w-4" />
             关闭
           </button>
         </div>

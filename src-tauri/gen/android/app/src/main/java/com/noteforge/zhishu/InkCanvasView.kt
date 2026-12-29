@@ -24,9 +24,12 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
  * Hardware-accelerated native infinite handwriting + continuous PDF canvas for NoteForge (知枢).
@@ -64,6 +67,7 @@ class InkCanvasView(
     val points: MutableList<InkPoint>,
   )
   private data class DesktopAnnotation(
+    val id: String,
     val pageNumber: Int,
     val annoType: String,
     val color: Int,
@@ -196,13 +200,20 @@ class InkCanvasView(
   private val defaultAspect = 1.414f
   private val pageRectTmp = RectF()
   private val pendingPages = mutableSetOf<Int>()
-  private val bitmapCache = object : LruCache<Int, Bitmap>(10) {
-    override fun entryRemoved(evicted: Boolean, key: Int?, oldValue: Bitmap?, newValue: Bitmap?) {
-      if (evicted && oldValue != null && !oldValue.isRecycled) {
-        oldValue.recycle()
-      }
-    }
+  // Pages are rendered at ~1:1 screen pixels (a tablet needs ~1800–2600px wide
+  // instead of the old fixed 1280px long side), so the cache is budgeted by real
+  // bitmap bytes against the heap instead of a fixed page count.
+  private val bitmapCacheBudgetBytes: Int = run {
+    val maxHeap = Runtime.getRuntime().maxMemory()
+    (maxHeap / 5L).coerceIn(24L * 1024 * 1024, 112L * 1024 * 1024).toInt()
   }
+  private val maxPageBitmapBytes: Int = (bitmapCacheBudgetBytes / 6).coerceAtLeast(6 * 1024 * 1024)
+  private val bitmapCache = object : LruCache<Int, Bitmap>(bitmapCacheBudgetBytes) {
+    override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
+  }
+  private val renderTokens = mutableMapOf<Int, Int>()
+  private var nextRenderToken = 0
+  private val hiResRefreshRunnable = Runnable { refreshVisiblePdfResolution() }
 
   // Stylus & gesture state
   private var stylusDetected = false
@@ -213,6 +224,15 @@ class InkCanvasView(
   private var panStartX = 0f
   private var panStartY = 0f
   private var panAxisLockedY = false
+  private var panHorizontalUnlocked = false
+  private val density: Float = context.resources.displayMetrics.density
+  private fun dpToPx(dp: Float): Float = dp * density
+  /** Horizontal travel (px) a sideways drag must exceed before the PDF starts moving sideways. */
+  private val horizontalDeadzonePx: Float get() = dpToPx(24f)
+  /** Vertical travel (px) that locks the current gesture to vertical scrolling only. */
+  private val verticalLockPx: Float get() = dpToPx(14f)
+  /** Extra slack (px) beyond the page edge when the page is wider than the viewport. */
+  private val pdfPanEdgeSlackPx: Float get() = dpToPx(12f)
   private var lastFocalX = 0f
   private var lastFocalY = 0f
   private var lastReportedPage = 1
@@ -557,6 +577,7 @@ class InkCanvasView(
       lastFlingX = currX
       lastFlingY = currY
       offsetX += dx
+      if (pdfRenderer != null && width > 0) clampPdfOffsetX(pageWidthWorld * scale)
       offsetY += dy
       updateReportedPage()
       postInvalidateOnAnimation()
@@ -706,6 +727,24 @@ class InkCanvasView(
     onScaleChanged(scale)
   }
 
+  /**
+   * Clamp the PDF horizontal offset so the page can never be dragged completely off-screen.
+   * - Wider than the viewport: full pan range plus a small edge slack.
+   * - Fits the viewport: free sideways parking within ~35% of the page width on each side;
+   *   releasing or starting the next gesture never snaps back to center.
+   */
+  private fun clampPdfOffsetX(scaledPdfW: Float) {
+    val w = width.toFloat()
+    if (w <= 0f) return
+    if (scaledPdfW > w) {
+      val slack = pdfPanEdgeSlackPx
+      offsetX = offsetX.coerceIn(w - scaledPdfW - slack, slack)
+    } else {
+      val slack = scaledPdfW * 0.35f
+      offsetX = offsetX.coerceIn(-slack, w - scaledPdfW + slack)
+    }
+  }
+
   private fun viewportKey(suffix: String): String {
     val safeDoc = docId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
     return "vp_${safeDoc}_$suffix"
@@ -748,15 +787,76 @@ class InkCanvasView(
         initialFitDone = true
       }
       invalidate()
+    } else if (w > 0 && oldw > 0 && w != oldw) {
+      // Rotation / split-screen resize: displayed page width changed, re-sharpen visible pages.
+      schedulePdfResolutionRefresh(120L)
     }
   }
 
-  private fun requestRenderPageAsync(index: Int) {
-    if (index < 0 || index >= pdfPageCount) return
+  /**
+   * Bitmap width (px) needed so a page shows 1:1 on screen at the current zoom.
+   * Never drops below the fit-to-width size (so zooming out keeps pages sharp),
+   * and never exceeds what one page may take out of the bitmap cache budget.
+   */
+  private fun desiredBitmapWidth(index: Int): Int {
+    if (width <= 0) return 1280
+    val displayed = ceil(pageWidthWorld * scale).toInt()
+    val fitWidth = ceil(width * pdfFitMarginRatio).toInt()
+    val want = max(displayed, fitWidth)
+    val aspect = (pageHeights.getOrNull(index) ?: (pageWidthWorld * defaultAspect)) / pageWidthWorld
+    val maxByMemory = floor(sqrt(maxPageBitmapBytes / (4.0 * max(0.2, aspect.toDouble())))).toInt()
+    return want.coerceIn(64, maxByMemory.coerceAtLeast(64))
+  }
+
+  /** Cheap first paint for tablets/landscape: old 1280px long-side preview before the crisp pass. */
+  private fun previewBitmapWidth(index: Int): Int {
+    val aspect = (pageHeights.getOrNull(index) ?: (pageWidthWorld * defaultAspect)) / pageWidthWorld
+    return (if (aspect <= 1f) 1280 else 1280f / aspect).toInt().coerceAtLeast(64)
+  }
+
+  /**
+   * Re-renders visible pages that are still displayed from a lower-resolution
+   * bitmap (after pinch/double-tap zoom, rotation or a restored zoom level).
+   * Runs debounced so gestures never queue a render per frame.
+   */
+  private fun schedulePdfResolutionRefresh(delayMs: Long = 180L) {
+    if (pdfRenderer == null) return
+    removeCallbacks(hiResRefreshRunnable)
+    postDelayed(hiResRefreshRunnable, delayMs)
+  }
+
+  private fun refreshVisiblePdfResolution() {
+    if (pdfRenderer == null || pdfPageCount <= 0 || width <= 0) return
+    if (pageTops.size < pdfPageCount || pageHeights.size < pdfPageCount) return
+    val visibleTop = screenToWorldY(0f) - 400f
+    val visibleBottom = screenToWorldY(height.toFloat()) + 400f
+    var requested = false
+    for (i in 0 until pdfPageCount) {
+      val top = pageTops[i]
+      val bottom = top + pageHeights[i]
+      if (bottom < visibleTop) continue
+      if (top > visibleBottom) break
+      val cached = bitmapCache.get(i)
+      val want = desiredBitmapWidth(i)
+      val needsUpgrade = cached == null || cached.isRecycled || want > cached.width * 1.06f + 16
+      if (!needsUpgrade) continue
+      val pending = synchronized(pendingPages) { pendingPages.contains(i) }
+      if (pending) continue
+      requestRenderPageAsync(i, want)
+      requested = true
+    }
+    if (requested) invalidate()
+  }
+
+  private fun requestRenderPageAsync(index: Int, targetWidth: Int) {
+    if (index < 0 || index >= pdfPageCount || pdfRenderer == null) return
     synchronized(pendingPages) {
-      if (bitmapCache.get(index) != null || pendingPages.contains(index)) return
+      if (pendingPages.contains(index)) return
       pendingPages.add(index)
     }
+    nextRenderToken += 1
+    val token = nextRenderToken
+    renderTokens[index] = token
     pdfExecutor.execute {
       var rendered: Bitmap? = null
       var actualH = 0f
@@ -765,21 +865,16 @@ class InkCanvasView(
           val renderer = pdfRenderer
           if (renderer != null && index < renderer.pageCount) {
             renderer.openPage(index).use { page ->
-              val maxSide = 1280f
               val aspect = max(0.2f, page.height.toFloat() / max(1, page.width).toFloat())
               actualH = pageWidthWorld * aspect
-              val bw: Int
-              val bh: Int
-              if (aspect <= 1f) {
-                bw = maxSide.toInt()
-                bh = max(1, (maxSide * aspect).toInt())
-              } else {
-                bh = maxSide.toInt()
-                bw = max(1, (maxSide / aspect).toInt())
-              }
+              // 1 bitmap px == 1 screen px at the requested zoom; still hard-cap the
+              // bitmap by the per-page memory budget so the LRU can never self-evict.
+              val maxWByMemory = floor(sqrt(maxPageBitmapBytes / (4.0 * aspect))).toInt().coerceAtLeast(64)
+              val bw = targetWidth.coerceIn(64, maxWByMemory)
+              val bh = max(1, (bw * aspect).toInt())
               val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
               bmp.eraseColor(Color.WHITE)
-              page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+              page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
               rendered = bmp
             }
           }
@@ -794,8 +889,10 @@ class InkCanvasView(
           pendingPages.remove(index)
         }
         if (bmp == null || bmp.isRecycled) return@post
-        // Never cache a bitmap into a closed PDF renderer.
-        if (pdfRenderer == null || index >= pdfPageCount || pageHeights.size != pdfPageCount) {
+        // Never cache a bitmap into a closed PDF renderer, or one superseded by a newer request.
+        if (pdfRenderer == null || index >= pdfPageCount || pageHeights.size != pdfPageCount ||
+          renderTokens[index] != token
+        ) {
           bmp.recycle()
           return@post
         }
@@ -816,6 +913,8 @@ class InkCanvasView(
   fun closePdf() {
     zoomAnimator?.cancel()
     scroller.forceFinished(true)
+    removeCallbacks(hiResRefreshRunnable)
+    renderTokens.clear()
     pdfExecutor.shutdownNow()
     synchronized(pdfLock) {
       bitmapCache.evictAll()
@@ -936,7 +1035,7 @@ class InkCanvasView(
               outH = (outW.toFloat() * actualAspect).toInt().coerceIn(1, 4096)
               val p = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
               p.eraseColor(Color.WHITE)
-              page.render(p, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+              page.render(p, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
               pageBmp = p
             }
           }
@@ -1130,11 +1229,27 @@ class InkCanvasView(
           } else {
             canvas.drawBitmap(bmp, null, pageRectTmp, null)
           }
+          // Zoomed in / rotated past the cached bitmap's resolution: upgrade after the gesture settles.
+          val want = desiredBitmapWidth(i)
+          if (want > bmp.width * 1.12f + 24) {
+            val pending = synchronized(pendingPages) { pendingPages.contains(i) }
+            if (!pending) schedulePdfResolutionRefresh()
+          }
         } else {
-          requestRenderPageAsync(i)
+          val want = desiredBitmapWidth(i)
+          val previewW = previewBitmapWidth(i)
+          if (want > previewW * 1.25f) {
+            // Big screens: show the old fast preview first, then replace it with the crisp bitmap.
+            requestRenderPageAsync(i, previewW)
+            schedulePdfResolutionRefresh(320L)
+          } else {
+            requestRenderPageAsync(i, want)
+          }
         }
         drawDesktopAnnotationsForPage(canvas, i + 1, top, pageHeights[i])
       }
+    } else {
+      drawDesktopAnnotationsForPage(canvas, pageNumber, 0f, pageWidthWorld * defaultAspect)
     }
 
     for (stroke in strokes) {
@@ -1437,6 +1552,8 @@ class InkCanvasView(
     if (event.pointerCount >= 2 || scaleDetector.isInProgress) {
       cancelLiveStroke()
       isPanning = true
+      panAxisLockedY = false
+      panHorizontalUnlocked = false
       return true
     }
 
@@ -1455,6 +1572,9 @@ class InkCanvasView(
           panStartX = lastPanX
           panStartY = lastPanY
           panAxisLockedY = false
+          panHorizontalUnlocked = false
+          // NOTE: offsetX is intentionally left untouched — the page stays wherever
+          // the user parked it during the previous gesture.
           return true
         }
         isPanning = false
@@ -1485,23 +1605,28 @@ class InkCanvasView(
           val y = event.getY(0)
           val dx = x - lastPanX
           val dy = y - lastPanY
-          val scaledPdfW = pageWidthWorld * scale
-          val pdfFitsWidth = pdfRenderer != null && width > 0 && scaledPdfW <= width + 8f
-          if (pdfFitsWidth) {
-            // Strictly lock PDF centered when it fits the viewport width so swipes never drift sideways.
-            offsetX = (width - scaledPdfW) / 2f
-          } else {
+          val pdfActive = pdfRenderer != null && width > 0
+          if (pdfActive) {
+            val scaledPdfW = pageWidthWorld * scale
             val totalDx = abs(x - panStartX)
             val totalDy = abs(y - panStartY)
-            if (!panAxisLockedY && pdfRenderer != null && totalDy > 14f && totalDy >= totalDx * 1.4f) {
-              panAxisLockedY = true
-            }
-            if (!panAxisLockedY) {
-              offsetX += dx
-              if (pdfRenderer != null && width > 0 && scaledPdfW > width) {
-                offsetX = offsetX.coerceIn(width - scaledPdfW, 0f)
+            // Two-stage horizontal state machine:
+            // 1) vertical dominates -> lock to vertical, offsetX stays exactly where it was;
+            // 2) horizontal travels past the deadzone AND clearly dominates -> unlock sideways pan.
+            if (!panHorizontalUnlocked && !panAxisLockedY) {
+              if (totalDy > verticalLockPx && totalDy >= totalDx * 1.4f) {
+                panAxisLockedY = true
+              } else if (totalDx >= horizontalDeadzonePx && totalDx > totalDy * 1.15f) {
+                panHorizontalUnlocked = true
               }
             }
+            if (panHorizontalUnlocked) {
+              offsetX += dx
+              clampPdfOffsetX(scaledPdfW)
+            }
+            // Otherwise offsetX is left untouched: never snap back to center.
+          } else {
+            offsetX += dx
           }
           offsetY += dy
           lastPanX = x
@@ -1547,6 +1672,10 @@ class InkCanvasView(
         if (isPanning) {
           isPanning = false
           panAxisLockedY = false
+          panHorizontalUnlocked = false
+          // Keep the parked horizontal position (no re-centering); only double-tap /
+          // fitPdfToWidth() re-centers the page. Persist the viewport for next open.
+          if (pdfRenderer != null) saveViewportState()
           return true
         }
         if (effectiveTool == Tool.ERASER) {
@@ -1593,9 +1722,94 @@ class InkCanvasView(
         removed = true
       }
     }
+
+    // Also allow erasing synced desktop annotations (both PDF pages and scratchbook pages).
+    val currentDesktop = desktopAnnotations
+    if (currentDesktop.isNotEmpty()) {
+      val hitIds = mutableListOf<String>()
+      val remaining = ArrayList<DesktopAnnotation>(currentDesktop.size)
+      for (anno in currentDesktop) {
+        val (pageTop, pageH) = if (pdfRenderer != null) {
+          val pIdx = anno.pageNumber - 1
+          if (pIdx < 0 || pIdx >= pageTops.size || pIdx >= pageHeights.size) {
+            remaining.add(anno)
+            continue
+          }
+          pageTops[pIdx] to pageHeights[pIdx]
+        } else {
+          if (anno.pageNumber != pageNumber) {
+            remaining.add(anno)
+            continue
+          }
+          0f to (pageWidthWorld * defaultAspect)
+        }
+        val hitPt = anno.points.any { (nx, ny) ->
+          val ax = nx * pageWidthWorld
+          val ay = pageTop + ny * pageH
+          hypot(ax - wx, ay - wy) <= radius
+        }
+        val hitRect = anno.rects.any { r ->
+          wx >= r.left * pageWidthWorld - radius &&
+            wx <= r.right * pageWidthWorld + radius &&
+            wy >= pageTop + r.top * pageH - radius &&
+            wy <= pageTop + r.bottom * pageH + radius
+        }
+        if (hitPt || hitRect) {
+          hitIds.add(anno.id)
+          removed = true
+        } else {
+          remaining.add(anno)
+        }
+      }
+      if (hitIds.isNotEmpty()) {
+        desktopAnnotations = remaining
+        softDeleteDesktopAnnotationsAsync(hitIds)
+      }
+    }
+
     if (removed) {
       notifyHistory()
       invalidate()
+    }
+  }
+
+  private fun softDeleteDesktopAnnotationsAsync(ids: List<String>) {
+    if (ids.isEmpty()) return
+    pdfExecutor.execute {
+      val candidates = listOf(
+        File(context.filesDir, "noteforge.db"),
+        File(context.filesDir.parentFile ?: context.filesDir, "noteforge.db"),
+      )
+      val dbFile = candidates.firstOrNull { it.isFile } ?: return@execute
+      var db: SQLiteDatabase? = null
+      try {
+        db = SQLiteDatabase.openDatabase(
+          dbFile.absolutePath,
+          null,
+          SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+        )
+        val nowIso = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+          timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.format(java.util.Date())
+        db.beginTransaction()
+        try {
+          for (id in ids) {
+            db.execSQL(
+              "UPDATE annotations SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+              arrayOf<Any>(nowIso, nowIso, id),
+            )
+          }
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+      } catch (_: Exception) {
+      } finally {
+        try {
+          db?.close()
+        } catch (_: Exception) {
+        }
+      }
     }
   }
 
@@ -1681,7 +1895,7 @@ class InkCanvasView(
    * Android native PDF canvas without mutating either format.
    */
   private fun loadDesktopAnnotationsAsync() {
-    if (pdfPath.isNullOrBlank() || docId.isBlank()) return
+    if (docId.isBlank()) return
     pdfExecutor.execute {
       val parsed = mutableListOf<DesktopAnnotation>()
       val candidates = listOf(
@@ -1697,15 +1911,16 @@ class InkCanvasView(
           SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
         )
         db.rawQuery(
-          "SELECT page_number, anno_type, color, geometry_json FROM annotations " +
+          "SELECT id, page_number, anno_type, color, geometry_json FROM annotations " +
             "WHERE document_id = ? AND deleted_at IS NULL AND anno_type IN ('ink', 'highlight', 'underline')",
           arrayOf(docId),
         ).use { cursor ->
           while (cursor.moveToNext()) {
-            val pageNum = cursor.getInt(0)
-            val annoType = cursor.getString(1) ?: "ink"
-            val colorStr = cursor.getString(2) ?: "#142238"
-            val geomStr = cursor.getString(3) ?: continue
+            val annoId = cursor.getString(0) ?: continue
+            val pageNum = cursor.getInt(1)
+            val annoType = cursor.getString(2) ?: "ink"
+            val colorStr = cursor.getString(3) ?: "#142238"
+            val geomStr = cursor.getString(4) ?: continue
             val colorInt = try {
               Color.parseColor(colorStr)
             } catch (_: Exception) {
@@ -1741,7 +1956,7 @@ class InkCanvasView(
             }
             val strokeW = obj.optDouble("width", 2.0).toFloat().coerceAtLeast(1f)
             if (rects.isNotEmpty() || pts.isNotEmpty()) {
-              parsed.add(DesktopAnnotation(pageNum, annoType, colorInt, strokeW, pts, rects))
+              parsed.add(DesktopAnnotation(annoId, pageNum, annoType, colorInt, strokeW, pts, rects))
             }
           }
         }

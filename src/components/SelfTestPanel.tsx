@@ -997,7 +997,7 @@ export function SyncSettingsPanel({
                 onChange={(e) => onAutoSyncChange(e.target.checked)}
                 className="h-4 w-4 accent-ocean-600"
               />
-              自动同步（每 15 秒）
+              自动同步（每 45 秒）
             </label>
           )}
         </div>

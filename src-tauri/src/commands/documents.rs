@@ -374,6 +374,73 @@ pub async fn backfill_clip_ocr(state: State<'_, AppState>) -> AppResult<ClipOcrB
     Ok(result)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipOcrBackfillExcerptTarget {
+    pub id: String,
+    pub image_path: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipOcrBackfillNoteTarget {
+    pub id: String,
+    pub content_md: String,
+    pub clip_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipOcrBackfillTargets {
+    pub excerpts: Vec<ClipOcrBackfillExcerptTarget>,
+    pub notes: Vec<ClipOcrBackfillNoteTarget>,
+}
+
+/// Lists image excerpts & screenshot notes that still lack OCR text so platforms
+/// with native bridge OCR (e.g. Android ML Kit) can run the exact same backfill loop.
+#[tauri::command]
+pub fn list_clip_ocr_backfill_targets(
+    state: State<'_, AppState>,
+) -> AppResult<ClipOcrBackfillTargets> {
+    let (raw_excerpts, raw_notes) = state.db.with_conn(|conn| {
+        Ok((
+            documents::list_image_excerpts_without_text(conn)?,
+            documents::list_notes_with_clip_images(conn)?,
+        ))
+    })?;
+    let clips = clips_dir(&state);
+    let excerpts = raw_excerpts
+        .into_iter()
+        .map(|(id, image_path)| ClipOcrBackfillExcerptTarget { id, image_path })
+        .collect();
+    let mut notes = Vec::new();
+    for (id, content_md) in raw_notes {
+        if content_md.contains(OCR_BLOCK_PREFIX) {
+            continue;
+        }
+        let clip_paths: Vec<String> = content_md
+            .match_indices("noteforge-clip://")
+            .filter_map(|(idx, marker)| {
+                let rest = &content_md[idx + marker.len()..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| !matches!(c, ')' | '?' | '#' | '"' | ' '))
+                    .collect();
+                let safe = sanitize_clip_file_name(&name).ok()?;
+                Some(clips.join(safe).to_string_lossy().to_string())
+            })
+            .collect();
+        if !clip_paths.is_empty() {
+            notes.push(ClipOcrBackfillNoteTarget {
+                id,
+                content_md,
+                clip_paths,
+            });
+        }
+    }
+    Ok(ClipOcrBackfillTargets { excerpts, notes })
+}
+
 #[tauri::command]
 pub async fn ocr_reader_page(png_base64: String) -> AppResult<OcrPageResult> {
     documents::ocr_reader_page(&png_base64)
@@ -821,6 +888,143 @@ pub fn read_native_ink_strokes(
     }
     let raw = std::fs::read_to_string(&path)?;
     Ok(Some(raw))
+}
+
+/// Removes specific stroke indices from an Android native ink JSON file so the
+/// desktop eraser can erase synced tablet handwriting bidirectionally.
+#[tauri::command]
+pub fn delete_native_ink_strokes(
+    state: State<'_, AppState>,
+    document_id: String,
+    page_number: Option<i64>,
+    indices: Vec<usize>,
+) -> AppResult<usize> {
+    if indices.is_empty() {
+        return Ok(0);
+    }
+    let safe_doc: String = document_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_doc.is_empty() {
+        return Ok(0);
+    }
+    let suffix = match page_number {
+        Some(p) if p >= 1 => format!("p{p}"),
+        _ => "continuous".to_string(),
+    };
+    let data_dir = state
+        .db
+        .path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let path = data_dir
+        .join("noteforge_ink")
+        .join(format!("{safe_doc}_{suffix}.json"));
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let mut root: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| AppError::Validation(format!("手写笔迹文件格式错误：{e}")))?;
+    let remove_set: std::collections::HashSet<usize> = indices.into_iter().collect();
+    let removed = if let Some(arr) = root.get_mut("strokes").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
+        let mut idx = 0usize;
+        arr.retain(|_| {
+            let keep = !remove_set.contains(&idx);
+            idx += 1;
+            keep
+        });
+        before - arr.len()
+    } else {
+        0
+    };
+    if removed > 0 {
+        let out = serde_json::to_string(&root)
+            .map_err(|e| AppError::Validation(format!("序列化手写笔迹失败：{e}")))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(removed)
+}
+
+fn page_ocr_cache_path(
+    state: &State<'_, AppState>,
+    document_id: &str,
+    page_number: i64,
+) -> Option<std::path::PathBuf> {
+    if page_number < 1 {
+        return None;
+    }
+    let safe_doc: String = document_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_doc.is_empty() {
+        return None;
+    }
+    let data_dir = state
+        .db
+        .path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    Some(
+        data_dir
+            .join("ocr_cache")
+            .join(format!("{safe_doc}_p{page_number}.json")),
+    )
+}
+
+/// Reads a persisted per-page OCR JSON result from `<data_dir>/ocr_cache/` so
+/// scanned PDF pages do not re-run OCR across sessions or overflow WebView localStorage.
+#[tauri::command]
+pub fn read_page_ocr_cache(
+    state: State<'_, AppState>,
+    document_id: String,
+    page_number: i64,
+) -> AppResult<Option<String>> {
+    let Some(path) = page_ocr_cache_path(&state, &document_id, page_number) else {
+        return Ok(None);
+    };
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    Ok(Some(raw))
+}
+
+/// Persists a per-page OCR JSON result under `<data_dir>/ocr_cache/`.
+#[tauri::command]
+pub fn write_page_ocr_cache(
+    state: State<'_, AppState>,
+    document_id: String,
+    page_number: i64,
+    payload_json: String,
+) -> AppResult<()> {
+    let Some(path) = page_ocr_cache_path(&state, &document_id, page_number) else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, payload_json.as_bytes())?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 #[cfg(test)]

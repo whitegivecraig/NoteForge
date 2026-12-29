@@ -31,7 +31,7 @@ export function UsageCountersPanel() {
 
   return (
     <section
-      className="card mt-4 p-4 sm:p-5"
+      className="card p-4 sm:p-5"
       aria-labelledby="settings-usage-heading"
       data-testid="usage-counters"
     >

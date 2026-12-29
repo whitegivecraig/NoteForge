@@ -10,6 +10,17 @@ import {
   type OcrPageResult,
 } from "../lib/api";
 import { errorDetail } from "../lib/format";
+import { hasVocabTag, serializeVocabEntry } from "../lib/vocab";
+import { vocabKeyFromFront } from "../lib/vocabImport";
+import {
+  isSingleEnglishWord,
+  looksEnglishText,
+  lookupWord,
+  translateWithAi,
+  type LookupProviders,
+  type WordLookupResult,
+} from "../lib/wordLookup";
+import { SpeakButton } from "./SpeakButton";
 import {
   applyPdfFindHighlight,
   clearPdfFindHighlight,
@@ -28,7 +39,11 @@ import { CameraIcon, ChevronDownIcon, LayersIcon, LoaderIcon, PenLineIcon, Spark
 import { MarkdownBody } from "./NotePanel";
 import { clipMarkdownSrc } from "./ClipImage";
 import { pdfjsDocumentOptions } from "../lib/pdfResources";
-import { collectHandwritingPages, isAndroidPenOnlyEnv } from "../lib/handwritingIndex";
+import {
+  collectHandwritingPages,
+  isAndroidPenOnlyEnv,
+  isSelectableTextDocument,
+} from "../lib/handwritingIndex";
 import { pushBackHandler } from "../lib/backStack";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -48,6 +63,9 @@ function canOcrLocally(): Promise<boolean> {
 
 function defaultInkModeForDocument(document: DocumentItem): boolean {
   if (document.fileType === "epub" || /\.epub$/i.test(document.filePath)) return false;
+  // TXT / Markdown: the page is plain selectable text, so open in 划词 mode on
+  // every platform (including Android tablets) — 手写 is one tap away.
+  if (isSelectableTextDocument(document)) return false;
   try {
     // PC (fine pointer) opens documents in 划词 mode so drag-select works immediately.
     // Tablets / phones (coarse pointer) keep handwriting as their default tool.
@@ -269,10 +287,85 @@ interface DocumentReaderProps {
   onToast?: (kind: "success" | "error" | "info", message: string) => void;
   /** Fired after a page is queued for an external MCP harness. */
   onHarnessChanged?: () => void;
+  /** 生词本独立成课：确保「单词本」课程存在，划词入库统一收在这里。 */
+  onEnsureVocabCourse?: () => Promise<{ id: string } | null>;
+}
+
+// ---- 生词本 (vocabulary book) helpers --------------------------------------
+/** Hard sentence terminators: CJK / Latin punctuation and line breaks (no period). */
+const HARD_SENTENCE_BREAK = /[。！？!?；;\n\r]/;
+
+/**
+ * A "." only closes a sentence when a space, a capital or CJK text follows, so
+ * numbers like "0.45 μm" or "99.9999%" never get sliced in the middle.
+ */
+function isSentenceEndAt(text: string, index: number): boolean {
+  const ch = text[index];
+  if (!ch) return false;
+  if (HARD_SENTENCE_BREAK.test(ch)) return true;
+  if (ch !== ".") return false;
+  const next = text[index + 1];
+  return !next || /\s/.test(next) || /[A-Z\u4e00-\u9fa5]/.test(next);
+}
+
+/**
+ * Climb from the selected node to the nearest block that already holds enough
+ * surrounding text, so a single PDF text-layer span (one word) still yields the
+ * whole sentence instead of just the word itself.
+ */
+function selectionContextBlock(anchorEl: Element, minChars: number): Element {
+  let best: Element = anchorEl;
+  let node: Element | null = anchorEl;
+  for (let depth = 0; node && depth < 8; depth += 1) {
+    const len = (node.textContent ?? "").length;
+    // Never drag a whole chapter / scroll container in: measuring a selection
+    // offset against 50k characters would make every drag feel laggy.
+    if (len > 20000) break;
+    best = node;
+    if (len >= minChars && len >= 40) return node;
+    node = node.parentElement;
+  }
+  return best;
+}
+
+/** Slice the sentence that wraps [start, end) in `text`; keeps terminal punctuation. */
+function sliceSentenceAt(text: string, start: number, end: number): string {
+  if (!text) return "";
+  const from0 = Math.max(0, Math.min(start, text.length));
+  const to0 = Math.max(from0, Math.min(end, text.length));
+  let from = from0;
+  while (from > 0 && !isSentenceEndAt(text, from - 1)) from -= 1;
+  let to = to0;
+  while (to < text.length && !isSentenceEndAt(text, to)) to += 1;
+  if (to < text.length) to += 1;
+  const raw = text.slice(from, to).replace(/\s+/g, " ").trim();
+  return raw.length > 240 ? `${raw.slice(0, 240)}…` : raw;
+}
+
+/** Best-effort JSON reader for the AI completion reply (models like to wrap it). */
+function parseVocabAiReply(raw: string): { phonetic: string; meaning: string; roots: string } {
+  const trimmed = (raw ?? "").trim();
+  const empty = { phonetic: "", meaning: "", roots: "" };
+  if (!trimmed) return empty;
+  const match = /\{[\s\S]*\}/.exec(trimmed);
+  if (!match) return { ...empty, meaning: trimmed.slice(0, 120) };
+  try {
+    const obj = JSON.parse(match[0]) as Record<string, unknown>;
+    const pick = (key: string) =>
+      typeof obj[key] === "string" ? (obj[key] as string).trim() : "";
+    return { phonetic: pick("phonetic"), meaning: pick("meaning"), roots: pick("roots") };
+  } catch {
+    return { ...empty, meaning: trimmed.slice(0, 120) };
+  }
 }
 
 const MAX_TEXT_DECODE_BYTES = 8 * 1024 * 1024;
 const TEXT_PAGE_CHARS = 12000;
+// Reader horizontal pan gesture tuning (must match InkCanvasView.kt on Android):
+// sideways drag must exceed the deadzone (px) and clearly beat the vertical axis
+// before the scroll container is allowed to move horizontally.
+const READER_H_PAN_DEADZONE_PX = 28;
+const READER_V_LOCK_PX = 14;
 
 function paginateText(raw: string, charsPerPage = TEXT_PAGE_CHARS): string[] {
   const normalized = raw.replace(/\r\n?/g, "\n");
@@ -574,6 +667,7 @@ function PdfPageItem({
   onPageAspectMeasured,
   findFocus = null,
   readonlyStrokes,
+  onEraseNativeStroke,
   activePage,
 }: {
   documentId: string;
@@ -601,8 +695,10 @@ function PdfPageItem({
   onPageAspectMeasured?: (pageNumber: number, aspect: number) => void;
   /** Active in-document find target (NF-062); set only while the find panel is open. */
   findFocus?: PdfFindFocus | null;
-  /** Read-only Android native ink strokes mapped to this page. */
+  /** Synced Android native ink strokes mapped to this page. */
   readonlyStrokes?: MappedNativeStroke[];
+  /** Erases a synced Android native stroke by its original index. */
+  onEraseNativeStroke?: (sourceIndex: number) => void;
 }) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -618,6 +714,10 @@ function PdfPageItem({
   // find-highlight effect can repaint against the fresh span nodes.
   const [textLayerVersion, setTextLayerVersion] = useState(0);
   const findScrolledTokenRef = useRef(0);
+  const onPageTextlessRef = useRef(onPageTextless);
+  onPageTextlessRef.current = onPageTextless;
+  const onPageAspectMeasuredRef = useRef(onPageAspectMeasured);
+  onPageAspectMeasuredRef.current = onPageAspectMeasured;
   // Rendered canvas size tied to the width it was rendered at: when the reader column
   // resizes (note pane toggle / window resize / zoom), the stale size is ignored and the
   // aspect-correct estimate is used immediately, so every page reflows in the same commit.
@@ -664,7 +764,7 @@ function PdfPageItem({
         const page = await pdf.getPage(pageNumber);
         if (cancelled) return;
         const baseViewport = page.getViewport({ scale: 1 });
-        onPageAspectMeasured?.(
+        onPageAspectMeasuredRef.current?.(
           pageNumber,
           Math.max(0.2, baseViewport.height / Math.max(1, baseViewport.width)),
         );
@@ -672,19 +772,27 @@ function PdfPageItem({
         const viewport = page.getViewport({ scale });
         const nextW = Math.floor(viewport.width);
         const nextH = Math.floor(viewport.height);
-        canvas.width = nextW;
-        canvas.height = nextH;
-        setRenderedSize({ w: nextW, h: nextH });
-        const ctx = canvas.getContext("2d");
-        if (!ctx || cancelled) return;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, nextW, nextH);
-        const task = page.render({ canvasContext: ctx, viewport, canvas });
+        // Render into an offscreen canvas first so re-renders / resizes never
+        // flash the visible PDF page blank white while pdf.js is drawing.
+        const offscreen = window.document.createElement("canvas");
+        offscreen.width = nextW;
+        offscreen.height = nextH;
+        const offCtx = offscreen.getContext("2d");
+        if (!offCtx || cancelled) return;
+        const task = page.render({ canvasContext: offCtx, viewport, canvas: offscreen });
         localTask = task;
         renderTaskRef.current = task;
         await task.promise;
         if (renderTaskRef.current === task) renderTaskRef.current = null;
         if (cancelled) return;
+        canvas.width = nextW;
+        canvas.height = nextH;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, nextW, nextH);
+        ctx.drawImage(offscreen, 0, 0);
+        setRenderedSize({ w: nextW, h: nextH });
         canvasRendered = true;
         setRenderError(null);
         if (textLayerRef.current) {
@@ -706,7 +814,7 @@ function PdfPageItem({
             setTextLayerVersion((v) => v + 1);
           } else if (textLayerRef.current) {
             const hasText = (textLayerRef.current.textContent ?? "").trim().length > 0;
-            if (!hasText) onPageTextless(pageNumber);
+            if (!hasText) onPageTextlessRef.current(pageNumber);
             setTextLayerVersion((v) => v + 1);
           }
         }
@@ -743,8 +851,6 @@ function PdfPageItem({
     pageNumber,
     targetWidth,
     zoom,
-    onPageTextless,
-    onPageAspectMeasured,
   ]);
 
   // NF-062: paint every hit of the active find query on this page and scroll the
@@ -886,6 +992,7 @@ function PdfPageItem({
             externalTool={externalTool}
             onToggleEraser={onToggleEraser}
             readonlyStrokes={readonlyStrokes}
+            onEraseNativeStroke={onEraseNativeStroke}
           />
         </div>
       )}
@@ -982,6 +1089,7 @@ export function DocumentReader({
   onDataChanged,
   onToast,
   onHarnessChanged,
+  onEnsureVocabCourse,
 }: DocumentReaderProps) {
   const [pageNumber, setPageNumber] = useState(() => initialPage ?? loadSavedPage(document.id));
   // SG-03：页内查找 + 书签
@@ -1004,20 +1112,47 @@ export function DocumentReader({
   const [bookmarks, setBookmarks] = useState<ReaderBookmark[]>(() => loadBookmarks(document.id));
   const [totalPages, setTotalPages] = useState(Math.max(1, document.pageCount));
   const [zoom, setZoom] = useState(1);
-  // Android APK ships no offline OCR: never expose the desktop 「划词」 toggle there,
-  // always open PDFs directly in pen/handwriting mode with pen/color/width/eraser tools.
-  const [penOnly] = useState(() => isAndroidPenOnlyEnv());
+  // Android APK ships no offline OCR: PDFs always open in pen/handwriting mode
+  // without the desktop 「划词」 toggle. TXT / Markdown are real DOM text, so
+  // they keep 划词 (long-press selection → 摘录 / 加入生词本) on Android too.
+  // v1.2.0: the native ink page's left rail 「划词」 button explicitly reopens
+  // this reader with initialTool="select" — the one Android PDF path allowed
+  // to use text selection (高亮 / 摘录 / 生词本 / 问 AI).
+  const [androidEnv] = useState(() => isAndroidPenOnlyEnv());
+  const [textSelectable] = useState(() => isSelectableTextDocument(document));
+  const [penOnly] = useState(() => androidEnv && !textSelectable && initialTool !== "select");
   const [inkEnabled, setInkEnabled] = useState(() =>
     penOnly ? true : initialTool ? initialTool === "ink" : defaultInkModeForDocument(document),
   );
   // One-time usage hint shown when the reader was opened from the shelf's
-  // 「划词 · 查找」 corner button, so users know what the mode does.
-  const [selectHintOpen, setSelectHintOpen] = useState(!penOnly && initialTool === "select");
+  // 「划词 · 查找」 corner button, or when an Android text document starts in 划词.
+  const [selectHintOpen, setSelectHintOpen] = useState(
+    !penOnly && (initialTool === "select" || (androidEnv && textSelectable)),
+  );
   // Region screenshot -> image_crop excerpt + insert into the side note.
   const [clipMode, setClipMode] = useState(false);
   const [clipTarget, setClipTarget] = useState<"note" | "harness">("note");
   const [clipSaving, setClipSaving] = useState(false);
   const [harnessSending, setHarnessSending] = useState(false);
+
+  // 阅读交互模式切换：划词 ↔ 手写（顶部切换与左侧笔栏的「划词」/ 笔工具共用同一套逻辑）。
+  const enterSelectMode = () => {
+    setInkEnabled(false);
+    setClipMode(false);
+    setSelectedText("");
+    selectionSnapshotRef.current = null;
+  };
+  const enterInkMode = () => {
+    setInkEnabled(true);
+    setClipMode(false);
+    setSelectedText("");
+    selectionSnapshotRef.current = null;
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // ignore
+    }
+  };
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1031,6 +1166,7 @@ export function DocumentReader({
 
   // Shared pen tool state for continuous multi-page PDF handwriting.
   const [pdfToolMode, setPdfToolMode] = useState<DrawMode>("pen");
+  const [inkRailHost, setInkRailHost] = useState<HTMLDivElement | null>(null);
   const [pdfToolColor, setPdfToolColor] = useState<string>("#142238");
   const [pdfToolWidth, setPdfToolWidth] = useState<LineWidth>(4);
   // Real measured scroll-container width so PDFs never fall back to a stale 820px guess.
@@ -1176,10 +1312,10 @@ export function DocumentReader({
   const [savingSelection, setSavingSelection] = useState(false);
   // Offline OCR overlay for scanned / image-only PDF pages (keyed by page number).
   const [ocrPages, setOcrPages] = useState<Record<number, OcrPageResult>>({});
+  const [ocrCacheChecked, setOcrCacheChecked] = useState<Record<number, boolean>>({});
   const [textlessPages, setTextlessPages] = useState<Record<number, boolean>>({});
   const [ocrLoadingPage, setOcrLoadingPage] = useState<number | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
-  const [ocrRetryTick, setOcrRetryTick] = useState(0);
   const ocrBusyRef = useRef(false);
   const ocrRunTokenRef = useRef(0);
   // Snapshot of the dragged text selection (normalized rects + page) captured at
@@ -1189,6 +1325,8 @@ export function DocumentReader({
     text: string;
     pageNumber: number;
     rects: ClipRect[];
+    /** Sentence that wraps the selection — the 生词本 example sentence. */
+    context: string;
   } | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
@@ -1226,6 +1364,19 @@ export function DocumentReader({
     [isPdf, rawNativeInk, totalPages, pageAspects, pdfAspect],
   );
 
+  const handleEraseNativeStroke = useCallback(
+    (sourceIndex: number) => {
+      setRawNativeInk((prev) => prev.filter((_, idx) => idx !== sourceIndex));
+      const targetPage = isPdf ? null : pageNumber;
+      void api
+        .deleteNativeInkStrokes(document.id, targetPage, [sourceIndex])
+        .catch(() => {
+          // Best-effort persistence; local state already reflects erasure.
+        });
+    },
+    [document.id, isPdf, pageNumber],
+  );
+
   const scratchNativeInk = useMemo(
     () =>
       !isPdf && rawNativeInk.length > 0
@@ -1248,9 +1399,9 @@ export function DocumentReader({
   }, []);
 
   const runOcrForPage = useCallback(
-    async (pageToOcr: number) => {
+    async (pageToOcr: number, force = false) => {
       const pdf = pdfDocRef.current;
-      if (!pdf || ocrBusyRef.current || ocrPages[pageToOcr]) return;
+      if (!pdf || ocrBusyRef.current || (!force && ocrPages[pageToOcr])) return;
       const token = ocrRunTokenRef.current;
       ocrBusyRef.current = true;
       setOcrLoadingPage(pageToOcr);
@@ -1281,16 +1432,17 @@ export function DocumentReader({
         if (result.width <= 0 || result.height <= 0) {
           throw new Error("OCR 返回的页面尺寸无效");
         }
+        const serialized = JSON.stringify(result);
+        // Persist to unlimited disk cache (<data_dir>/ocr_cache/) + localStorage fallback.
+        void api.writePageOcrCache(document.id, pageToOcr, serialized).catch(() => {});
+        try {
+          window.localStorage.setItem(`nf_ocr_v1_${document.id}_${pageToOcr}`, serialized);
+        } catch {
+          // localStorage 5MB quota may be full; disk cache above is authoritative.
+        }
+        setOcrPages((prev) => ({ ...prev, [pageToOcr]: result }));
+        setOcrCacheChecked((prev) => ({ ...prev, [pageToOcr]: true }));
         if (result.lines.length > 0) {
-          try {
-            window.localStorage.setItem(
-              `nf_ocr_v1_${document.id}_${pageToOcr}`,
-              JSON.stringify(result),
-            );
-          } catch {
-            // Storage may be full; OCR still works for this session in memory.
-          }
-          setOcrPages((prev) => ({ ...prev, [pageToOcr]: result }));
           setOcrError(null);
           setSelectionNotice(
             `已为第 ${pageToOcr} 页叠加 OCR 文字层，可拖选划词或高亮`,
@@ -1312,31 +1464,49 @@ export function DocumentReader({
     [document.id, ocrPages],
   );
 
-  // Restore cached OCR for the active page, then auto-recognize textless pages
-  // when the reader is in 划词 mode (one page at a time, offline via Windows OCR).
+  // Restore cached OCR for the active page from disk cache (or legacy localStorage),
+  // then mark the page as cache-checked before auto-OCR can fire.
   useEffect(() => {
     if (!isPdf || loading) return;
     const page = pageNumber;
-    if (ocrPages[page]) return;
-    try {
-      const cached = window.localStorage.getItem(
-        `nf_ocr_v1_${document.id}_${page}`,
-      );
-      if (!cached) return;
-      const parsed = JSON.parse(cached) as OcrPageResult;
-      if (
-        parsed &&
-        parsed.width > 0 &&
-        parsed.height > 0 &&
-        Array.isArray(parsed.lines) &&
-        parsed.lines.length > 0
-      ) {
-        setOcrPages((prev) => (prev[page] ? prev : { ...prev, [page]: parsed }));
+    if (ocrPages[page] || ocrCacheChecked[page]) return;
+    let cancelled = false;
+    (async () => {
+      let raw: string | null = null;
+      try {
+        raw = await api.readPageOcrCache(document.id, page);
+      } catch {
+        // ignore and fall back to localStorage
       }
-    } catch {
-      // ignore malformed cache entries
-    }
-  }, [document.id, isPdf, loading, ocrPages, pageNumber]);
+      if (!raw) {
+        try {
+          raw = window.localStorage.getItem(`nf_ocr_v1_${document.id}_${page}`);
+        } catch {
+          raw = null;
+        }
+      }
+      if (cancelled) return;
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as OcrPageResult;
+          if (
+            parsed &&
+            parsed.width > 0 &&
+            parsed.height > 0 &&
+            Array.isArray(parsed.lines)
+          ) {
+            setOcrPages((prev) => (prev[page] ? prev : { ...prev, [page]: parsed }));
+          }
+        } catch {
+          // ignore malformed cache entries
+        }
+      }
+      setOcrCacheChecked((prev) => (prev[page] ? prev : { ...prev, [page]: true }));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [document.id, isPdf, loading, ocrCacheChecked, ocrPages, pageNumber]);
 
   useEffect(() => {
     if (
@@ -1345,6 +1515,7 @@ export function DocumentReader({
       inkEnabled ||
       clipMode ||
       !textlessPages[pageNumber] ||
+      !ocrCacheChecked[pageNumber] ||
       ocrPages[pageNumber] ||
       ocrBusyRef.current
     ) {
@@ -1360,9 +1531,9 @@ export function DocumentReader({
     inkEnabled,
     clipMode,
     textlessPages,
+    ocrCacheChecked,
     pageNumber,
     ocrPages,
-    ocrRetryTick,
     runOcrForPage,
   ]);
 
@@ -1373,6 +1544,7 @@ export function DocumentReader({
     ocrRunTokenRef.current += 1;
     ocrBusyRef.current = false;
     setOcrPages({});
+    setOcrCacheChecked({});
     setTextlessPages({});
     setOcrLoadingPage(null);
     setOcrError(null);
@@ -1536,13 +1708,10 @@ export function DocumentReader({
     }
   }, [document.id, pageNumber, totalPages, loading]);
 
-  // Keep horizontal scroll strictly locked to 0 when PDF fits viewport width (zoom <= 1.01).
-  useEffect(() => {
-    if (!pdfDocRef.current || zoom > 1.01) return;
-    if (containerRef.current && containerRef.current.scrollLeft !== 0) {
-      containerRef.current.scrollLeft = 0;
-    }
-  }, [zoom, containerWidth, loading, notePaneOpen]);
+  // Horizontal position is intentionally NOT re-centered when the PDF fits the viewport
+  // width (zoom <= 1.01). The old effect that forced scrollLeft back to 0 on every zoom /
+  // resize / pane toggle snapped the page to center after the user parked it sideways.
+  // Re-centering now only happens through the explicit "重置缩放 / 适应宽度" action.
 
   // Record which page (and how far into it) sits at the top of the viewport right now.
   const capturePdfAnchor = useCallback(() => {
@@ -1670,9 +1839,7 @@ export function DocumentReader({
 
   const handleWheelPaging = (event: React.WheelEvent<HTMLDivElement>) => {
     if (event.ctrlKey || event.metaKey) return; // handled by the non-passive native listener below
-    if (pdfDocRef.current && zoom <= 1.01 && containerRef.current && containerRef.current.scrollLeft !== 0) {
-      containerRef.current.scrollLeft = 0;
-    }
+    // NOTE: wheel paging never resets scrollLeft — a sideways-parked page stays where it is.
     // PDFs use native continuous vertical scrolling (no jerky snap-to-next-page).
     if (pdfDocRef.current || isEpub) return;
     if (totalPages <= 1) return;
@@ -1715,6 +1882,87 @@ export function DocumentReader({
     el.addEventListener("wheel", onNativeWheel, { passive: false });
     return () => el.removeEventListener("wheel", onNativeWheel);
   }, [loading]);
+
+  // Horizontal pan deadzone for the reader scroll container (PDF / EPUB / image).
+  // A sideways drag only starts scrolling the container after it travels past
+  // READER_H_PAN_DEADZONE_PX AND clearly dominates the vertical axis, so a vertical
+  // page-turn swipe with slight sideways jitter never drifts horizontally. Once past
+  // the threshold the container scrolls sideways freely, and scrollLeft is never
+  // snapped back to center on release / next touch.
+  useEffect(() => {
+    if (loading) return;
+    const el = containerRef.current;
+    if (!el) return;
+    let active = false;
+    let unlocked = false;
+    let lockedVertical = false;
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) {
+        active = false;
+        return;
+      }
+      active = true;
+      unlocked = false;
+      lockedVertical = false;
+      startX = lastX = event.touches[0].clientX;
+      startY = event.touches[0].clientY;
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (!active || event.touches.length !== 1) return;
+      // Only intercept when the container can actually scroll sideways
+      // (zoomed in / content wider than the viewport); otherwise native vertical
+      // scrolling (incl. EPUB iframe reading) is left completely untouched.
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      const x = event.touches[0].clientX;
+      const y = event.touches[0].clientY;
+      const adx = Math.abs(x - startX);
+      const ady = Math.abs(y - startY);
+      if (!unlocked) {
+        if (lockedVertical) return;
+        if (ady > READER_V_LOCK_PX && ady >= adx * 1.4) {
+          lockedVertical = true;
+          return;
+        }
+        if (adx >= READER_H_PAN_DEADZONE_PX && adx > ady * 1.15) {
+          unlocked = true;
+          lastX = x;
+          event.preventDefault();
+          return;
+        }
+        if (adx > ady) {
+          // Horizontal intent but still inside the deadzone: swallow the drift.
+          event.preventDefault();
+        }
+        return;
+      }
+      event.preventDefault();
+      el.scrollLeft -= x - lastX;
+      lastX = x;
+    };
+
+    const onTouchEnd = () => {
+      active = false;
+      unlocked = false;
+      lockedVertical = false;
+      // scrollLeft is intentionally left where the user parked it.
+    };
+
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd);
+    el.addEventListener("touchcancel", onTouchEnd);
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [loading, document.id]);
 
   // Stable callback so PdfPageItem's IntersectionObserver effect is not torn down and
   // rebuilt on every parent render (each page change / stroke / selection change).
@@ -2006,6 +2254,9 @@ export function DocumentReader({
       anchorNode.nodeType === Node.ELEMENT_NODE
         ? (anchorNode as Element)
         : anchorNode.parentElement;
+    // Selecting or typing inside the reader's own action bar (e.g. the 生词本
+    // draft fields) must never overwrite the page selection it was built from.
+    if (anchorEl?.closest("[data-nf-selection-bar]")) return;
     // Ignore selections inside the side-note inputs / search boxes; clear the
     // reading selection bar when focus moves elsewhere.
     if (!anchorEl || !container.contains(anchorEl)) {
@@ -2049,7 +2300,22 @@ export function DocumentReader({
         });
       }
     }
-    selectionSnapshotRef.current = { text, pageNumber: targetPage, rects };
+    // Capture the sentence that wraps the word while the DOM range is still
+    // live: the 生词本 card stores it as the 语境例句 (context example).
+    let context = "";
+    try {
+      const block = selectionContextBlock(anchorEl, text.length + 40);
+      if (block.contains(range.startContainer) && block.contains(range.endContainer)) {
+        const pre = window.document.createRange();
+        pre.selectNodeContents(block);
+        pre.setEnd(range.startContainer, range.startOffset);
+        const start = pre.toString().length;
+        context = sliceSentenceAt(block.textContent ?? "", start, start + text.length);
+      }
+    } catch {
+      context = "";
+    }
+    selectionSnapshotRef.current = { text, pageNumber: targetPage, rects, context };
     setSelectedText(text);
     setSelectionNotice(null);
   }, [clipMode, inkEnabled, pageNumber, penOnly]);
@@ -2127,6 +2393,219 @@ export function DocumentReader({
       setError(errorDetail(err));
     } finally {
       setSavingSelection(false);
+    }
+  };
+
+  // ---- 生词本: selected word → SRS card (front = word, back = 音标/语境释义/例句) ----
+  const [vocabOpen, setVocabOpen] = useState(false);
+  const [vocabWord, setVocabWord] = useState("");
+  const [vocabPhonetic, setVocabPhonetic] = useState("");
+  const [vocabMeaning, setVocabMeaning] = useState("");
+  const [vocabRoots, setVocabRoots] = useState("");
+  const [vocabSentence, setVocabSentence] = useState("");
+  const [vocabPage, setVocabPage] = useState(pageNumber);
+  const [vocabAiBusy, setVocabAiBusy] = useState(false);
+  const [vocabSaving, setVocabSaving] = useState(false);
+  const [vocabNotice, setVocabNotice] = useState<string | null>(null);
+  const [vocabDuplicate, setVocabDuplicate] = useState(false);
+  // v1.5 英文精读联动：划词快速查词 / 翻译（单英文单词查词，英文段落翻译）
+  const [quickLookupOpen, setQuickLookupOpen] = useState(false);
+  const [quickLookupLoading, setQuickLookupLoading] = useState(false);
+  const [quickLookupError, setQuickLookupError] = useState<string | null>(null);
+  const [quickLookupResult, setQuickLookupResult] = useState<WordLookupResult | null>(null);
+  const [quickTranslation, setQuickTranslation] = useState("");
+
+  // A brand-new page selection invalidates the previous draft (stale word/例句).
+  useEffect(() => {
+    setVocabOpen(false);
+    setVocabNotice(null);
+    setVocabDuplicate(false);
+    setQuickLookupOpen(false);
+    setQuickLookupLoading(false);
+    setQuickLookupError(null);
+    setQuickLookupResult(null);
+    setQuickTranslation("");
+  }, [selectedText]);
+
+  const quickLookupMode = isSingleEnglishWord(selectedText)
+    ? "word"
+    : looksEnglishText(selectedText)
+      ? "translate"
+      : null;
+
+  const closeQuickLookup = () => {
+    setQuickLookupOpen(false);
+    setQuickLookupError(null);
+  };
+
+  const runQuickLookup = async () => {
+    const text = selectedText.trim();
+    if (!text || !quickLookupMode || quickLookupLoading) return;
+    setQuickLookupOpen(true);
+    setQuickLookupLoading(true);
+    setQuickLookupError(null);
+    setQuickLookupResult(null);
+    setQuickTranslation("");
+    const providers: LookupProviders = {
+      lookupOnline: (word) => api.lookupWordOnline(word),
+      listAiProviders: () => api.listAiProviders(),
+      aiChat: (providerId, messages, temperature) =>
+        api.aiChatCompletion(providerId, messages, temperature),
+    };
+    try {
+      if (quickLookupMode === "word") {
+        const snap = selectionSnapshotRef.current;
+        const context = snap && snap.text === text ? snap.context : "";
+        let cards: Awaited<ReturnType<typeof api.listFlashcards>> = [];
+        try {
+          cards = await api.listFlashcards(null, false);
+        } catch {
+          cards = [];
+        }
+        const result = await lookupWord(text, context, Array.isArray(cards) ? cards : [], providers);
+        setQuickLookupResult(result);
+      } else {
+        const translated = await translateWithAi(text, providers);
+        setQuickTranslation(translated || "AI 未返回译文");
+      }
+    } catch (err) {
+      setQuickLookupError(errorDetail(err));
+    } finally {
+      setQuickLookupLoading(false);
+    }
+  };
+
+  const openVocabDraft = () => {
+    const word = selectedText.trim();
+    if (!word || penOnly) return;
+    const snap = selectionSnapshotRef.current;
+    const same = snap && snap.text === word;
+    setVocabWord(word);
+    setVocabPhonetic("");
+    setVocabMeaning("");
+    setVocabRoots("");
+    setVocabSentence(same ? snap.context : "");
+    setVocabPage(same ? snap.pageNumber : pageNumber);
+    setVocabNotice(null);
+    setVocabDuplicate(false);
+    setVocabOpen(true);
+    const key = vocabKeyFromFront(word);
+    if (key) {
+      void api
+        .listFlashcards(null, false)
+        .then((all) => {
+          const exists = Array.isArray(all)
+            ? all.some((card) => hasVocabTag(card.tags) && vocabKeyFromFront(card.frontMd) === key)
+            : false;
+          setVocabDuplicate(exists);
+        })
+        .catch(() => {});
+    }
+  };
+
+  const closeVocabDraft = () => {
+    setVocabOpen(false);
+    setVocabNotice(null);
+    setVocabDuplicate(false);
+  };
+
+  /** Optional: fill 音标 / 语境释义 / 词根词缀 from the configured AI provider. */
+  const runVocabAiComplete = async () => {
+    if (vocabAiBusy) return;
+    const word = vocabWord.trim();
+    if (!word) return;
+    setVocabAiBusy(true);
+    setVocabNotice(null);
+    try {
+      const raw = await api.listAiProviders();
+      const providers = Array.isArray(raw) ? raw : [];
+      const provider = providers.find((item) => item.isDefault) ?? providers[0];
+      if (!provider) {
+        setVocabNotice("还没配置 AI 模型：可到「AI」面板填本地 Ollama 或兼容网关；不补全也能直接入库。");
+        return;
+      }
+      const prompt = [
+        "你是英语学习词典。根据词与语境例句，只输出一个 JSON 对象，不要代码块与解释：",
+        '{"phonetic":"含斜杠的国际音标","meaning":"该语境下的中文释义，20 字内","roots":"词根词缀拆解，如 pre-(前)+dict(说)，没有则空串"}',
+        `词：${word}`,
+        `语境例句：${vocabSentence.trim() || "（无，按通用义项处理）"}`,
+      ].join("\n");
+      const reply = await api.aiChatCompletion(
+        provider.id,
+        [
+          { role: "system", content: "你只输出合法 JSON。" },
+          { role: "user", content: prompt },
+        ],
+        0.2,
+      );
+      const parsed = parseVocabAiReply(reply);
+      if (parsed.phonetic) setVocabPhonetic(parsed.phonetic);
+      if (parsed.meaning) setVocabMeaning(parsed.meaning);
+      if (parsed.roots) setVocabRoots(parsed.roots);
+      setVocabNotice(
+        parsed.phonetic || parsed.meaning || parsed.roots
+          ? `已用「${provider.name}」补全，可改完再入库`
+          : "AI 回复无法解析，请手动填写或直接入库",
+      );
+    } catch (err) {
+      // AI is a bonus step: a failure must never block the plain 入库 path.
+      setVocabNotice(`AI 补全失败：${errorDetail(err)}；直接入库不受影响`);
+    } finally {
+      setVocabAiBusy(false);
+    }
+  };
+
+  // 词条 → 闪卡正反面走 lib/vocab 的约定：正面只放单词，背面是「释义/音标/例句/词根/回跳」
+  // 字段行，标签带 `vocab`，这样阅读器里收集的词会直接落进单词本模式、跟手填卡片同一种格式。
+  const buildVocabDraft = () =>
+    serializeVocabEntry({
+      word: vocabWord.trim(),
+      phonetic: vocabPhonetic.trim(),
+      partOfSpeech: "",
+      meanings: vocabMeaning.trim() ? [vocabMeaning.trim()] : [],
+      example: vocabSentence.trim(),
+      exampleTranslation: "",
+      roots: vocabRoots.trim(),
+      source: { docId: document.id, page: vocabPage > 0 ? vocabPage : null },
+    });
+
+  const handleSaveVocab = async () => {
+    if (penOnly || vocabSaving) return;
+    const word = vocabWord.trim();
+    if (!word) return;
+    if (word.length > 64) {
+      setVocabNotice("单词太长了，最多 64 个字符");
+      return;
+    }
+    setVocabSaving(true);
+    setVocabNotice(null);
+    try {
+      // 单词表独立成课：划词来的生词也统一收进独立课程「单词本」，
+      // 不再跟着正在读的资料落到线性代数等学科课程。
+      let targetCourseId = document.courseId;
+      if (onEnsureVocabCourse) {
+        const vocabCourse = await onEnsureVocabCourse();
+        if (vocabCourse?.id) targetCourseId = vocabCourse.id;
+      }
+      const draft = buildVocabDraft();
+      await api.createFlashcard({
+        courseId: targetCourseId,
+        frontMd: draft.frontMd,
+        backMd: draft.backMd,
+        sourceType: draft.sourceType,
+        tags: draft.tags,
+      });
+      setVocabOpen(false);
+      window.getSelection()?.removeAllRanges();
+      selectionSnapshotRef.current = null;
+      setSelectedText("");
+      setSelectionNotice("已加入生词本：到「闪卡」面板切「单词本」就能复习");
+      onDataChanged?.();
+      onToast?.("success", "已加入生词本（独立课程「单词本」）");
+    } catch (err) {
+      setVocabNotice(`入库失败：${errorDetail(err)}`);
+    } finally {
+      setVocabSaving(false);
     }
   };
 
@@ -2794,7 +3273,13 @@ export function DocumentReader({
             </button>
             <button
               type="button"
-              onClick={() => setZoom(1)}
+              onClick={() => {
+                setZoom(1);
+                // Explicit fit-width action is the only place that re-centers horizontally.
+                requestAnimationFrame(() => {
+                  if (containerRef.current) containerRef.current.scrollLeft = 0;
+                });
+              }}
               className="nf-compact-btn inline-flex h-9 items-center justify-center px-1.5 font-mono text-meta text-ink-600"
               title="重置缩放"
             >
@@ -2902,12 +3387,7 @@ export function DocumentReader({
               <button
                 type="button"
                 aria-pressed={!inkEnabled}
-                onClick={() => {
-                  setInkEnabled(false);
-                  setClipMode(false);
-                  setSelectedText("");
-                  selectionSnapshotRef.current = null;
-                }}
+                onClick={() => enterSelectMode()}
                 className={`inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
                   !inkEnabled
                     ? "bg-ocean-500/15 text-ocean-700 shadow-sm"
@@ -2920,17 +3400,7 @@ export function DocumentReader({
               <button
                 type="button"
                 aria-pressed={inkEnabled}
-                onClick={() => {
-                  setInkEnabled(true);
-                  setClipMode(false);
-                  setSelectedText("");
-                  selectionSnapshotRef.current = null;
-                  try {
-                    window.getSelection()?.removeAllRanges();
-                  } catch {
-                    // ignore
-                  }
-                }}
+                onClick={() => enterInkMode()}
                 className={`inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
                   inkEnabled
                     ? "bg-amber-400/25 text-amber-800 shadow-sm"
@@ -3011,34 +3481,6 @@ export function DocumentReader({
         </div>
       </div>
 
-      {isPdf &&
-        !loading &&
-        !inkEnabled &&
-        textlessPages[pageNumber] &&
-        !ocrPages[pageNumber] && (
-          <div className="mx-2 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ocean-500/25 bg-ocean-500/10 px-3 py-2 text-xs text-ocean-800">
-            <p className="min-w-0 flex-1">
-              {ocrLoadingPage === pageNumber
-                ? `扫描版 PDF：正在 OCR 识别第 ${pageNumber} 页文字（本机离线识别，请稍候）…`
-                : ocrError
-                  ? ocrError
-                  : `扫描版 PDF：第 ${pageNumber} 页没有内嵌文字层，准备 OCR 识别…`}
-            </p>
-            {ocrError && ocrLoadingPage !== pageNumber && (
-              <button
-                type="button"
-                onClick={() => {
-                  setOcrError(null);
-                  setOcrRetryTick((value) => value + 1);
-                }}
-                className="shrink-0 rounded-lg border border-ocean-500/40 bg-paper-50/70 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-paper-50"
-              >
-                重试 OCR
-              </button>
-            )}
-          </div>
-        )}
-
       {clipMode && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-400/15 px-3 py-2 text-xs text-amber-900">
           <span className="min-w-0 flex-1">
@@ -3116,7 +3558,7 @@ export function DocumentReader({
           className="mx-2 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ocean-500/30 bg-ocean-500/10 px-3 py-2 text-xs text-ocean-900"
         >
           <span className="min-w-0 flex-1">
-            划词模式：长按或拖选页面里的文字，就能「高亮标注」「存为摘录」或「问 AI」；「查找」搜全书关键词，「手写」切到笔迹批注。
+            划词模式：长按或拖选页面里的文字，就能「高亮标注」「存为摘录」「加入生词本」或「问 AI」；「查找」搜全书关键词，「手写」切到笔迹批注。
           </span>
           <button
             type="button"
@@ -3133,44 +3575,6 @@ export function DocumentReader({
         <p className="mx-2 mt-2 rounded-xl border border-vermilion-500/25 bg-vermilion-500/10 px-3 py-2 text-xs text-vermilion-700">
           {error}
         </p>
-      )}
-
-      {(selectedText || selectionNotice) && (
-        <div
-          data-nf-selection-bar="true"
-          className="mx-2 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-400/10 px-3 py-2 text-xs"
-        >
-          <p className="min-w-0 flex-1 truncate text-ink-700">
-            {selectedText
-              ? `已选中：「${selectedText.slice(0, 60)}${selectedText.length > 60 ? "…" : ""}」`
-              : selectionNotice}
-          </p>
-          {selectedText && (
-            <div
-              className="flex shrink-0 items-center gap-1.5"
-              onMouseDown={(event) => event.preventDefault()}
-            >
-              <button
-                type="button"
-                disabled={savingSelection}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => void handleSaveHighlight()}
-                className="rounded-lg border border-amber-500/40 bg-amber-400/25 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-400/35 disabled:opacity-50"
-              >
-                高亮标注
-              </button>
-              <button
-                type="button"
-                disabled={savingSelection}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => void handleSaveExcerpt()}
-                className="rounded-lg border border-ocean-500/35 bg-ocean-500/15 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-ocean-500/25 disabled:opacity-50"
-              >
-                存为摘录
-              </button>
-            </div>
-          )}
-        </div>
       )}
 
       {(findOpen || bookmarksOpen) && (
@@ -3408,12 +3812,296 @@ export function DocumentReader({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-          <div className="flex min-h-0 min-w-0 flex-1 flex-row">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-row">
+          {/* 独立浮层承载划词操作栏与提示，避免增减 DOM 高度导致阅读器滚动区抖动。 */}
+          {(selectedText || selectionNotice) && (
+            <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center px-2">
+              <div
+                data-nf-selection-bar="true"
+                className="pointer-events-auto flex max-h-[65vh] w-full max-w-4xl flex-wrap items-center justify-between gap-2 overflow-y-auto rounded-xl border border-amber-500/40 bg-paper-50/95 px-3 py-2 text-xs shadow-lift backdrop-blur-md"
+              >
+                <p className="min-w-0 flex-1 truncate text-ink-700">
+                  {selectedText
+                    ? `已选中：「${selectedText.slice(0, 60)}${selectedText.length > 60 ? "…" : ""}」`
+                    : selectionNotice}
+                </p>
+                {selectedText && (
+                  <div
+                    className="flex shrink-0 items-center gap-1.5"
+                    onMouseDown={(event) => event.preventDefault()}
+                  >
+                    <button
+                      type="button"
+                      disabled={savingSelection}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => void handleSaveHighlight()}
+                      className="rounded-lg border border-amber-500/40 bg-amber-400/25 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-400/35 disabled:opacity-50"
+                    >
+                      高亮标注
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSelection}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => void handleSaveExcerpt()}
+                      className="rounded-lg border border-ocean-500/35 bg-ocean-500/15 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-ocean-500/25 disabled:opacity-50"
+                    >
+                      存为摘录
+                    </button>
+                    {!penOnly && (
+                      <button
+                        type="button"
+                        data-testid="reader-vocab-add"
+                        disabled={vocabOpen}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => openVocabDraft()}
+                        className="rounded-lg border border-ocean-700/30 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-ocean-500/15 disabled:opacity-50"
+                      >
+                        加入生词本
+                      </button>
+                    )}
+                    {!penOnly && quickLookupMode && (
+                      <button
+                        type="button"
+                        data-testid="reader-quick-lookup"
+                        disabled={quickLookupLoading}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => void runQuickLookup()}
+                        className="rounded-lg border border-ocean-700/30 bg-ocean-500/10 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-ocean-500/20 disabled:opacity-50"
+                      >
+                        {quickLookupLoading
+                          ? quickLookupMode === "word"
+                            ? "查词中…"
+                            : "翻译中…"
+                          : quickLookupMode === "word"
+                            ? "查词"
+                            : "翻译"}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {selectedText && quickLookupOpen && !penOnly && (
+                  <div
+                    data-testid="reader-quick-lookup-panel"
+                    className="w-full basis-full rounded-xl border border-ocean-500/25 bg-paper-50/90 p-2.5 text-meta text-ink-700"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="font-semibold text-ink-800">
+                          {quickLookupMode === "word" ? "查词" : "翻译"}
+                        </span>
+                        {quickLookupMode === "word" && (
+                          <SpeakButton
+                            text={quickLookupResult?.word || selectedText.trim()}
+                            lang="en-US"
+                            label={`朗读单词 ${quickLookupResult?.word || selectedText.trim()}`}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
+                          />
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={closeQuickLookup}
+                        className="text-meta text-ink-400 hover:text-ink-700"
+                      >
+                        收起
+                      </button>
+                    </div>
+                    {quickLookupLoading && (
+                      <p className="flex items-center gap-1.5 text-meta text-ink-400">
+                        <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                        {quickLookupMode === "word" ? "正在查询释义…" : "正在翻译…"}
+                      </p>
+                    )}
+                    {quickLookupError && (
+                      <p className="text-meta text-vermilion-600" data-testid="reader-quick-lookup-error">
+                        {quickLookupError}
+                      </p>
+                    )}
+                    {quickLookupMode === "word" && quickLookupResult && (
+                      <div data-testid="reader-quick-lookup-result">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="font-display text-base font-bold text-ink-900">
+                            {quickLookupResult.word}
+                          </span>
+                          {quickLookupResult.phonetic && (
+                            <span className="font-mono text-meta text-ink-500">
+                              {quickLookupResult.phonetic}
+                            </span>
+                          )}
+                        </div>
+                        {quickLookupResult.chineseMeaning && (
+                          <p className="mt-1 text-xs font-semibold text-ink-900">
+                            {quickLookupResult.chineseMeaning}
+                          </p>
+                        )}
+                        {quickLookupResult.definitions.slice(0, 3).map((def, idx) => (
+                          <p key={`${def.partOfSpeech}-${idx}`} className="mt-0.5 text-meta leading-relaxed text-ink-600">
+                            {def.partOfSpeech && (
+                              <span className="mr-1 rounded bg-ocean-500/10 px-1 font-mono text-meta font-semibold text-ocean-700">
+                                {def.partOfSpeech}
+                              </span>
+                            )}
+                            {def.meanings.filter(Boolean).join("; ")}
+                          </p>
+                        ))}
+                        {quickLookupResult.notice && (
+                          <p className="mt-1 rounded-lg bg-amber-400/15 px-2 py-1 text-meta text-amber-900">
+                            {quickLookupResult.notice}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {quickLookupMode === "translate" && quickTranslation && (
+                      <p
+                        className="rounded-lg border border-slate-400/20 bg-slate-400/[0.08] px-2.5 py-1.5 text-xs leading-relaxed text-slate-600"
+                        data-testid="reader-quick-translation"
+                      >
+                        {quickTranslation}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {selectedText && vocabOpen && !penOnly && (
+                  <div
+                    data-testid="reader-vocab-panel"
+                    className="w-full basis-full rounded-xl border border-ocean-500/25 bg-paper-50/90 p-2.5 text-meta text-ink-700"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-semibold text-ink-800">加入生词本</span>
+                        {vocabWord.trim() && (
+                          <SpeakButton
+                            text={vocabWord.trim()}
+                            label={`朗读单词 ${vocabWord.trim()}`}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ink-600 transition hover:bg-ink-900/[0.06]"
+                          />
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={closeVocabDraft}
+                        className="text-meta text-ink-400 hover:text-ink-700"
+                      >
+                        收起
+                      </button>
+                    </div>
+                    {vocabDuplicate && (
+                      <p
+                        data-testid="reader-vocab-duplicate"
+                        className="mb-1.5 rounded-lg border border-amber-500/30 bg-amber-400/15 px-2 py-1 text-meta text-amber-900"
+                      >
+                        单词本里已有「{vocabWord.trim()}」，仍可再次入库补充新语境。
+                      </p>
+                    )}
+                    <div className="grid gap-1.5 sm:grid-cols-2">
+                      <label className="block">
+                        <span className="mb-0.5 block text-ink-500">词条</span>
+                        <input
+                          value={vocabWord}
+                          onChange={(event) => setVocabWord(event.target.value)}
+                          placeholder="要记的生词"
+                          className="min-h-[32px] w-full rounded-lg border border-ink-900/15 bg-paper-50 px-2 text-meta text-ink-800"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="mb-0.5 block text-ink-500">音标（可选）</span>
+                        <input
+                          value={vocabPhonetic}
+                          onChange={(event) => setVocabPhonetic(event.target.value)}
+                          placeholder="/ˈsɪlɪkən/"
+                          className="min-h-[32px] w-full rounded-lg border border-ink-900/15 bg-paper-50 px-2 text-meta text-ink-800"
+                        />
+                      </label>
+                    </div>
+                    <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2">
+                      <label className="block">
+                        <span className="mb-0.5 block text-ink-500">语境释义（可选）</span>
+                        <input
+                          value={vocabMeaning}
+                          onChange={(event) => setVocabMeaning(event.target.value)}
+                          placeholder="只写这句话里的意思"
+                          className="min-h-[32px] w-full rounded-lg border border-ink-900/15 bg-paper-50 px-2 text-meta text-ink-800"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="mb-0.5 block text-ink-500">词根词缀（可选）</span>
+                        <input
+                          value={vocabRoots}
+                          onChange={(event) => setVocabRoots(event.target.value)}
+                          placeholder="sil-（硅）+ -con（含）"
+                          className="min-h-[32px] w-full rounded-lg border border-ink-900/15 bg-paper-50 px-2 text-meta text-ink-800"
+                        />
+                      </label>
+                    </div>
+                    <label className="mt-1.5 block">
+                      <span className="mb-0.5 block text-ink-500">语境例句（可编辑）</span>
+                      <textarea
+                        rows={2}
+                        data-testid="reader-vocab-sentence"
+                        value={vocabSentence}
+                        onChange={(event) => setVocabSentence(event.target.value)}
+                        placeholder="没抓到整句时可手填，或裁剪保留关键语境"
+                        className="w-full resize-y rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1 text-meta leading-relaxed text-ink-800"
+                      />
+                    </label>
+                    <p className="mt-1 text-meta text-ink-500">
+                      回跳原页：原文 · 第 {vocabPage} 页（卡片背面带 [[doc:…]] 来源链接）
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="reader-vocab-ai"
+                        disabled={vocabAiBusy || vocabSaving}
+                        onClick={() => void runVocabAiComplete()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-ocean-500/35 bg-ocean-500/15 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-ocean-500/25 disabled:opacity-50"
+                      >
+                        <SparkleIcon className="h-3.5 w-3.5" />
+                        {vocabAiBusy ? "AI 补全中…" : "AI 补全"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="reader-vocab-save"
+                        disabled={vocabSaving || vocabWord.trim().length === 0}
+                        onClick={() => void handleSaveVocab()}
+                        className="rounded-lg border border-amber-500/40 bg-amber-400/25 px-2.5 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-400/35 disabled:opacity-50"
+                      >
+                        {vocabSaving ? "入库中…" : "入库"}
+                      </button>
+                      {vocabNotice && (
+                        <span className="text-meta text-ink-500" data-testid="reader-vocab-notice">
+                          {vocabNotice}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          <div ref={setInkRailHost} className="contents" />
           {pdfDocRef.current && inkEnabled && (
             <aside
               aria-label="PDF 手写工具栏"
-              className="flex w-12 shrink-0 flex-col items-center gap-2 overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-3"
+              className="flex w-12 shrink-0 flex-col items-center overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-2.5"
             >
+              {/* 与 Android 原生手写页 / 文本阅读器的左侧笔栏同一套顺序与样式：
+                  划词（仅非 Android 纯手写环境）→ 笔 / 荧 / 擦 → 线宽 → 颜色。 */}
+              {!penOnly && (
+                <>
+                  <button
+                    type="button"
+                    title="划词"
+                    aria-label="划词"
+                    aria-pressed={false}
+                    onClick={() => enterSelectMode()}
+                    className="nf-compact-btn grid h-9 w-[38px] shrink-0 place-items-center rounded-lg bg-ink-500/10 text-[10.5px] font-bold text-ink-600 ring-1 ring-ink-500/20 transition hover:bg-ink-500/15"
+                  >
+                    划词
+                  </button>
+                  <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
+                </>
+              )}
               {(
                 [
                   { id: "pen", label: "钢笔", short: "笔" },
@@ -3425,56 +4113,85 @@ export function DocumentReader({
                   key={tool.id}
                   type="button"
                   title={tool.label}
+                  aria-label={tool.label}
                   aria-pressed={pdfToolMode === tool.id}
                   onClick={() => setPdfToolMode(tool.id)}
-                  className={`nf-compact-btn grid h-9 w-9 place-items-center rounded-xl text-xs font-bold transition ${
+                  className={`nf-compact-btn mb-1.5 grid h-9 w-9 shrink-0 place-items-center rounded-lg text-[13px] font-bold transition ${
                     pdfToolMode === tool.id
-                      ? tool.id === "highlighter"
-                        ? "bg-amber-400/40 text-amber-900 ring-1 ring-amber-500/60"
-                        : tool.id === "eraser"
-                          ? "bg-vermilion-500/15 text-vermilion-700 ring-1 ring-vermilion-500/40"
-                          : "bg-ink-900 text-paper-50 shadow-sm"
-                      : "text-ink-600 hover:bg-ink-900/[0.06]"
+                      ? "bg-ink-900 text-paper-50 shadow-sm"
+                      : "text-ink-500 hover:bg-ink-900/[0.06]"
                   }`}
                 >
                   {tool.short}
                 </button>
               ))}
-              <div className="my-1 h-px w-6 bg-ink-900/10" />
+              <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
               {([2, 4, 8] as const).map((w) => (
                 <button
                   key={w}
                   type="button"
                   title={`线宽 ${w}`}
+                  aria-label={`线宽 ${w}`}
                   aria-pressed={pdfToolWidth === w}
                   onClick={() => setPdfToolWidth(w)}
-                  className={`nf-compact-btn grid h-8 w-8 place-items-center rounded-lg transition ${
-                    pdfToolWidth === w ? "bg-paper-50 shadow-sm ring-1 ring-ink-900/15" : "hover:bg-paper-50/70"
+                  className={`nf-compact-btn mb-1 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-lg transition ${
+                    pdfToolWidth === w ? "bg-paper-50 shadow-sm ring-1 ring-ink-900/20" : "hover:bg-ink-900/[0.04]"
                   }`}
                 >
                   <span
-                    className="block rounded-full bg-ink-800"
-                    style={{ width: w * 2 + 2, height: w * 2 + 2 }}
+                    className="block rounded-full bg-ink-900"
+                    style={{ width: w * 1.8 + 3, height: w * 1.8 + 3 }}
                   />
                 </button>
               ))}
-              <div className="my-1 h-px w-6 bg-ink-900/10" />
+              <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
               {["#142238", "#a8422d", "#3d5d82", "#f59e0b"].map((c) => (
                 <button
                   key={c}
                   type="button"
                   title={c}
+                  aria-label={c}
                   aria-pressed={pdfToolColor === c}
                   onClick={() => setPdfToolColor(c)}
-                  className={`nf-compact-btn grid h-8 w-8 place-items-center rounded-full border-2 transition ${
-                    pdfToolColor === c ? "border-ink-900" : "border-transparent hover:border-ink-900/20"
+                  className={`nf-compact-btn mb-2.5 h-[26px] w-[26px] shrink-0 rounded-full transition ${
+                    pdfToolColor === c ? "border-[3px] border-ink-900" : "border border-black/15 hover:border-ink-900/35"
                   }`}
-                >
-                  <span className="h-4 w-4 rounded-full" style={{ backgroundColor: c }} />
-                </button>
+                  style={{ backgroundColor: c }}
+                />
               ))}
             </aside>
           )}
+
+          {/* 独立悬浮底栏展示 OCR 进度/重试提示，避免改变滚动区高度引发页面闪烁。 */}
+          {isPdf &&
+            !loading &&
+            !inkEnabled &&
+            textlessPages[pageNumber] &&
+            (!ocrPages[pageNumber] || ocrError) && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-3 z-30 flex justify-center px-3">
+                <div className="pointer-events-auto flex max-w-xl flex-wrap items-center justify-between gap-2 rounded-xl border border-ocean-500/35 bg-paper-50/95 px-3 py-2 text-xs text-ocean-900 shadow-lift backdrop-blur-md">
+                  <p className="min-w-0 flex-1">
+                    {ocrLoadingPage === pageNumber
+                      ? `扫描版 PDF：正在 OCR 识别第 ${pageNumber} 页文字（识别后自动保存，请稍候）…`
+                      : ocrError
+                        ? ocrError
+                        : `扫描版 PDF：第 ${pageNumber} 页没有内嵌文字层，准备 OCR 识别…`}
+                  </p>
+                  {ocrError && ocrLoadingPage !== pageNumber && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOcrError(null);
+                        void runOcrForPage(pageNumber, true);
+                      }}
+                      className="shrink-0 rounded-lg border border-ocean-500/40 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ocean-800 hover:bg-ocean-500/10"
+                    >
+                      重试 OCR
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
           <div
             ref={containerRef}
@@ -3536,6 +4253,7 @@ export function DocumentReader({
                         estimatedHeight={Math.round(baseW * (pageAspects[pNum] ?? pdfAspect))}
                         annotations={annotations}
                         readonlyStrokes={nativeInkByPage?.get(pNum)}
+                        onEraseNativeStroke={handleEraseNativeStroke}
                         externalTool={{
                           mode: pdfToolMode,
                           color: pdfToolColor,
@@ -3620,7 +4338,18 @@ export function DocumentReader({
                   onAnnotationsCleared={() => setAnnotations([])}
                   onUndoLast={handleUndoLast}
                   railMode={!embedded}
+                  railContainer={inkRailHost}
+                  selectMode={
+                    !penOnly && !isScratch
+                      ? {
+                          active: !inkEnabled,
+                          onSelect: enterSelectMode,
+                          onEnterInk: enterInkMode,
+                        }
+                      : undefined
+                  }
                   readonlyStrokes={scratchNativeInk}
+                  onEraseNativeStroke={handleEraseNativeStroke}
                 />
               </div>
             </div>

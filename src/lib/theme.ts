@@ -51,6 +51,16 @@ export function applyThemeMode(mode: ThemeMode): ResolvedTheme {
     root.style.colorScheme = resolved;
     root.dataset.theme = resolved;
   }
+  try {
+    const nativeBridge = (
+      window as unknown as {
+        NoteForgeNative?: { setSystemTheme?: (isDark: boolean) => void };
+      }
+    )?.NoteForgeNative;
+    nativeBridge?.setSystemTheme?.(resolved === "dark");
+  } catch {
+    // non-Android or bridge not yet injected
+  }
   return resolved;
 }
 

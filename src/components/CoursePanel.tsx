@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import type { Course, CourseStatus, CreateCourseInput } from "../lib/api";
 import { COURSE_COLORS, STATUS_META } from "../lib/format";
+import { isVocabCourse } from "../lib/vocab";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import {
   BookOpenIcon,
@@ -89,6 +90,12 @@ export function CoursePanel({
   const [cyclingIds, setCyclingIds] = useState<string[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // v1.5：内部占位课程「单词本」不再出现在课程空间列表里，避免与导入的英语课混淆。
+  const visibleCourses = useMemo(
+    () => courses.filter((course) => !isVocabCourse(course)),
+    [courses],
+  );
+
   // Keep form closed on empty state so onboarding CTA is immediately visible.
 
   const handleDelete = async (course: Course) => {
@@ -109,10 +116,10 @@ export function CoursePanel({
   });
 
   useEffect(() => {
-    if (confirmingId && !courses.some((course) => course.id === confirmingId)) {
+    if (confirmingId && !visibleCourses.some((course) => course.id === confirmingId)) {
       setConfirmingId(null);
     }
-  }, [courses, confirmingId, setConfirmingId]);
+  }, [visibleCourses, confirmingId, setConfirmingId]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -315,7 +322,7 @@ export function CoursePanel({
         </form>
       )}
 
-      {courses.length === 0 ? (
+      {visibleCourses.length === 0 ? (
         <div className="mt-4 rounded-2xl border border-dashed border-ink-900/[0.16] bg-paper-50/40 px-4 py-6 text-center">
           <span className="mx-auto grid h-11 w-11 place-items-center rounded-2xl bg-amber-400/20 text-amber-600">
             <BookOpenIcon className="h-5 w-5" />
@@ -372,7 +379,7 @@ export function CoursePanel({
             </span>
           </button>
 
-          {courses.map((course) => {
+          {visibleCourses.map((course) => {
             const meta = STATUS_META[course.status] ?? STATUS_META.active;
             const nextMeta = STATUS_META[meta.next] ?? STATUS_META.active;
             const countdown = examCountdown(course.examDate);
@@ -505,7 +512,7 @@ export function CoursePanel({
         </div>
       )}
 
-      {courses.length > 0 && (
+      {visibleCourses.length > 0 && (
         <p className="mt-4 border-t border-ink-900/[0.07] pt-3 text-meta leading-relaxed text-ink-400">
           点击状态徽标可循环切换：在修 → 考前冲刺 → 已结课。
         </p>

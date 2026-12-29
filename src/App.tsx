@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { AiPanel } from "./components/AiPanel";
+import { ArticleReaderPanel } from "./components/ArticleReaderPanel";
 import { CoursePanel } from "./components/CoursePanel";
 import { DocumentPanel } from "./components/DocumentPanel";
 import { FlashcardPanel } from "./components/FlashcardPanel";
+import { HomePage } from "./components/HomePage";
 import { TodayBar } from "./components/TodayBar";
 import { DeadlineStrip } from "./components/DeadlineStrip";
 import {
   AlertTriangleIcon,
   BellIcon,
+  BookOpenIcon,
   LoaderIcon,
   LogoMark,
   RefreshIcon,
@@ -16,10 +19,19 @@ import {
 import { NotePanel } from "./components/NotePanel";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { runBackHandlers } from "./lib/backStack";
+import { saveExportBlob } from "./lib/exportFile";
 import { SettingsModal } from "./components/SettingsModal";
 import { Toast, type ToastMessage } from "./components/Toast";
-import { TopBar, type WorkspaceTab } from "./components/TopBar";
+import { TopBar, type ViewMode, type WorkspaceTab } from "./components/TopBar";
 import { HarnessPanel, type HarnessSection } from "./components/HarnessPanel";
+import { TimetableModal, type TimetableModalMode } from "./components/TimetableModal";
+import {
+  TIMETABLE_STORAGE_KEY,
+  createDefaultTimetableConfig,
+  getNextClassToday,
+  normalizeTimetableConfig,
+  type TimetableConfig,
+} from "./lib/timetable";
 import {
   api,
   isTauriRuntime,
@@ -56,6 +68,7 @@ import {
   harnessTaskSignature,
 } from "./lib/harness";
 import { clampDailyGoal, computeStudyStats, readDailyGoal, saveDailyGoal } from "./lib/studyStats";
+import { VOCAB_COURSE_NAME, isVocabCourse } from "./lib/vocab";
 import { bumpUsage } from "./lib/usageCounters";
 import { getAutoSyncEnabled, runHarnessRelaySyncNow, runSyncNow, setAutoSyncEnabled } from "./lib/webdavSync";
 import { requestDocCovers } from "./lib/pdfThumb";
@@ -131,6 +144,8 @@ export default function App() {
   } | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
+  const [viewMode, setViewMode] = useState<ViewMode>("home");
+  const [vocabSection, setVocabSection] = useState<"practice" | "reading">("practice");
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("notes");
   const platformInitRef = useRef(false);
   const [splitMode, setSplitMode] = useState(false);
@@ -144,6 +159,8 @@ export default function App() {
   const [readerRequest, setReaderRequest] = useState<{
     docId: string;
     page?: number | null;
+    /** "select"：直接打开 WebView 阅读器划词模式（Android 原生手写页左侧「划词」按钮）。 */
+    tool?: "select" | "ink";
     nonce: number;
   } | null>(null);
   const [flashcardFocusRequest, setFlashcardFocusRequest] = useState<{
@@ -184,6 +201,90 @@ export default function App() {
   const [flashcardCreatePending, setFlashcardCreatePending] = useState(false);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [documentsLoading, setDocumentsLoading] = useState(false);
+  const [timetableOpen, setTimetableOpen] = useState(false);
+  // 首页 / 顶栏打开课表弹窗时要落到的初始模式（grid / edit / periods / web-import / ai-image…）
+  const [timetableInitialMode, setTimetableInitialMode] = useState<TimetableModalMode>("grid");
+  // 首页「课程空间 · 快捷选课」需要全量文档计数（不受 selectedCourseId 过滤）
+  const [homeDocuments, setHomeDocuments] = useState<DocumentItem[]>([]);
+  const [timetableConfig, setTimetableConfig] = useState<TimetableConfig>(() => {
+    try {
+      const raw = window.localStorage.getItem(TIMETABLE_STORAGE_KEY);
+      if (raw) return normalizeTimetableConfig(JSON.parse(raw));
+    } catch {
+      // ignore
+    }
+    return createDefaultTimetableConfig();
+  });
+
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError) return;
+    api
+      .getTimetable()
+      .then((raw) => {
+        if (!raw) return;
+        const parsed = normalizeTimetableConfig(JSON.parse(raw));
+        setTimetableConfig(parsed);
+        try {
+          window.localStorage.setItem(TIMETABLE_STORAGE_KEY, JSON.stringify(parsed));
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {
+        // older mocks or offline preview may not implement get_timetable
+      });
+  }, [tauriRuntime, booting, bootError]);
+
+  const handleSaveTimetable = useCallback(async (next: TimetableConfig) => {
+    setTimetableConfig(next);
+    const raw = JSON.stringify(next);
+    try {
+      window.localStorage.setItem(TIMETABLE_STORAGE_KEY, raw);
+    } catch {
+      // ignore
+    }
+    try {
+      await api.saveTimetable(raw);
+    } catch {
+      // ignore in browser preview
+    }
+  }, []);
+
+  const handleEnsureTimetableCourses = useCallback(
+    async (names: string[]): Promise<Map<string, string>> => {
+      const result = new Map<string, string>();
+      const existing = [...courses];
+      for (const c of existing) result.set(c.name, c.id);
+      let createdAny = false;
+      for (const rawName of names) {
+        const name = rawName.trim();
+        if (!name || result.has(name)) continue;
+        try {
+          const created = await api.createCourse({ name, semester: "" });
+          existing.push(created);
+          result.set(name, created.id);
+          createdAny = true;
+        } catch {
+          // ignore individual creation error
+        }
+      }
+      if (createdAny) {
+        setCourses(existing);
+      }
+      return result;
+    },
+    [courses],
+  );
+
+  const openTimetable = useCallback((mode: TimetableModalMode = "grid") => {
+    setTimetableInitialMode(mode);
+    setTimetableOpen(true);
+  }, []);
+
+  const nextClassToday = useMemo(
+    () => getNextClassToday(timetableConfig, new Date(reminderNow)),
+    [timetableConfig, reminderNow],
+  );
   const documentsRequestIdRef = useRef(0);
 
   // Monotonic ids: two toasts fired in the same millisecond must not collide.
@@ -202,6 +303,132 @@ export default function App() {
       setToast({ id: toastIdRef.current, kind, message, action });
     },
     [],
+  );
+
+  // -------------------------------------------------------------------------
+  // v1.4 首页（HomePage）：上课直达 / 课表绑定 / 快捷选课
+  // -------------------------------------------------------------------------
+
+  // 选中课程后直接落在该课程的 documents 文件夹（书架）页；不预设 readerRequest，
+  // 让用户先看到这门课下的所有 PDF / 讲义 / 文件夹，而不是被强行打开第一份文件。
+  const enterCourseFolder = useCallback(
+    (target: Course) => {
+      const docCount = homeDocuments.filter((doc) => doc.courseId === target.id).length;
+      setViewMode("course");
+      setSplitMode(false);
+      setSelectedCourseId(target.id);
+      setReaderRequest(null);
+      setActiveTab("documents");
+      showToast(
+        "success",
+        docCount > 0
+          ? `已进入「${target.name}」：${docCount} 份教材`
+          : `已进入「${target.name}」的课程文件夹`,
+      );
+    },
+    [homeDocuments, showToast],
+  );
+
+  // 课表「上课」/ TodayBar「下节课」：优先按 courseId，其次按同名课程匹配。
+  const handleJumpToTimetableCourse = useCallback(
+    (courseId: string | null, courseName: string) => {
+      const name = courseName.trim();
+      const targetCourse =
+        (courseId ? courses.find((c) => c.id === courseId && !c.deletedAt) : undefined) ??
+        courses.find((c) => !c.deletedAt && c.name.trim() === name);
+      if (!targetCourse) {
+        showToast(
+          "info",
+          `「${name || "这节课"}」还没有绑定课程空间，去首页「今日课表」点「去绑定」`,
+        );
+        return;
+      }
+      enterCourseFolder(targetCourse);
+    },
+    [courses, enterCourseFolder, showToast],
+  );
+
+  // 首页「课程空间 · 快捷选课」：点卡片直接进该课程的文件夹。
+  const handleOpenHomeCourse = useCallback(
+    (courseId: string) => {
+      const target = courses.find((c) => c.id === courseId && !c.deletedAt);
+      if (!target) return;
+      enterCourseFolder(target);
+    },
+    [courses, enterCourseFolder],
+  );
+
+  // 行内「去绑定」：把同一 courseName 的所有时段一并绑定到 targetCourseId 并持久化。
+  const handleBindTimetableCourse = useCallback(
+    async (courseName: string, targetCourseId: string): Promise<void> => {
+      const name = courseName.trim();
+      if (!name || !targetCourseId) return;
+      const target = courses.find((c) => c.id === targetCourseId && !c.deletedAt);
+      if (!target) {
+        showToast("error", "目标课程空间不存在，请重新选择");
+        return;
+      }
+      const next: TimetableConfig = {
+        ...timetableConfig,
+        slots: timetableConfig.slots.map((slot) =>
+          slot.courseName.trim() === name ? { ...slot, courseId: target.id } : slot,
+        ),
+      };
+      await handleSaveTimetable(next);
+      showToast("success", `已把「${name}」绑定到课程空间「${target.name}」`);
+    },
+    [courses, handleSaveTimetable, showToast, timetableConfig],
+  );
+
+  // 「新建同名课程并绑定」：建一门与课表同名的课程空间，再把所有同名时段绑过去。
+  const handleCreateAndBindTimetableCourse = useCallback(
+    async (courseName: string): Promise<void> => {
+      const name = courseName.trim();
+      if (!name) return;
+      try {
+        const created = await api.createCourse({ name, semester: "" });
+        try {
+          const fresh = await api.listCourses();
+          setCourses(fresh);
+        } catch {
+          setCourses((prev) => [...prev, created]);
+        }
+        const next: TimetableConfig = {
+          ...timetableConfig,
+          slots: timetableConfig.slots.map((slot) =>
+            slot.courseName.trim() === name ? { ...slot, courseId: created.id } : slot,
+          ),
+        };
+        await handleSaveTimetable(next);
+        showToast("success", `已新建课程「${created.name}」并绑定到课表`);
+      } catch (error) {
+        showToast("error", `新建课程并绑定失败：${errorMessage(error)}`);
+      }
+    },
+    [handleSaveTimetable, showToast, timetableConfig],
+  );
+
+  // 首页「课程空间」行内新建课程（留在首页，不抢占当前视图）。
+  const handleCreateHomeCourse = useCallback(
+    async (name: string): Promise<Course | null> => {
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      try {
+        const created = await api.createCourse({ name: trimmed, semester: "" });
+        try {
+          const fresh = await api.listCourses();
+          setCourses(fresh);
+        } catch {
+          setCourses((prev) => [...prev, created]);
+        }
+        showToast("success", `已创建课程空间「${created.name}」`);
+        return created;
+      } catch (error) {
+        showToast("error", `创建课程失败：${errorMessage(error)}`);
+        return null;
+      }
+    },
+    [showToast],
   );
 
   // 跟随窗口宽度 / 指针类型切换侧栏形态（平板横屏触控始终为浮层）。
@@ -269,7 +496,7 @@ export default function App() {
         setCourses(list);
         if (!platformInitRef.current && sys.platform === "android") {
           platformInitRef.current = true;
-          setActiveTab("documents");
+          // Android 首屏保持默认「首页」，仅收起默认展开的侧栏。
           setSidebarOpen(false);
         }
         setBooting(false);
@@ -389,6 +616,8 @@ export default function App() {
 
   const handleOpenExtraHit = useCallback((hit: WorkspaceHit) => {
     setSearchQuery("");
+    setViewMode("course");
+    setSplitMode(false);
     if (hit.courseId) setSelectedCourseId(hit.courseId);
     if (hit.kind === "flashcard") {
       setActiveTab("flashcards");
@@ -720,7 +949,20 @@ export default function App() {
             courseId = courseList[0]?.id ?? null;
           }
           if (!courseId) throw new Error("还没有课程，请先创建一门课程");
-          const markdown = `![${title}](noteforge-clip://${fileName})`;
+          let ocrBlock = "";
+          let ocrExcerptText = "";
+          if (capturePath) {
+            try {
+              const recognized = (await api.ocrClipText(capturePath)).trim();
+              if (recognized) {
+                ocrExcerptText = recognized;
+                ocrBlock = `\n\n> 图内文字（OCR）：${recognized}`;
+              }
+            } catch {
+              // Best-effort offline OCR; screenshot note still saves even if OCR fails.
+            }
+          }
+          const markdown = `![${title}](noteforge-clip://${fileName})${ocrBlock}`;
           await api.createNote({
             courseId,
             title,
@@ -734,7 +976,7 @@ export default function App() {
                 documentId: sourceDocId,
                 pageNumber: sourcePage,
                 excerptType: "image_crop",
-                contentText: title,
+                contentText: ocrExcerptText || title,
                 imagePath: capturePath ?? fileName,
               });
             } catch {
@@ -762,6 +1004,45 @@ export default function App() {
     showToast,
   ]);
 
+  // Android 原生手写页左侧「划词」：NativeInkActivity 关闭后由 MainActivity 回传
+  // { docId, page, title }，这里切到资料页并以划词模式打开同一文档、同一页。
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError) return;
+    const win = window as unknown as {
+      __noteforgeNativeOpenSelect?: (raw: string) => void;
+      __pendingNativeOpenSelect?: string;
+    };
+    const handleNativeOpenSelect = (raw: string) => {
+      try {
+        const payload = JSON.parse(raw) as { docId?: string; page?: number };
+        const docId = (payload.docId ?? "").trim();
+        if (!docId) return;
+        const page =
+          typeof payload.page === "number" && payload.page > 0 ? Math.floor(payload.page) : 1;
+        setActiveTab("documents");
+        setReaderRequest((prev) => ({
+          docId,
+          page,
+          tool: "select",
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      } catch {
+        // 忽略格式错误的原生回调
+      }
+    };
+    win.__noteforgeNativeOpenSelect = handleNativeOpenSelect;
+    if (win.__pendingNativeOpenSelect) {
+      const pending = win.__pendingNativeOpenSelect;
+      delete win.__pendingNativeOpenSelect;
+      handleNativeOpenSelect(pending);
+    }
+    return () => {
+      if (win.__noteforgeNativeOpenSelect === handleNativeOpenSelect) {
+        delete win.__noteforgeNativeOpenSelect;
+      }
+    };
+  }, [tauriRuntime, booting, bootError]);
+
   // Android hardware back button bridge: unwind the topmost layer first
   // (settings / harness / onboarding → registered overlays such as the PDF
   // reader → overlay drawer → non-home tab → finally leave the app to background).
@@ -779,6 +1060,10 @@ export default function App() {
       }
       if (harnessOpen) {
         setHarnessOpen(false);
+        return true;
+      }
+      if (timetableOpen) {
+        setTimetableOpen(false);
         return true;
       }
       if (runBackHandlers()) return true;
@@ -799,6 +1084,7 @@ export default function App() {
     onboardingOpen,
     toolsOpen,
     harnessOpen,
+    timetableOpen,
     sidebarOpen,
     sidebarOverlay,
     activeTab,
@@ -850,14 +1136,23 @@ export default function App() {
     [handleHarnessChanged, showToast],
   );
 
-  const handleOpenDocPage = useCallback((docId: string, page?: number) => {
-    setActiveTab("documents");
-    setReaderRequest((prev) => ({
-      docId,
-      page: page ?? null,
-      nonce: (prev?.nonce ?? 0) + 1,
-    }));
-  }, []);
+  const handleOpenDocPage = useCallback(
+    (docId: string, page?: number) => {
+      const targetDoc =
+        homeDocuments.find((doc) => doc.id === docId) ??
+        documents.find((doc) => doc.id === docId);
+      if (targetDoc) setSelectedCourseId(targetDoc.courseId);
+      setViewMode("course");
+      setSplitMode(false);
+      setActiveTab("documents");
+      setReaderRequest((prev) => ({
+        docId,
+        page: page ?? null,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [documents, homeDocuments],
+  );
 
   const handleSeed = async (): Promise<boolean> => {
     try {
@@ -1023,7 +1318,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [tauriRuntime, booting, bootError, flashcardsRefreshKey, activeTab]);
+  }, [tauriRuntime, booting, bootError, flashcardsRefreshKey, activeTab, viewMode]);
 
   const studyStats = useMemo(
     () => computeStudyStats(allFlashcards, courses, reviewDays, new Date(), dailyGoal),
@@ -1191,6 +1486,83 @@ export default function App() {
     }
   };
 
+  // v1.2 单词本：批量建卡只刷新一次列表、只弹一次提示（逐条调用既有 create_flashcard 命令）。
+  const handleCreateFlashcards = async (
+    inputs: CreateFlashcardInput[],
+  ): Promise<{ created: number; failed: number }> => {
+    let created = 0;
+    let failed = 0;
+    for (const input of inputs) {
+      try {
+        await api.createFlashcard(input);
+        created += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    if (created > 0) {
+      bumpUsage("flashcard-create");
+      setFlashcardsRefreshKey((key) => key + 1);
+    }
+    if (failed > 0) {
+      showToast("error", `导入单词：成功 ${created} 个，失败 ${failed} 个`);
+    } else if (created > 0) {
+      showToast("success", `已导入 ${created} 个单词到单词本`);
+    }
+    return { created, failed };
+  };
+
+  // v1.2 单词表独立成课：单词本/单词表不再塞进线性代数等学科课程，
+  // 统一收进自动维护的独立课程「单词本」；没有就建一门，返回它的 id。
+  const ensureVocabCourse = useCallback(async (): Promise<Course | null> => {
+    try {
+      const fresh = await api.listCourses();
+      const existing = fresh.find((course) => !course.deletedAt && isVocabCourse(course));
+      if (existing) {
+        setCourses(fresh);
+        return existing;
+      }
+      const created = await api.createCourse({
+        name: VOCAB_COURSE_NAME,
+        semester: "长期",
+        status: "active",
+      });
+      try {
+        const next = await api.listCourses();
+        setCourses(next);
+      } catch {
+        setCourses((prev) => [...prev, created]);
+      }
+      showToast("success", `已创建独立课程「${VOCAB_COURSE_NAME}」，单词统一收在这里`);
+      return created;
+    } catch (error) {
+      showToast("error", `创建「${VOCAB_COURSE_NAME}」课程失败：${errorMessage(error)}`);
+      return null;
+    }
+  }, [showToast]);
+
+  // 首页「开始背单词」：确保独立课程「单词本」存在，并让闪卡面板挂载时直接落在
+  // 「单词本」轨道（FlashcardPanel 首次挂载读取 localStorage 的 track 键）。
+  const handleStartHomeVocab = useCallback(async () => {
+    try {
+      window.localStorage.setItem("noteforge:flashcard-track", "vocab");
+    } catch {
+      // localStorage 不可用时退化为默认轨道
+    }
+    setViewMode("vocab");
+    setVocabSection("practice");
+    setSplitMode(false);
+    setSidebarOpen(false);
+    setDueOnly(false);
+    await ensureVocabCourse();
+  }, [ensureVocabCourse]);
+
+  const handleExitToHome = useCallback(() => {
+    setViewMode("home");
+    setSplitMode(false);
+    setSidebarOpen(false);
+  }, []);
+
   const handleUndoFlashcardReview = async (input: UndoFlashcardReviewInput): Promise<boolean> => {
     try {
       await api.undoFlashcardReview(input);
@@ -1284,6 +1656,27 @@ export default function App() {
       window.removeEventListener("noteforge:refresh-docs", onRefreshDocs);
     };
   }, [tauriRuntime, booting, bootError, selectedCourseId, documentsRefreshKey, showToast, info?.platform]);
+
+  // 首页「课程空间 · 快捷选课」需要每门课的教材数量：这里单独拉一份全量文档
+  // （api.listDocuments(null)），不随 selectedCourseId 变化，也不影响 documents 书架。
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError) {
+      setHomeDocuments([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listDocuments(null)
+      .then((list) => {
+        if (!cancelled) setHomeDocuments(list);
+      })
+      .catch(() => {
+        // 计数失败不影响首页其它模块
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tauriRuntime, booting, bootError, documentsRefreshKey]);
 
   const handleCreateDocument = async (input: CreateDocumentInput): Promise<boolean> => {
     try {
@@ -1602,14 +1995,11 @@ export default function App() {
     try {
       const res = await api.exportMarkdown(selectedCourseId);
       const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `noteforge-export-${new Date().toISOString().slice(0, 10)}.md`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      const saved = await saveExportBlob(
+        blob,
+        `noteforge-export-${new Date().toISOString().slice(0, 10)}.md`,
+      );
+      if (saved.cancelled) return;
       showToast("success", `已导出 ${res.courseCount} 门课程、${res.noteCount} 篇笔记`);
     } catch (error) {
       showToast("error", `导出 Markdown 失败：${errorMessage(error)}`);
@@ -1625,14 +2015,11 @@ export default function App() {
     try {
       const res = await api.exportExamSprintPack(selectedCourseId);
       const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `noteforge-exam-sprint-${new Date().toISOString().slice(0, 10)}.md`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      const saved = await saveExportBlob(
+        blob,
+        `noteforge-exam-sprint-${new Date().toISOString().slice(0, 10)}.md`,
+      );
+      if (saved.cancelled) return;
       showToast("success", `已生成考前急救包（含 ${res.noteCount} 条重点/错题）`);
     } catch (error) {
       showToast("error", `生成考前急救包失败：${errorMessage(error)}`);
@@ -1649,14 +2036,11 @@ export default function App() {
       const blob = new Blob([JSON.stringify(bundle, null, 2)], {
         type: "application/json;charset=utf-8",
       });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `noteforge-sync-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      const saved = await saveExportBlob(
+        blob,
+        `noteforge-sync-${new Date().toISOString().slice(0, 10)}.json`,
+      );
+      if (saved.cancelled) return;
       showToast(
         "success",
         `已导出同步包（课程 ${bundle.courses.length}、笔记 ${bundle.notes.length}、闪卡 ${bundle.flashcards.length}、复习日志 ${bundle.cardReviewLogs.length}，另含文档记录、摘录与手写/高亮批注；不含附件文件本体与 AI 对话）`,
@@ -1702,7 +2086,7 @@ export default function App() {
     setAutoSyncEnabled(enabled);
     setAutoSyncStatus({
       state: "idle",
-      text: enabled ? "已开启，将每 15 秒自动双向同步" : "已关闭",
+      text: enabled ? "已开启，将每 45 秒自动双向同步" : "已关闭",
     });
   }, []);
 
@@ -1874,12 +2258,13 @@ export default function App() {
   // (all courses, due-only or all cards for study-ahead) has actually arrived —
   // avoids opening an empty or stale queue.
   // NF-060: non-due totals tell "no cards at all" apart from "none due today".
-  const scopeCardTotal =
+  const scopeAllCards =
     todayLoading || flashcardsLoadedScope === null
       ? undefined
       : allFlashcards.filter(
           (card) => selectedCourseId === null || card.courseId === selectedCourseId,
-        ).length;
+        );
+  const scopeCardTotal = scopeAllCards?.length;
   const globalCardTotal = todayLoading || flashcardsLoadedScope === null ? undefined : allFlashcards.length;
 
   const todayStudyRequest =
@@ -1893,8 +2278,15 @@ export default function App() {
       <TopBar
         info={info}
         online={Boolean(info) && !bootError}
+        viewMode={viewMode}
+        onExitToHome={handleExitToHome}
         activeTab={activeTab}
         onTabChange={(tab) => {
+          if (tab === "home") {
+            handleExitToHome();
+            return;
+          }
+          setViewMode("course");
           setActiveTab(tab);
           if (splitMode) {
             if (tab === "notes" || tab === "ai") {
@@ -1911,6 +2303,14 @@ export default function App() {
         onToggleSplitMode={() => setSplitMode((v) => !v)}
         onOpenTools={() => setToolsOpen(true)}
         onQuickSearch={() => {
+          setViewMode("course");
+          setSplitMode(false);
+          if (
+            selectedCourseId &&
+            courses.some((course) => course.id === selectedCourseId && isVocabCourse(course))
+          ) {
+            setSelectedCourseId(null);
+          }
           setActiveTab("notes");
           window.setTimeout(() => {
             document.getElementById("note-search-input")?.focus();
@@ -1921,6 +2321,7 @@ export default function App() {
         documentCount={documents.length}
         harnessOpenCount={countOpenHarnessTasks(harnessTasks)}
         onOpenHarness={() => openHarness("queue")}
+        onOpenTimetable={() => openTimetable("grid")}
         theme={resolvedTheme}
         onToggleTheme={handleToggleTheme}
       />
@@ -1972,7 +2373,7 @@ export default function App() {
       )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {sidebarOpen && (
+        {viewMode === "course" && sidebarOpen && (
           <>
             {sidebarOverlay && (
               <div
@@ -1986,8 +2387,8 @@ export default function App() {
               aria-label="课程侧边栏"
               className={
                 sidebarOverlay
-                  ? "fixed inset-y-0 left-0 z-40 w-80 max-w-[85vw] shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/95 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl backdrop-blur-md"
-                  : "w-80 shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/70 p-4"
+                  ? "nf-no-scrollbar fixed inset-y-0 left-0 z-40 w-80 max-w-[85vw] shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/95 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl backdrop-blur-md"
+                  : "nf-no-scrollbar w-80 shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/70 p-4"
               }
             >
               <CoursePanel
@@ -2008,8 +2409,16 @@ export default function App() {
         )}
 
         <main className="min-w-0 flex-1 overflow-y-auto p-3 sm:p-5 lg:p-6">
-          <div className={`mx-auto ${splitMode ? "max-w-[1440px]" : "max-w-5xl"}`}>
-            {!splitMode && activeTab === "notes" && (
+          <div
+            className={`mx-auto ${
+              viewMode !== "course"
+                ? "max-w-6xl"
+                : splitMode
+                  ? "max-w-[1440px]"
+                  : "max-w-5xl"
+            }`}
+          >
+            {viewMode === "course" && !splitMode && activeTab === "notes" && (
               <>
                 <TodayBar
                   stats={todayBarStats}
@@ -2019,6 +2428,9 @@ export default function App() {
                   onOpenFlashcards={handleOpenFlashcards}
                   onChangeDailyGoal={handleChangeDailyGoal}
                   reviewStats={reviewStats}
+                  nextClass={nextClassToday}
+                  onJumpToClass={handleJumpToTimetableCourse}
+                  onOpenTimetable={() => openTimetable("grid")}
                 />
                 <DeadlineStrip
                   courses={courses}
@@ -2031,7 +2443,114 @@ export default function App() {
                 />
               </>
             )}
-            {splitMode ? (
+            {viewMode === "home" ? (
+              <HomePage
+                timetableConfig={timetableConfig}
+                courses={courses}
+                documents={homeDocuments}
+                documentsLoading={documentsLoading}
+                flashcards={allFlashcards}
+                now={reminderNow}
+                onOpenTimetable={openTimetable}
+                onEnterCourse={handleJumpToTimetableCourse}
+                onBindCourse={handleBindTimetableCourse}
+                onCreateAndBindCourse={handleCreateAndBindTimetableCourse}
+                onOpenCourse={handleOpenHomeCourse}
+                onCreateCourse={handleCreateHomeCourse}
+                onStartVocab={() => void handleStartHomeVocab()}
+              />
+            ) : viewMode === "vocab" ? (
+              <div className="space-y-3" data-testid="vocab-center">
+                <div className="card flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-emerald-600/10 text-emerald-700">
+                      <BookOpenIcon className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h2 className="font-display text-lg font-bold leading-tight text-ink-900">
+                        单词本中心
+                      </h2>
+                      <p className="text-meta text-ink-400">
+                        背单词与英文精读都在这里，和课程空间互不干扰
+                      </p>
+                    </div>
+                  </div>
+                  <div
+                    role="tablist"
+                    aria-label="单词本子页签"
+                    className="flex gap-0.5 rounded-xl border border-ink-900/10 bg-paper-50/80 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={vocabSection === "practice"}
+                      data-testid="vocab-tab-practice"
+                      onClick={() => setVocabSection("practice")}
+                      className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                        vocabSection === "practice"
+                          ? "bg-ink-900 text-paper-50 shadow-sm"
+                          : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
+                      }`}
+                    >
+                      背单词
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={vocabSection === "reading"}
+                      data-testid="vocab-tab-reading"
+                      onClick={() => setVocabSection("reading")}
+                      className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                        vocabSection === "reading"
+                          ? "bg-ink-900 text-paper-50 shadow-sm"
+                          : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
+                      }`}
+                    >
+                      英文精读
+                    </button>
+                  </div>
+                </div>
+                {vocabSection === "practice" ? (
+                  <FlashcardPanel
+                    key="vocab-practice"
+                    courses={courses}
+                    selectedCourseId={selectedCourseId}
+                    flashcards={flashcards}
+                    loading={flashcardsLoading}
+                    dueOnly={dueOnly}
+                    onToggleDueOnly={setDueOnly}
+                    onCreateFlashcard={handleCreateFlashcard}
+                    onCreateFlashcards={handleCreateFlashcards}
+                    onUpdateFlashcard={handleUpdateFlashcard}
+                    onReviewFlashcard={handleReviewFlashcard}
+                    onUndoReview={handleUndoFlashcardReview}
+                    onDeleteFlashcard={handleDeleteFlashcard}
+                    studyRequest={0}
+                    createRequest={flashcardCreatePending ? flashcardCreateRequest : 0}
+                    onSubmitCreateRequestHandled={handleCreateRequestHandled}
+                    scopeTotalCount={scopeCardTotal}
+                    allScopeCards={scopeAllCards}
+                    allCards={allFlashcards}
+                    allCardsLoading={todayLoading}
+                    onEnsureVocabCourse={ensureVocabCourse}
+                    totalCardCount={globalCardTotal}
+                    focusCardRequest={flashcardFocusRequest}
+                    onOpenHarness={() => openHarness("flashcards")}
+                    onOpenDocPage={handleOpenDocPage}
+                    forceVocabTrack
+                  />
+                ) : (
+                  <ArticleReaderPanel
+                    cards={allFlashcards}
+                    courses={courses}
+                    documents={homeDocuments}
+                    onCreateFlashcard={handleCreateFlashcard}
+                    onEnsureVocabCourse={ensureVocabCourse}
+                    onToast={showToast}
+                  />
+                )}
+              </div>
+            ) : splitMode ? (
               <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
                 <div className="min-w-0">
                   <DocumentPanel
@@ -2058,6 +2577,7 @@ export default function App() {
                     onDataChanged={handleReaderDataChanged}
                     onToast={showToast}
                     onHarnessChanged={handleHarnessChanged}
+                    onEnsureVocabCourse={ensureVocabCourse}
                   />
                 </div>
                 <div className="min-w-0 space-y-3">
@@ -2169,6 +2689,7 @@ export default function App() {
                 dueOnly={dueOnly}
                 onToggleDueOnly={setDueOnly}
                 onCreateFlashcard={handleCreateFlashcard}
+                onCreateFlashcards={handleCreateFlashcards}
                 onUpdateFlashcard={handleUpdateFlashcard}
                 onReviewFlashcard={handleReviewFlashcard}
                 onUndoReview={handleUndoFlashcardReview}
@@ -2177,9 +2698,14 @@ export default function App() {
                 createRequest={flashcardCreatePending ? flashcardCreateRequest : 0}
                 onSubmitCreateRequestHandled={handleCreateRequestHandled}
                 scopeTotalCount={scopeCardTotal}
+                allScopeCards={scopeAllCards}
+                allCards={allFlashcards}
+                allCardsLoading={todayLoading}
+                onEnsureVocabCourse={ensureVocabCourse}
                 totalCardCount={globalCardTotal}
                 focusCardRequest={flashcardFocusRequest}
                 onOpenHarness={() => openHarness("flashcards")}
+                onOpenDocPage={handleOpenDocPage}
               />
             ) : activeTab === "documents" ? (
               <DocumentPanel
@@ -2205,6 +2731,7 @@ export default function App() {
                 onDataChanged={handleReaderDataChanged}
                 onToast={showToast}
                 onHarnessChanged={handleHarnessChanged}
+                onEnsureVocabCourse={ensureVocabCourse}
               />
             ) : (
               <AiPanel
@@ -2291,6 +2818,18 @@ export default function App() {
           onOpenNote={(noteId) => void handleOpenHarnessNote(noteId)}
           onToast={showToast}
           onClose={() => setHarnessOpen(false)}
+        />
+      )}
+
+      {timetableOpen && (
+        <TimetableModal
+          config={timetableConfig}
+          courses={courses}
+          onSaveConfig={handleSaveTimetable}
+          onEnsureCourses={handleEnsureTimetableCourses}
+          onJumpToCourse={handleJumpToTimetableCourse}
+          onClose={() => setTimetableOpen(false)}
+          initialMode={timetableInitialMode}
         />
       )}
 

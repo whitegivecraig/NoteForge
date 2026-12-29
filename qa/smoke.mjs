@@ -236,6 +236,8 @@ const MOCK_BACKEND = `
       { id: "n2", courseId: "c1", documentId: null, parentId: null, title: "短笔记：导数定义", contentMd: "导数表示函数在某点的瞬时变化率。", contentJson: null, noteType: "note", tags: ["高数"], createdAt: now, updatedAt: now, deletedAt: null },
     ],
     documents: [{ id: "d1", courseId: "c1", title: "线代讲义", filePath: "/tmp/noteforge/library/linear.pdf", localAvailable: true, fileType: "pdf", pageCount: 12, createdAt: now, updatedAt: now, deletedAt: null }],
+    /** Optional plain-text document contents keyed by document id (for TXT / Markdown reader checks). */
+    textDocs: {},
     excerpts: [
       { id: "e1", documentId: "d1", pageNumber: 9, excerptType: "text", contentText: "由复合映射的定义可知，线性变换是特殊的线性映射。后面还有更多说明。", imagePath: null, createdAt: now, updatedAt: now },
     ],
@@ -376,6 +378,19 @@ const MOCK_BACKEND = `
         return report;
       }
       case "list_ai_providers": return state.aiProviders;
+      case "lookup_word_online": {
+        const w = String(args?.word || "word");
+        return JSON.stringify([{ word: w, phonetic: "/ˈkjuːriəsəti/", meanings: [{ partOfSpeech: "noun", definitions: [{ definition: "a strong desire to know or learn something", example: "Curiosity drives memory." }] }] }]);
+      }
+      case "ai_chat_completion": {
+        const msgs = Array.isArray(args?.messages) ? args.messages : [];
+        const all = msgs.map((m) => String(m.content || "")).join("\\n");
+        if (all.includes("英译中")) {
+          const user = msgs.find((m) => m.role === "user");
+          return "【QA译文】" + String(user?.content || "").slice(0, 18) + "…";
+        }
+        return JSON.stringify({ phonetic: "/ˈkjuːriəsəti/", partOfSpeech: "n.", meaning: "语境释义：好奇心", exampleTranslation: "好奇心是持久记忆的引擎。" });
+      }
       case "list_ai_conversations": return [];
       case "list_ai_messages": return [];
       case "save_ai_provider": {
@@ -415,7 +430,11 @@ const MOCK_BACKEND = `
       };
       case "rebuild_search_index": return 2;
       case "read_clip_image": return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==";
-      case "read_document_bytes": return state.tinyPdf === true ? buildQaPdf() : new Uint8Array(0);
+      case "read_document_bytes": {
+        const textDoc = state.textDocs && args?.documentId ? state.textDocs[args.documentId] : null;
+        if (typeof textDoc === "string") return new TextEncoder().encode(textDoc);
+        return state.tinyPdf === true ? buildQaPdf() : new Uint8Array(0);
+      }
       case "list_deadlines": {
         let list = state.deadlines.filter((d) => !args?.courseId || d.courseId === args.courseId);
         if (!args?.includeDone) list = list.filter((d) => !d.done);
@@ -443,6 +462,12 @@ const MOCK_BACKEND = `
         const note = { id: "n-" + (state.notes.length + 1), courseId: input.courseId || "c1", documentId: input.documentId || null, parentId: input.parentId || null, title: input.title || "未命名笔记", contentMd: input.contentMd || "", contentJson: null, noteType: input.noteType || "note", tags: input.tags || [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null };
         state.notes.push(note);
         return note;
+      }
+      case "create_course": {
+        const input = args?.input || {};
+        const course = { id: "c-" + (state.courses.length + 1), name: input.name || "新课程", semester: input.semester || "长期", color: input.color || "#3a6e7c", status: "active", examDate: null, noteCount: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null };
+        state.courses.push(course);
+        return course;
       }
       case "create_flashcard": {
         const input = args?.input || {};
@@ -597,6 +622,27 @@ async function run() {
       })`).catch(() => "");
       throw new Error(`Timed out waiting for: ${label} | ${diag}`);
     };
+    // v1.5 三层导航：进入 course 工作区后切到「全部课程」范围，保持既有跨课程测试数据口径。
+    const selectAllCourses = async (label) => {
+      if (!(await evaluate(`Boolean(document.querySelector("aside"))`))) {
+        await evaluate(`document.querySelector('[data-testid="sidebar-toggle"]')?.click()`);
+        await waitFor(`document.querySelector("aside")`, `${label}: sidebar open`);
+      }
+      await evaluate(`(() => {
+        const btn = [...document.querySelectorAll("aside button")].find((b) => (b.textContent || "").includes("全部课程"));
+        btn?.click();
+      })()`);
+      await sleep(180);
+      if (await evaluate(`Boolean(document.querySelector('[data-testid="sidebar-backdrop"]'))`)) {
+        await evaluate(`document.querySelector('[data-testid="sidebar-backdrop"]')?.click()`);
+        await waitFor(`!document.querySelector('[data-testid="sidebar-backdrop"]')`, `${label}: sidebar closed`);
+      }
+    };
+    const enterCourseAll = async (label) => {
+      await evaluate(`document.querySelector('[data-testid="home-course-c1"]')?.click()`);
+      await waitFor(`document.querySelector('nav[aria-label="主工作区切换"]')`, `${label}: course nav`);
+      await selectAllCourses(label);
+    };
 
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
@@ -609,20 +655,33 @@ async function run() {
     });
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
     await cdp.send("Page.navigate", { url });
-    await waitFor(
-      `document.body && document.body.innerText.includes("长笔记：泰勒公式")`,
-      "notes list to render",
-    );
-
-    // 1. Boot renders the seeded notes and the emulated tablet reports coarse pointer.
-    const boot = await evaluate(`({
-      coarse: matchMedia("(pointer: coarse)").matches,
-      hasLong: document.body.innerText.includes("长笔记：泰勒公式"),
-      hasShort: document.body.innerText.includes("短笔记：导数定义"),
-      errors: window.__qaErrors.slice(),
-      called: Array.from(new Set(window.__qaCalls)),
+    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "home page to render");
+    const homeBoot = await evaluate(`({
+      timetableCard: Boolean(document.querySelector('[data-testid="home-timetable-card"]')),
+      courseSpace: Boolean(document.querySelector('[data-testid="home-course-space"]')),
+      wordbook: Boolean(document.querySelector('[data-testid="home-wordbook"]')),
+      text: (document.querySelector('[data-testid="home-page"]')?.innerText || "").replace(/\\s+/g, " ").slice(0, 160),
     })`);
-    check("1. 启动加载笔记列表且无运行时报错", boot.hasLong && boot.hasShort && boot.errors.length === 0 && boot.coarse, JSON.stringify(boot));
+    check(
+      "v1.4 默认首屏为首页：今日课表 / 课程空间快捷选课 / 单词书入口",
+      homeBoot.timetableCard && homeBoot.courseSpace && homeBoot.wordbook,
+      JSON.stringify(homeBoot),
+    );
+    const homeChrome = await evaluate(`({
+      hasNav: Boolean(document.querySelector('nav[aria-label="主工作区切换"]')),
+      sidebarToggle: Boolean(document.querySelector('[data-testid="sidebar-toggle"]')),
+      logo: (document.querySelector("header")?.innerText || "").includes("NoteForge"),
+      theme: Boolean(document.querySelector('[data-testid="theme-toggle"]')),
+      search: Boolean(document.querySelector('button[aria-label="快速检索笔记"]')),
+      timetable: Boolean(document.querySelector('[data-testid="timetable-open-btn"]')),
+      settings: Boolean(document.querySelector('button[aria-label="设置"]')),
+    })`);
+    check(
+      "v1.5 三层导航 · home 干净首页：顶栏仅保留 Logo + 全局工具，隐藏 4 个课程 Tab 与课程侧栏开关",
+      !homeChrome.hasNav && !homeChrome.sidebarToggle && homeChrome.logo && homeChrome.theme
+        && homeChrome.search && homeChrome.timetable && homeChrome.settings,
+      JSON.stringify(homeChrome),
+    );
 
     // v1.1.1 首屏新手引导：仅首次启动展示，4 步可前进 / 后退 / 跳步，随时可跳过。
     await waitFor(`document.querySelector('[data-testid="onboarding-modal"]')`, "first-run onboarding");
@@ -685,6 +744,37 @@ async function run() {
         && onboardingClosed.gone && onboardingClosed.stored === "1",
       JSON.stringify({ onboardingStep1, onboardingStep2, onboardingBackTitle, onboardingLast, onboardingClosed }),
     );
+
+    // 1. 从首页点课程卡片进入 course 工作区，再切到笔记验证列表与三层导航。
+    await evaluate(`document.querySelector('[data-testid="home-course-c1"]')?.click()`);
+    await waitFor(`document.querySelector('nav[aria-label="主工作区切换"]')`, "course workspace nav to render");
+    const courseChrome = await evaluate(`({
+      backHome: Boolean(document.querySelector('[data-testid="course-back-home"]')),
+      sidebarToggle: Boolean(document.querySelector('[data-testid="sidebar-toggle"]')),
+      courseName: document.querySelector('[data-testid="topbar-course-name"]')?.textContent?.trim() || "",
+      tabs: [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].map((b) => b.textContent.trim().split(" (")[0]),
+      split: Boolean(document.querySelector('button[aria-label="分屏"], button[aria-label="退出分屏"]')),
+    })`);
+    check(
+      "v1.5 三层导航 · course 课程工作区：← 首页 + 课程侧栏 + 课程名，中间仅 4 个课程 Tab",
+      courseChrome.backHome && courseChrome.sidebarToggle && courseChrome.courseName === "高等数学"
+        && courseChrome.tabs.join("|") === "笔记|阅读 / 手写|闪卡|AI 助教" && courseChrome.split,
+      JSON.stringify(courseChrome),
+    );
+    await selectAllCourses("boot");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(
+      `document.body && document.body.innerText.includes("长笔记：泰勒公式")`,
+      "notes list to render",
+    );
+    const boot = await evaluate(`({
+      coarse: matchMedia("(pointer: coarse)").matches,
+      hasLong: document.body.innerText.includes("长笔记：泰勒公式"),
+      hasShort: document.body.innerText.includes("短笔记：导数定义"),
+      errors: window.__qaErrors.slice(),
+      called: Array.from(new Set(window.__qaCalls)),
+    })`);
+    check("1. 启动加载笔记列表且无运行时报错", boot.hasLong && boot.hasShort && boot.errors.length === 0 && boot.coarse, JSON.stringify(boot));
 
     // 1b. P1-2（第③条）: 首页「今日」反馈条 — 今天到期 / 今日已复习 / 连续天数 /
     // 最弱课程，纯前端聚合 FSRS 字段；点按钮直达沉浸复习，评一张后回首页数字即时更新。
@@ -1415,6 +1505,9 @@ async function run() {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
     await cdp.send("Page.navigate", { url });
+    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "home at 1440");
+    await enterCourseAll("1440");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
     await waitFor(
       `document.body && document.body.innerText.includes("长笔记：泰勒公式") && document.querySelector('[data-testid="today-bar"]')`,
       "notes home at 1440",
@@ -2239,8 +2332,14 @@ async function run() {
     await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, "settings closed before reload");
     await cdp.send("Page.navigate", { url });
     await waitFor(
-      `document.body && document.body.innerText.includes("长笔记：泰勒公式") && document.documentElement.dataset.fontScale === "xlarge"`,
+      `document.querySelector('[data-testid="home-page"]') && document.documentElement.dataset.fontScale === "xlarge"`,
       "reload with persisted xlarge font scale",
+    );
+    await enterCourseAll("xlarge-reload");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(
+      `document.body && document.body.innerText.includes("长笔记：泰勒公式")`,
+      "notes home after reload with xlarge font scale",
     );
     await sleep(300);
     const fontReloaded = await evaluate(`(() => {
@@ -2281,8 +2380,9 @@ async function run() {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: true });
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
     await cdp.send("Page.navigate", { url });
-    await waitFor(`document.body && document.body.innerText.includes("长笔记：泰勒公式")`, "tablet reload before drawer check");
+    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "tablet reload before drawer check");
     await sleep(250);
+    await enterCourseAll("tablet-drawer");
     await evaluate(`(() => {
       window.NoteForgeNative = window.NoteForgeNative || { openInkWithPdf: () => {} };
       const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.includes("阅读"));
@@ -2478,6 +2578,131 @@ async function run() {
       JSON.stringify({ excerptDialogState, backFromInkJump }),
     );
 
+    // 单独摘录页面「摘录汇总」与原文页码直达：不用点进书架卡片下方，也能看全部摘录并一键跳到 PDF 对应页。
+    await evaluate(`document.querySelector('[data-testid="docs-subtab-excerpts"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="excerpt-page-jump-e1"]')`, "dedicated excerpts page with jump button");
+    const excerptsPageText = await evaluate(`document.querySelector('[data-testid="excerpts-page"]')?.innerText || ""`);
+    await evaluate(`document.querySelector('[data-testid="excerpt-page-jump-e1"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="reader-back-btn"]')) && document.querySelector('input[aria-label="跳转页码"]')?.value === "9"`, "excerpt jump opens reader directly at page 9");
+    const backFromExcerptJump = await evaluate(`window.__noteforgeHandleBack()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="excerpts-page"]'))`, "back to excerpts page after closing reader");
+    await evaluate(`document.querySelector('[data-testid="docs-subtab-shelf"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="doc-card-d1"]'))`, "back to shelf subtab");
+    check(
+      "单独摘录页面「摘录汇总」：汇总摘录且点击「原文 P.9」直达对应 PDF 页",
+      excerptsPageText.includes("线代讲义") && excerptsPageText.includes("由复合映射的定义可知") && backFromExcerptJump === true,
+      JSON.stringify({ hasTitle: excerptsPageText.includes("线代讲义"), backFromExcerptJump }),
+    );
+
+    // v1.2.0 APK 左侧笔列表「划词」：原生手写页把 {docId, page} 交给前端（MainActivity.onResume →
+    // window.__noteforgeNativeOpenSelect），前端切到资料页并以划词模式打开同一 PDF 的 WebView 阅读器。
+    await cdp.send("Emulation.setUserAgentOverride", {
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+    });
+    await evaluate(`(() => { window.__qaState.tinyPdf = true; })()`);
+    await evaluate(`window.__noteforgeNativeOpenSelect(JSON.stringify({ docId: "d1", page: 1 }))`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="reader-back-btn"]'))`, "Android 划词 reader opened from native rail handoff");
+    await waitFor(`(document.getElementById("nf-pdf-page-1")?.textContent || "").includes("Page one text")`, "Android 划词 reader loads PDF text layer");
+    const androidSelectState = await evaluate(`(() => {
+      const modeGroup = [...document.querySelectorAll('[role="group"]')].find((g) => g.getAttribute("aria-label") === "阅读交互模式");
+      const selectBtn = [...(modeGroup?.querySelectorAll("button") || [])].find((b) => (b.textContent || "").trim() === "划词");
+      return {
+        hasModeGroup: Boolean(modeGroup),
+        selectActive: Boolean(selectBtn && selectBtn.getAttribute("aria-pressed") === "true"),
+        hasSelectHint: Boolean(document.querySelector('[data-testid="reader-select-hint"]')),
+        hasPenToolbar: Boolean(document.querySelector('aside[aria-label="PDF 手写工具栏"]')),
+        page: document.querySelector('input[aria-label="跳转页码"]')?.value || "",
+      };
+    })()`);
+    const backFromSelect = await evaluate(`window.__noteforgeHandleBack()`);
+    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "Android 划词 reader closed after check");
+    await evaluate(`(() => { window.__qaState.tinyPdf = false; })()`);
+    await cdp.send("Emulation.setUserAgentOverride", {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    });
+    check(
+      "v1.2.0 APK 划词：原生手写页左侧「划词」回调 → WebView 阅读器以划词模式打开同一 PDF（划词/手写切换 + 用法提示，非手写工具栏）",
+      androidSelectState.hasModeGroup
+        && androidSelectState.selectActive
+        && androidSelectState.hasSelectHint
+        && androidSelectState.hasPenToolbar === false
+        && androidSelectState.page === "1"
+        && backFromSelect === true,
+      JSON.stringify({ androidSelectState, backFromSelect }),
+    );
+
+    // v1.2.0 统一笔栏：APK 文本（TXT / Markdown）阅读器与原生手写页使用同一套左侧笔栏
+    // （划词 → 笔 / 荧 / 擦 → 线宽 → 颜色 → 撤销 / 重做 / 清空），划词模式下点笔工具自动切回手写。
+    await cdp.send("Emulation.setUserAgentOverride", {
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+    });
+    await evaluate(`(() => {
+      window.__qaState.textDocs = { "d-txt": "A Chip Only Atoms Thick\\n\\nFor the first time, scientists have created a fully functional memory chip.\\n" };
+      window.__qaState.documents.push({ id: "d-txt", courseId: "c1", title: "英文泛读", filePath: "/tmp/noteforge/library/reading.txt", localAvailable: true, fileType: "txt", pageCount: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null });
+      window.dispatchEvent(new Event("noteforge:refresh-docs"));
+    })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="doc-card-d-txt"]'))`, "TXT doc card visible");
+    await evaluate(`document.querySelector('[data-testid="doc-card-d-txt"]')?.click()`);
+    await waitFor(`document.body.innerText.includes("fully functional memory chip")`, "TXT reader rendered text");
+    // 划词模式下不渲染左侧笔栏（避免遮挡划词条与正文）；点顶栏「手写」后出现统一笔栏，点笔栏「划词」切回划词并隐藏笔栏。
+    const txtSelectInitial = await evaluate(`(() => {
+      const modeGroup = [...document.querySelectorAll('[role="group"]')].find((g) => g.getAttribute("aria-label") === "阅读交互模式");
+      const selectBtn = [...(modeGroup?.querySelectorAll("button") || [])].find((b) => (b.textContent || "").includes("划词"));
+      return {
+        noRailInSelect: !document.querySelector('aside[aria-label="手写工具栏"]'),
+        topSelectActive: Boolean(selectBtn && selectBtn.getAttribute("aria-pressed") === "true"),
+      };
+    })()`);
+    await evaluate(`(() => {
+      const modeGroup = [...document.querySelectorAll('[role="group"]')].find((g) => g.getAttribute("aria-label") === "阅读交互模式");
+      [...(modeGroup?.querySelectorAll("button") || [])].find((b) => (b.textContent || "").includes("手写"))?.click();
+    })()`);
+    await waitFor(`Boolean(document.querySelector('aside[aria-label="手写工具栏"]'))`, "TXT reader unified pen rail visible in hand mode");
+    const txtRailState = await evaluate(`(() => {
+      const rail = document.querySelector('aside[aria-label="手写工具栏"]');
+      const buttons = [...(rail?.querySelectorAll("button") || [])];
+      const label = (b) => (b.textContent || "").trim() || b.title || "";
+      const find = (text) => buttons.find((b) => (b.title || "") === text || label(b) === text);
+      const selectBtn = find("划词");
+      const penBtn = find("钢笔");
+      return {
+        hasRail: Boolean(rail),
+        hasSelect: Boolean(selectBtn),
+        selectInactive: Boolean(selectBtn && selectBtn.getAttribute("aria-pressed") === "false"),
+        order: buttons.map((b) => label(b)),
+        hasTools: Boolean(find("钢笔")) && Boolean(find("荧光笔")) && Boolean(find("橡皮擦")),
+        hasWidths: ["线宽 2", "线宽 4", "线宽 8"].every((t) => Boolean(buttons.find((b) => (b.title || "") === t))),
+        hasColors: buttons.filter((b) => (b.getAttribute("aria-label") || "").includes("#")).length >= 4,
+        hasHistory: ["撤销", "重做", "清空本页"].every((t) => Boolean(buttons.find((b) => (b.title || "") === t))),
+        penActive: Boolean(penBtn && penBtn.getAttribute("aria-pressed") === "true"),
+      };
+    })()`);
+    await evaluate(`(() => { const rail = document.querySelector('aside[aria-label="手写工具栏"]'); [...(rail?.querySelectorAll("button") || [])].find((b) => (b.textContent || "").trim() === "划词")?.click(); })()`);
+    await waitFor(`!document.querySelector('aside[aria-label="手写工具栏"]')`, "rail 划词 switches TXT reader back to 划词 mode and hides rail");
+    const backFromTxt = await evaluate(`window.__noteforgeHandleBack()`);
+    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "TXT reader closed after rail check");
+    await evaluate(`(() => { window.__qaState.textDocs = {}; window.__qaState.documents = window.__qaState.documents.filter((d) => d.id !== "d-txt"); window.dispatchEvent(new Event("noteforge:refresh-docs")); })()`);
+    await cdp.send("Emulation.setUserAgentOverride", {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    });
+    check(
+      "v1.2.0 统一笔栏：APK 文本阅读器默认划词不残留笔栏，切手写后显示与原生同款左侧笔栏（划词 → 笔/荧/擦 → 线宽 → 颜色 → 撤销/重做/清空），点「划词」切回划词并隐藏笔栏",
+      txtSelectInitial.noRailInSelect
+        && txtSelectInitial.topSelectActive
+        && txtRailState.hasRail
+        && txtRailState.hasSelect
+        && txtRailState.selectInactive
+        && txtRailState.hasTools
+        && txtRailState.hasWidths
+        && txtRailState.hasColors
+        && txtRailState.hasHistory
+        && txtRailState.penActive
+        && txtRailState.order[0] === "划词"
+        && txtRailState.order.slice(1, 4).join("/") === "笔/荧/擦"
+        && backFromTxt === true,
+      JSON.stringify({ txtSelectInitial, txtRailState, backFromTxt }),
+    );
+
     // v1.1.5 设置 → 诊断 → 检查更新：只在点击时调用后端；可展开更新说明、打开下载链接、忽略 / 取消忽略版本。
     await evaluate(`(() => {
       const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置"));
@@ -2536,6 +2761,328 @@ async function run() {
       close?.click();
     })()`);
     await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, "settings closed after update check");
+
+    // v1.2.0 EXE 单词本功能闭环：列表搜索过滤、练习台自动朗读开关持久化、点击「原文 P.N」直达阅读器对应页码。
+    await evaluate(`(() => {
+      const now = new Date().toISOString();
+      window.__qaState.flashcards.push(
+        {
+          id: "fc-vocab-1",
+          courseId: "c1",
+          noteId: null,
+          excerptId: null,
+          frontMd: "eigenvalue",
+          backMd: "释义：特征值\\n音标：/ˈaɪɡənˌvæljuː/\\n例句：Every square matrix has at least one complex eigenvalue.\\n回跳：[[doc:d1#2]]",
+          sourceType: "manual",
+          tags: ["vocab", "math"],
+          state: 0,
+          due: null,
+          stability: 0,
+          difficulty: 0,
+          reps: 0,
+          lapses: 0,
+          lastReview: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "fc-vocab-2",
+          courseId: "c1",
+          noteId: null,
+          excerptId: null,
+          frontMd: "orthogonal",
+          backMd: "释义：正交的\\n例句：Two vectors are orthogonal if their dot product is zero.",
+          sourceType: "manual",
+          tags: ["vocab"],
+          state: 0,
+          due: null,
+          stability: 0,
+          difficulty: 0,
+          reps: 0,
+          lapses: 0,
+          lastReview: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      );
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "back to home before vocab");
+    await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="vocab-center"]')`, "vocab center open");
+    const vocabChrome = await evaluate(`({
+      backHome: Boolean(document.querySelector('[data-testid="vocab-back-home"]')),
+      hasNav: Boolean(document.querySelector('nav[aria-label="主工作区切换"]')),
+      sidebarToggle: Boolean(document.querySelector('[data-testid="sidebar-toggle"]')),
+      tabs: [...document.querySelectorAll('[data-testid="vocab-center"] [role="tablist"][aria-label="单词本子页签"] button')].map((b) => b.textContent.trim()),
+      trackSwitchHidden: !document.querySelector('[data-testid="flashcard-track"]'),
+      headerTitle: (document.querySelector('[data-testid="vocab-center"] h2')?.textContent || "").trim(),
+    })`);
+    check(
+      "v1.5 三层导航 · vocab 纯单词本：← 返回首页 + 单词本标题，子页签背单词/英文精读，隐藏课程 Tab 与侧栏",
+      vocabChrome.backHome && !vocabChrome.hasNav && !vocabChrome.sidebarToggle
+        && vocabChrome.tabs.join("|") === "背单词|英文精读"
+        && vocabChrome.trackSwitchHidden && vocabChrome.headerTitle === "单词本中心",
+      JSON.stringify(vocabChrome),
+    );
+    await waitFor(`document.querySelector('[data-testid="vocab-search-input"]')`, "vocab search input visible");
+    const beforeAuto = await evaluate(`document.querySelector('[data-testid="wordbook-auto-speak"]')?.getAttribute("aria-pressed")`);
+    await evaluate(`document.querySelector('[data-testid="wordbook-auto-speak"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="wordbook-auto-speak"]')?.getAttribute("aria-pressed") === "true"`, "auto-speak enabled");
+    const vocabCheck = await evaluate(`(() => {
+      const autoBtn = document.querySelector('[data-testid="wordbook-auto-speak"]');
+      const afterAuto = autoBtn?.getAttribute("aria-pressed");
+      const storedAuto = localStorage.getItem("noteforge:vocab-auto-speak");
+      autoBtn?.click();
+      return { beforeAuto: ${JSON.stringify("false")}, afterAuto, storedAuto, hasSourceBtn: Boolean(document.querySelector('[data-testid="vocab-card-source-fc-vocab-1"]')) };
+    })()`);
+    vocabCheck.beforeAuto = beforeAuto;
+    // Filter by Chinese meaning
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-testid="vocab-search-input"]');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(input, "正交");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="vocab-search-count"]')?.textContent?.includes("1 / 2")`, "vocab search filtered to 1/2");
+    const vocabFilteredIds = await evaluate(`[...document.querySelectorAll('article[data-card-id]')].map((el) => el.getAttribute("data-card-id"))`);
+    // Clear search and click source link to jump back to document reader
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-testid="vocab-search-input"]');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="vocab-card-source-fc-vocab-1"]')`, "vocab source button restored");
+    await evaluate(`document.querySelector('[data-testid="vocab-card-source-fc-vocab-1"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="reader-back-btn"]')`, "jumped from vocab card back to reader");
+    const readerJump = await evaluate(`({
+      title: document.querySelector('h3')?.textContent?.trim() || "",
+      pageInput: document.querySelector('input[aria-label="跳转页码"]')?.value || "",
+      inCourseMode: Boolean(document.querySelector('[data-testid="course-back-home"]'))
+        && Boolean(document.querySelector('nav[aria-label="主工作区切换"]')),
+    })`);
+    await evaluate(`document.querySelector('[data-testid="reader-back-btn"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "closed reader after vocab jump");
+    check(
+      "v1.2.0 EXE 单词本增强：列表按释义/单词搜索过滤、练习台自动朗读开关持久化、生词「原文 P.2」一键回跳对应课程阅读器",
+      vocabCheck.beforeAuto === "false"
+        && vocabCheck.afterAuto === "true"
+        && vocabCheck.storedAuto === "1"
+        && vocabCheck.hasSourceBtn
+        && vocabFilteredIds.length === 1
+        && vocabFilteredIds[0] === "fc-vocab-2"
+        && readerJump.title.includes("线代讲义")
+        && readerJump.pageInput === "2"
+        && readerJump.inCourseMode,
+      JSON.stringify({ vocabCheck, vocabFilteredIds, readerJump }),
+    );
+
+    // v1.2.0 词卡自由导入（粘贴词单 / 文章提词）+ Harness 按学习记录选易忘词做近义词/相近词例句对比。
+    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "back to home before vocab import");
+    await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="vocab-center"]')`, "vocab center reopened for import");
+    await waitFor(`document.querySelector('[data-testid="vocab-import-open"]')`, "vocab import button visible");
+    await evaluate(`document.querySelector('[data-testid="vocab-import-open"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="vocab-import-tab-article"]')`, "article import tab visible");
+    await evaluate(`document.querySelector('[data-testid="vocab-import-tab-article"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="vocab-article-textarea"]')`, "article textarea visible");
+    await evaluate(`(() => {
+      const area = document.querySelector('[data-testid="vocab-article-textarea"]');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+      setter.call(area, "Quantum algorithms accelerate combinatorial optimization across logistics.");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="vocab-article-extract"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="vocab-article-preview"]')`, "article candidates extracted");
+    const articleExtractCount = await evaluate(`document.querySelectorAll('[data-testid="vocab-article-preview"] li').length`);
+    await evaluate(`document.querySelector('[data-testid="vocab-article-confirm"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="vocab-article-preview"]')`, "article vocab imported");
+    // Open Harness → click "按学习记录选易忘词做近义词对比"
+    await evaluate(`document.querySelector('[data-testid="flashcards-open-harness"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="harness-pick-weak-vocab"]')`, "harness weak vocab button visible");
+    await evaluate(`document.querySelector('[data-testid="harness-pick-weak-vocab"]')?.click()`);
+    await waitFor(`(document.querySelector('[data-testid="harness-instruction"]')?.value || "").includes("近义词")`, "harness synonym preset filled");
+    const harnessVocabCheck = await evaluate(`({
+      checkedCount: [...document.querySelectorAll('[data-testid="harness-card-checkbox"]')].filter((el) => el.checked).length,
+      instruction: document.querySelector('[data-testid="harness-instruction"]')?.value || "",
+    })`);
+    await evaluate(`(() => {
+      const close = [...document.querySelectorAll('button')].find((b) => b.getAttribute("aria-label") === "关闭" || (b.textContent || "").trim() === "关闭");
+      close?.click();
+    })()`);
+    await waitFor(`!document.querySelector('[data-testid="harness-pick-weak-vocab"]')`, "harness closed after vocab check");
+    check(
+      "v1.2.0 文章提词入库 + Harness 按学习记录选易忘词做近义词/相近词例句对比",
+      articleExtractCount >= 4
+        && harnessVocabCheck.checkedCount >= 2
+        && harnessVocabCheck.instruction.includes("近义词")
+        && harnessVocabCheck.instruction.includes("例句"),
+      JSON.stringify({ articleExtractCount, harnessVocabCheck }),
+    );
+
+    // v1.5 扇贝式英文精读：点词查释义、TTS、自动带例句入生词本、AI 语境详解、段落/全文翻译与课程笔记导入。
+    await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="article-reader"]')`, "article reader open");
+    const articleInit = await evaluate(`({
+      paragraphs: document.querySelectorAll('[data-testid^="article-paragraph-"]').length,
+      hasCuriosityWord: Boolean(document.querySelector('[data-testid="article-word-curiosity"]')),
+      selectedTitle: document.querySelector('[data-testid="article-select"]')?.selectedOptions?.[0]?.textContent?.trim() || "",
+      speakBtn: Boolean(document.querySelector('[data-testid="article-word-curiosity"]')),
+      bilingualTab: Boolean(document.querySelector('[data-testid="article-mode-bilingual"]')),
+      translateAll: Boolean(document.querySelector('[data-testid="article-translate-all"]')),
+    })`);
+    check(
+      "v1.5 英文精读：内置示例文章渲染段落与可点击单词，提供纯英文/中英双语切换与一键翻译全文",
+      articleInit.paragraphs === 4 && articleInit.hasCuriosityWord && articleInit.selectedTitle.includes("Deliberate Practice")
+        && articleInit.bilingualTab && articleInit.translateAll,
+      JSON.stringify(articleInit),
+    );
+
+    // 未配置 AI 模型时，段落翻译给出友好引导
+    await evaluate(`document.querySelector('[data-testid="article-translate-para-0"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="article-translation-error"]')`, "friendly AI missing message");
+    const noAiMessage = await evaluate(`document.querySelector('[data-testid="article-translation-error"]')?.textContent || ""`);
+    check(
+      "v1.5 英文精读：未配置 AI 模型时段落翻译给出友好引导提示",
+      noAiMessage.includes("还没配置 AI 模型"),
+      noAiMessage,
+    );
+
+    // 点词查释义（在线词典返回英文释义，未命中中文时提示可配置 AI 增强）
+    await evaluate(`document.querySelector('[data-testid="article-word-curiosity"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="article-popover-def-0"]')`, "word popover online result");
+    const onlineLookup = await evaluate(`({
+      word: document.querySelector('[data-testid="article-popover-word"]')?.textContent?.trim() || "",
+      phonetic: document.querySelector('[data-testid="article-popover-phonetic"]')?.textContent?.trim() || "",
+      def: document.querySelector('[data-testid="article-popover-def-0"]')?.textContent || "",
+      notice: document.querySelector('[data-testid="article-word-popover"]')?.textContent || "",
+      addText: document.querySelector('[data-testid="article-add-vocab"]')?.textContent?.trim() || "",
+      hasSpeak: Boolean(document.querySelector('[data-testid="article-word-popover"] button[aria-label^="朗读"]')),
+    })`);
+    check(
+      "v1.5 英文精读点词：展示单词、音标、词性释义与朗读按钮，并提供加入生词本/AI 语境详解",
+      onlineLookup.word === "curiosity" && onlineLookup.phonetic === "/ˈkjuːriəsəti/"
+        && onlineLookup.def.includes("strong desire to know") && onlineLookup.notice.includes("配置 AI 模型")
+        && onlineLookup.addText.includes("加入生词本") && onlineLookup.hasSpeak,
+      JSON.stringify(onlineLookup),
+    );
+
+    // 一键加入生词本：自动带上所在原句例句
+    await evaluate(`document.querySelector('[data-testid="article-add-vocab"]')?.click()`);
+    await waitFor(`(document.querySelector('[data-testid="article-add-vocab"]')?.textContent || "").includes("已在生词本")`, "word added to vocab");
+    const addedVocabCard = await evaluate(`(() => {
+      const list = window.__qaState.flashcards;
+      const card = [...list].reverse().find((c) => String(c.frontMd || "").toLowerCase() === "curiosity");
+      return card ? { frontMd: card.frontMd, backMd: card.backMd, tags: card.tags, courseName: window.__qaState.courses.find((c) => c.id === card.courseId)?.name || "" } : null;
+    })()`);
+    check(
+      "v1.5 英文精读加入生词本：自动填入所在原句例句，并归入独立「单词本」占位课程",
+      Boolean(addedVocabCard)
+        && addedVocabCard.backMd.includes("Curiosity is the engine of durable memory.")
+        && addedVocabCard.backMd.includes("例句：")
+        && (addedVocabCard.tags || []).includes("vocab")
+        && addedVocabCard.courseName === "单词本",
+      JSON.stringify(addedVocabCard),
+    );
+
+    // 配置 AI 后：AI 语境详解 + 段落翻译 + 一键翻译全文（带本地缓存）
+    await evaluate(`window.__qaState.aiProviders.push({ id: "p-qa", name: "QA 模型", isDefault: true })`);
+    await evaluate(`document.querySelector('[data-testid="article-ai-context"]')?.click()`);
+    await waitFor(`(document.querySelector('[data-testid="article-popover-chinese"]')?.textContent || "").includes("语境释义")`, "AI context explanation shown");
+    const aiContextText = await evaluate(`document.querySelector('[data-testid="article-word-popover"]')?.textContent || ""`);
+    await evaluate(`document.querySelector('[data-testid="article-translate-para-0"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="article-translation-0"]')`, "paragraph translation shown");
+    await evaluate(`document.querySelector('[data-testid="article-translate-all"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="article-translation-3"]')`, "full article translated");
+    const translationCheck = await evaluate(`({
+      count: document.querySelectorAll('[data-testid^="article-translation-"]').length,
+      first: document.querySelector('[data-testid="article-translation-0"]')?.textContent || "",
+      cached: Object.keys(JSON.parse(localStorage.getItem("noteforge:reading_translations:v1") || "{}")).length,
+      cachedDict: Object.keys(JSON.parse(localStorage.getItem("noteforge:dict_cache:v1") || "{}")).length,
+    })`);
+    check(
+      "v1.5 英文精读：AI 语境详解 + 段落翻译 + 一键翻译全文，译文/词典写入本地缓存",
+      aiContextText.includes("语境释义：好奇心") && translationCheck.count === 4
+        && translationCheck.first.includes("【QA译文】") && translationCheck.cached >= 4
+        && translationCheck.cachedDict >= 1,
+      JSON.stringify({ aiContextText: aiContextText.slice(0, 120), translationCheck }),
+    );
+
+    // 导入英文文章：生词本已有词自动淡琥珀色下划线高亮
+    await evaluate(`document.querySelector('[data-testid="article-import-toggle"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="article-import-textarea"]')`, "article import panel");
+    await evaluate(`(() => {
+      const title = document.querySelector('input[aria-label="文章标题"]');
+      const setInput = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setInput.call(title, "Linear Algebra Reading");
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+      const area = document.querySelector('[data-testid="article-import-textarea"]');
+      const setArea = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+      setArea.call(area, "Eigenvalue and orthogonal vectors are central to spectral theory.\\n\\nCuriosity drives memory.");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="article-import-save"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="article-word-eigenvalue"]')`, "imported article rendered");
+    const importCheck = await evaluate(`({
+      title: document.querySelector('[data-testid="article-select"]')?.selectedOptions?.[0]?.textContent?.trim() || "",
+      paragraphs: document.querySelectorAll('[data-testid^="article-paragraph-"]').length,
+      eigenvalueClass: document.querySelector('[data-testid="article-word-eigenvalue"]')?.className || "",
+      curiosityClass: document.querySelector('[data-testid="article-word-curiosity"]')?.className || "",
+      storedArticles: JSON.parse(localStorage.getItem("noteforge:reading_articles:v1") || "[]").length,
+    })`);
+    check(
+      "v1.5 英文精读导入：粘贴文章保存并阅读，生词本已有词（eigenvalue/curiosity）自动高亮，文章列表持久化",
+      importCheck.title === "Linear Algebra Reading" && importCheck.paragraphs === 2
+        && importCheck.eigenvalueClass.includes("border-amber") && importCheck.curiosityClass.includes("border-amber")
+        && importCheck.storedArticles >= 2,
+      JSON.stringify(importCheck),
+    );
+
+    // 从课程空间选择已导入的笔记加载阅读
+    await evaluate(`document.querySelector('[data-testid="article-picker-toggle"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid^="article-pick-note-"]')`, "course note picker options");
+    const pickerCount = await evaluate(`document.querySelectorAll('[data-testid^="article-pick-note-"]').length`);
+    await evaluate(`document.querySelector('[data-testid^="article-pick-note-"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="article-course-picker"]')`, "note loaded as article");
+    const noteArticle = await evaluate(`({
+      title: document.querySelector('[data-testid="article-select"]')?.selectedOptions?.[0]?.textContent?.trim() || "",
+      paragraphs: document.querySelectorAll('[data-testid^="article-paragraph-"]').length,
+    })`);
+    check(
+      "v1.5 英文精读课程联动：可从课程空间选择已导入的文本笔记加载为阅读文章",
+      pickerCount >= 1 && noteArticle.title.length > 0 && noteArticle.paragraphs >= 1,
+      JSON.stringify({ pickerCount, noteArticle }),
+    );
+    // 关闭查词浮窗，保持后续课表测试界面干净
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await sleep(120);
+
+    // v1.3 学期课表中枢：打开课表弹窗 → 导入 CSV 课表并自动建课 → 周课表网格展示 + 首页「今日下节课」联动
+    await evaluate(`document.querySelector('[data-testid="timetable-open-btn"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="timetable-modal"]')`, "timetable modal opened");
+    await evaluate(`document.querySelector('[data-testid="timetable-import-btn"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="timetable-modal"] textarea')`, "timetable import textarea");
+    await evaluate(`(() => {
+      const area = document.querySelector('[data-testid="timetable-modal"] textarea');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+      const jsDay = new Date().getDay();
+      const todayWd = jsDay === 0 ? 7 : jsDay;
+      setter.call(area, "课程名称,星期,开始节次,结束节次,起始周,结束周,单双周,教室,老师\\n离散数学," + todayWd + ",11,12,1,18,all,教三-401,王老师");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(`[...document.querySelectorAll('[data-testid="timetable-modal"] button')].some((b) => b.textContent?.includes("确认导入"))`, "timetable import confirm button");
+    await evaluate(`([...document.querySelectorAll('[data-testid="timetable-modal"] button')].find((b) => b.textContent?.includes("确认导入")))?.click()`);
+    await waitFor(`document.querySelector('[data-testid^="timetable-slot-"]')`, "timetable slot rendered in grid");
+    const gridSlotText = await evaluate(`document.querySelector('[data-testid^="timetable-slot-"]')?.innerText || ""`);
+    await evaluate(`document.querySelector('[aria-label="关闭课表"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="timetable-modal"]')`, "timetable modal closed");
+    check(
+      "v1.3 学期课表中枢：CSV 导入并自动建课、周课表网格展示与导出入口正常",
+      gridSlotText.includes("离散数学") && gridSlotText.includes("教三-401"),
+      JSON.stringify({ gridSlotText }),
+    );
 
     // Final: no runtime errors accumulated during the whole flow.
     const finalErrors = await evaluate(`window.__qaErrors.slice()`);

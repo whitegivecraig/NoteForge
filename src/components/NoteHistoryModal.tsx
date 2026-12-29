@@ -126,11 +126,11 @@ export function NoteHistoryModal({ note, onClose, onRestored }: NoteHistoryModal
       role="dialog"
       aria-modal="true"
       aria-label={`版本历史 ${note.title}`}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-3 backdrop-blur-xs sm:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-3 backdrop-blur-sm sm:p-6"
       onClick={onClose}
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-ink-900/15 bg-paper-50 shadow-lift"
+        className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-ink-900/15 bg-paper-50 shadow-lift"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-ink-900/[0.08] px-4 py-3 sm:px-5">

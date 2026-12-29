@@ -294,3 +294,24 @@ export function ListChecksIcon({ className }: IconProps) {
     </Svg>
   );
 }
+
+/** Offline TTS "read aloud" speaker (v1.2). */
+export function SpeakerIcon({ className }: IconProps) {
+  return (
+    <Svg className={className}>
+      <path d="M4 9.5h3L11 6v12l-4-3.5H4z" />
+      <path d="M14.8 9.2a4 4 0 0 1 0 5.6" />
+      <path d="M17.6 6.4a8 8 0 0 1 0 11.2" />
+    </Svg>
+  );
+}
+
+/** Shown when the platform has no speech engine / voice pack. */
+export function SpeakerOffIcon({ className }: IconProps) {
+  return (
+    <Svg className={className}>
+      <path d="M4 9.5h3L11 6v12l-4-3.5H4z" />
+      <path d="M15.5 9.5l4.5 5M20 9.5l-4.5 5" />
+    </Svg>
+  );
+}

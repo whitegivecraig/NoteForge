@@ -66,7 +66,7 @@ export function FlashcardDraftModal({
         aria-modal="true"
         aria-labelledby="flashcard-draft-title"
         data-testid="flashcard-draft-dialog"
-        className="w-full max-w-xl rounded-2xl border border-ink-900/10 bg-paper-50 p-4 shadow-card sm:p-5"
+        className="w-full max-w-xl rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift sm:p-5"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">

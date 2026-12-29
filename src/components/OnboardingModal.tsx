@@ -70,7 +70,7 @@ export function OnboardingModal({ onClose }: OnboardingModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/45 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-4 backdrop-blur-sm"
       onClick={finish}
     >
       <div
@@ -81,7 +81,7 @@ export function OnboardingModal({ onClose }: OnboardingModalProps) {
         aria-labelledby="onboarding-title"
         tabIndex={-1}
         data-testid="onboarding-modal"
-        className="w-full max-w-lg animate-fade-up rounded-3xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift outline-none sm:p-6"
+        className="w-full max-w-lg animate-fade-up rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift outline-none sm:p-6"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">

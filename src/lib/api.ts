@@ -675,9 +675,121 @@ export interface AiStreamEvent {
 // Tauri command wrappers
 // ---------------------------------------------------------------------------
 
+interface NativeOcrBridge {
+  isOcrAvailable?: () => boolean;
+  ocrImageBase64?: (requestId: string, pngBase64: string) => void;
+  ocrImageFile?: (requestId: string, filePath: string) => void;
+}
+
+function getNativeOcrBridge(): NativeOcrBridge | null {
+  if (typeof window === "undefined") return null;
+  const bridge = (window as unknown as { NoteForgeNative?: NativeOcrBridge }).NoteForgeNative;
+  if (bridge && bridge.isOcrAvailable?.()) return bridge;
+  return null;
+}
+
+function callNativeOcr(
+  invokeBridge: (bridge: NativeOcrBridge, requestId: string) => void,
+): Promise<OcrPageResult> {
+  const bridge = getNativeOcrBridge();
+  if (!bridge) return Promise.reject(new Error("当前环境未提供原生离线 OCR"));
+  const requestId = `ocr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise<OcrPageResult>((resolve, reject) => {
+    const win = window as unknown as {
+      __onNativeOcrResult?: (id: string, rawJson: string) => void;
+    };
+    const prev = win.__onNativeOcrResult;
+    let settled = false;
+    const cleanup = () => {
+      if (prev) win.__onNativeOcrResult = prev;
+      else delete win.__onNativeOcrResult;
+    };
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Android 离线 OCR 超时，请重试"));
+    }, 60_000);
+
+    win.__onNativeOcrResult = (id: string, rawJson: string) => {
+      if (id !== requestId) {
+        prev?.(id, rawJson);
+        return;
+      }
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cleanup();
+      try {
+        const parsed = JSON.parse(rawJson) as {
+          ok?: boolean;
+          error?: string;
+          width?: number;
+          height?: number;
+          text?: string;
+          lines?: OcrLine[];
+        };
+        if (!parsed.ok) {
+          reject(new Error(parsed.error || "Android 离线 OCR 识别失败"));
+          return;
+        }
+        resolve({
+          width: parsed.width ?? 0,
+          height: parsed.height ?? 0,
+          text: parsed.text ?? "",
+          lines: Array.isArray(parsed.lines) ? parsed.lines : [],
+        });
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error("解析 Android OCR 结果失败"));
+      }
+    };
+
+    try {
+      invokeBridge(bridge, requestId);
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        cleanup();
+        reject(err instanceof Error ? err : new Error("调用 Android OCR 失败"));
+      }
+    }
+  });
+}
+
+function normalizeClipOcrText(raw: string): string {
+  const compact = raw.replace(/\s+/g, " ").trim();
+  return compact.length > 1200 ? `${compact.slice(0, 1200)}…` : compact;
+}
+
+export interface ClipOcrBackfillTargets {
+  excerpts: Array<{ id: string; imagePath: string }>;
+  notes: Array<{ id: string; contentMd: string; clipPaths: string[] }>;
+}
+
 /** True when running inside the Tauri WebView (desktop or Android). */
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** 与 Rust 侧 `RAW_BYTES_MARKER` 保持一致：后端返回非 UTF-8 页面（如 GBK 教务系统）时的原始字节标记。 */
+const RAW_BYTES_MARKER = "__NOTEFORGE_RAW_BYTES__:";
+
+/** 把后端返回的课表网页内容还原为可读文本：UTF-8 直接使用，原始字节按 UTF-8 → GBK 依次尝试。 */
+export function decodeTimetableResponse(raw: string): string {
+  if (typeof raw !== "string" || !raw.startsWith(RAW_BYTES_MARKER)) return raw;
+  const body = raw.slice(RAW_BYTES_MARKER.length);
+  const bytes = new Uint8Array(body.length);
+  for (let i = 0; i < body.length; i += 1) bytes[i] = body.charCodeAt(i) & 0xff;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder("gbk").decode(bytes);
+    } catch {
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+  }
 }
 
 export const api = {
@@ -687,6 +799,13 @@ export const api = {
   checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
   /** v1.1.5：用系统默认浏览器打开 http / https 链接（Release 页或安装包）。 */
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  getTimetable: () => invoke<string | null>("get_timetable"),
+  saveTimetable: (payloadJson: string) => invoke<void>("save_timetable", { payloadJson }),
+  /** v1.4：直连抓取课表网页（Rust 侧带 15s 超时、4MB 上限与浏览器 UA，规避 WebView CORS）。 */
+  fetchTimetableUrl: async (url: string): Promise<string> =>
+    decodeTimetableResponse(await invoke<string>("fetch_timetable_url", { url })),
+  /** v1.5 英文精读：后端直连免费词典查词，返回原始 JSON 文本（规避 WebView CORS）。 */
+  lookupWordOnline: (word: string) => invoke<string>("lookup_word_online", { word }),
 
   listCourses: () => invoke<Course[]>("list_courses"),
   createCourse: (input: CreateCourseInput) => invoke<Course>("create_course", { input }),
@@ -761,8 +880,13 @@ export const api = {
     invoke<SavedHarnessCapture>("save_harness_capture", { input }),
   readClipImage: (fileName: string) =>
     invoke<string>("read_clip_image", { fileName }),
-  ocrReaderPage: (pngBase64: string) =>
-    invoke<OcrPageResult>("ocr_reader_page", { pngBase64 }),
+  ocrReaderPage: (pngBase64: string) => {
+    const nativeBridge = getNativeOcrBridge();
+    if (nativeBridge?.ocrImageBase64) {
+      return callNativeOcr((bridge, id) => bridge.ocrImageBase64?.(id, pngBase64));
+    }
+    return invoke<OcrPageResult>("ocr_reader_page", { pngBase64 });
+  },
 
   importDocumentPath: (input: {
     courseId: string;
@@ -791,7 +915,10 @@ export const api = {
       },
     });
   },
-  ocrCapability: () => invoke<boolean>("ocr_capability"),
+  ocrCapability: async () => {
+    if (getNativeOcrBridge()) return true;
+    return invoke<boolean>("ocr_capability");
+  },
   readDocumentBytes: (documentId: string) =>
     invoke<ArrayBuffer>("read_document_bytes", { documentId }),
   documentFileSize: (documentId: string) => invoke<number>("document_file_size", { documentId }),
@@ -819,12 +946,90 @@ export const api = {
       documentId,
       pageNumber: pageNumber ?? null,
     }),
+  deleteNativeInkStrokes: (
+    documentId: string,
+    pageNumber: number | null | undefined,
+    indices: number[],
+  ) =>
+    invoke<number>("delete_native_ink_strokes", {
+      documentId,
+      pageNumber: pageNumber ?? null,
+      indices,
+    }),
+  readPageOcrCache: (documentId: string, pageNumber: number) =>
+    invoke<string | null>("read_page_ocr_cache", { documentId, pageNumber }),
+  writePageOcrCache: (documentId: string, pageNumber: number, payloadJson: string) =>
+    invoke<void>("write_page_ocr_cache", { documentId, pageNumber, payloadJson }),
 
-  ocrImageLocal: (imagePath: string) => invoke<string>("ocr_image_local", { imagePath }),
-  ocrClipText: (imagePath: string) => invoke<string>("ocr_clip_text", { imagePath }),
+  ocrImageLocal: async (imagePath: string) => {
+    const nativeBridge = getNativeOcrBridge();
+    if (nativeBridge?.ocrImageFile) {
+      const res = await callNativeOcr((bridge, id) => bridge.ocrImageFile?.(id, imagePath));
+      return res.text;
+    }
+    return invoke<string>("ocr_image_local", { imagePath });
+  },
+  ocrClipText: async (imagePath: string) => {
+    const nativeBridge = getNativeOcrBridge();
+    if (nativeBridge?.ocrImageFile) {
+      const res = await callNativeOcr((bridge, id) => bridge.ocrImageFile?.(id, imagePath));
+      return normalizeClipOcrText(res.text);
+    }
+    return invoke<string>("ocr_clip_text", { imagePath });
+  },
   setExcerptText: (excerptId: string, text: string) =>
     invoke<boolean>("set_excerpt_text", { excerptId, text }),
-  backfillClipOcr: () => invoke<ClipOcrBackfill>("backfill_clip_ocr"),
+  listClipOcrBackfillTargets: () =>
+    invoke<ClipOcrBackfillTargets>("list_clip_ocr_backfill_targets"),
+  backfillClipOcr: async (): Promise<ClipOcrBackfill> => {
+    const nativeBridge = getNativeOcrBridge();
+    if (!nativeBridge?.ocrImageFile) {
+      return invoke<ClipOcrBackfill>("backfill_clip_ocr");
+    }
+    const targets = await invoke<ClipOcrBackfillTargets>("list_clip_ocr_backfill_targets");
+    const result: ClipOcrBackfill = { excerptsFilled: 0, notesFilled: 0, failed: 0 };
+    for (const exc of targets.excerpts) {
+      try {
+        const res = await callNativeOcr((bridge, id) => bridge.ocrImageFile?.(id, exc.imagePath));
+        const text = normalizeClipOcrText(res.text);
+        if (text) {
+          const filled = await invoke<boolean>("set_excerpt_text", {
+            excerptId: exc.id,
+            text,
+          });
+          if (filled) result.excerptsFilled += 1;
+        }
+      } catch {
+        result.failed += 1;
+      }
+    }
+    for (const note of targets.notes) {
+      const texts: string[] = [];
+      for (const clipPath of note.clipPaths) {
+        try {
+          const res = await callNativeOcr((bridge, id) => bridge.ocrImageFile?.(id, clipPath));
+          const condensed = normalizeClipOcrText(res.text);
+          if (condensed && !texts.includes(condensed)) {
+            texts.push(condensed);
+          }
+        } catch {
+          result.failed += 1;
+        }
+      }
+      if (texts.length === 0) continue;
+      const block = texts.map((t) => `> 图内文字（OCR）：${t}`).join("\n\n");
+      const nextContent = `${note.contentMd.trimEnd()}\n\n${block}`;
+      try {
+        await invoke<Note>("update_note", {
+          input: { id: note.id, contentMd: nextContent },
+        });
+        result.notesFilled += 1;
+      } catch {
+        result.failed += 1;
+      }
+    }
+    return result;
+  },
 
   seedDemoData: () => invoke<SeedResult>("seed_demo_data"),
 

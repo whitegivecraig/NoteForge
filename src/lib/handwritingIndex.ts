@@ -39,9 +39,10 @@ export function collectHandwritingPages(
 }
 
 /**
- * Android APK ships no offline OCR and its WebView reader must not expose the
- * desktop 「划词」 toggle: Android always opens PDFs in pen/handwriting mode
- * (native ink activity, or ink-only web reader when the bridge is absent).
+ * Android APK ships no offline OCR; by default its WebView reader stays
+ * pen/handwriting-only (native ink activity, or ink-only web reader when the
+ * bridge is absent). Since v1.2.0 the native ink page's rail 「划词」 button can
+ * still open the WebView reader explicitly with `initialTool="select"`.
  */
 export function isAndroidPenOnlyEnv(input?: {
   hasNativeBridge?: boolean;
@@ -56,4 +57,18 @@ export function isAndroidPenOnlyEnv(input?: {
   const ua = input?.userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
   if (/Android/i.test(ua)) return true;
   return input?.platform === "android";
+}
+
+/**
+ * TXT / Markdown documents are rendered by the WebView reader as real,
+ * selectable DOM text — no OCR is involved. Unlike PDF/EPUB (pen-only on
+ * Android), they can safely offer the desktop 「划词」 mode on tablets/phones
+ * so a long-press selection can be saved to 摘录 / 生词本.
+ */
+export function isSelectableTextDocument(doc: { fileType?: string; filePath?: string }): boolean {
+  const type = (doc.fileType ?? "").toLowerCase();
+  const path = (doc.filePath ?? "").toLowerCase();
+  if (type === "epub" || path.endsWith(".epub")) return false;
+  if (type === "markdown" || type === "txt") return true;
+  return /\.(md|markdown|txt)$/.test(path) && !path.endsWith(".pdf");
 }

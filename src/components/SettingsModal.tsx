@@ -112,12 +112,12 @@ export function SettingsModal({
       role="dialog"
       aria-modal="true"
       aria-label="设置"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
         data-testid="settings-modal"
-        className="flex max-h-[90dvh] w-full max-w-4xl flex-col overflow-hidden rounded-3xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift sm:p-6"
+        className="flex max-h-[90dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-3 flex items-center justify-between gap-3">

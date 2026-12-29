@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -44,7 +45,9 @@ class NativeInkActivity : AppCompatActivity() {
     const val EXTRA_PAGE = "page"
     const val EXTRA_PDF_PATH = "pdf_path"
 
-    private const val PREFS_INK = "noteforge_ink_prefs"
+    const val PREFS_INK = "noteforge_ink_prefs"
+    /** v1.2.0 划词：原生手写页把「打开划词阅读器」的请求写在这里，MainActivity.onResume 读取并转交 WebView。 */
+    const val KEY_PENDING_SELECT_READER = "pending_select_reader_json"
     private const val PREFS_HARNESS_BRIDGE = "noteforge_harness_bridge"
     private const val KEY_CUSTOM_STYLUS_KEYCODE = "custom_stylus_keycode"
     private const val KEY_CUSTOM_STYLUS_SCANCODE = "custom_stylus_scancode"
@@ -74,6 +77,12 @@ class NativeInkActivity : AppCompatActivity() {
   private var refreshRailFn: ((InkCanvasView.Tool) -> Unit)? = null
   private var currentPage = 1
   private var totalPages = 0
+  private var docId: String = "default"
+  private var docTitle: String = "手写演算本"
+  private var pdfPath: String? = null
+  private var railUndoBtn: TextView? = null
+  private var railRedoBtn: TextView? = null
+  private var railClearBtn: TextView? = null
 
   // Stylus barrel-button capture state (single-shot key capture from settings dialog)
   private var capturingStylusKey = false
@@ -97,9 +106,10 @@ class NativeInkActivity : AppCompatActivity() {
     )
     super.onCreate(savedInstanceState)
 
-    val docId = intent.getStringExtra(EXTRA_DOC_ID) ?: "default"
+    docId = intent.getStringExtra(EXTRA_DOC_ID) ?: "default"
     val title = intent.getStringExtra(EXTRA_TITLE) ?: "手写演算本"
-    val pdfPath = intent.getStringExtra(EXTRA_PDF_PATH)
+    docTitle = title
+    pdfPath = intent.getStringExtra(EXTRA_PDF_PATH)?.takeIf { it.isNotBlank() }
     currentPage = max(1, intent.getIntExtra(EXTRA_PAGE, 1))
 
     val root = LinearLayout(this).apply {
@@ -169,6 +179,9 @@ class NativeInkActivity : AppCompatActivity() {
       onHistoryChanged = { canUndo, canRedo ->
         undoBtn.alpha = if (canUndo) 1f else 0.35f
         redoBtn.alpha = if (canRedo) 1f else 0.35f
+        railUndoBtn?.alpha = if (canUndo) 1f else 0.35f
+        railRedoBtn?.alpha = if (canRedo) 1f else 0.35f
+        railClearBtn?.alpha = if (canUndo) 1f else 0.35f
       },
       onToolChanged = { tool ->
         refreshRailFn?.invoke(tool)
@@ -252,16 +265,22 @@ class NativeInkActivity : AppCompatActivity() {
         typeface = Typeface.DEFAULT_BOLD
         setTextColor(Color.parseColor("#142238"))
         maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
           marginStart = dp(4)
           marginEnd = dp(8)
         }
       }
       addView(titleView)
-      addView(palmBadge)
-      addView(spacer(dp(6)))
-      addView(zoomLabel)
-      addView(spacer(dp(6)))
+
+      val actionsRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+      }
+      actionsRow.addView(palmBadge)
+      actionsRow.addView(spacer(dp(6)))
+      actionsRow.addView(zoomLabel)
+      actionsRow.addView(spacer(dp(6)))
 
       val prevPageBtn = smallNavBtn("‹") {
         if (currentPage > 1) {
@@ -277,17 +296,33 @@ class NativeInkActivity : AppCompatActivity() {
           inkView.switchPage(currentPage)
         }
       }
-      addView(prevPageBtn)
-      addView(pageLabel)
-      addView(nextPageBtn)
-      addView(spacer(dp(6)))
-      addView(undoBtn)
-      addView(redoBtn)
-      addView(spacer(dp(4)))
-      addView(clearBtn)
-      addView(cropBtn)
-      addView(harnessBtn)
-      addView(settingsBtn)
+      actionsRow.addView(prevPageBtn)
+      actionsRow.addView(pageLabel)
+      actionsRow.addView(nextPageBtn)
+      actionsRow.addView(spacer(dp(6)))
+      actionsRow.addView(undoBtn)
+      actionsRow.addView(redoBtn)
+      actionsRow.addView(spacer(dp(4)))
+      actionsRow.addView(clearBtn)
+      actionsRow.addView(cropBtn)
+      actionsRow.addView(harnessBtn)
+      actionsRow.addView(settingsBtn)
+
+      val actionsScroll = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        layoutParams = LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        addView(
+          actionsRow,
+          FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+          ),
+        )
+      }
+      addView(actionsScroll)
     }
 
     val divider = View(this).apply {
@@ -458,7 +493,12 @@ class NativeInkActivity : AppCompatActivity() {
     super.onDestroy()
   }
 
-  private fun buildToolRail(): LinearLayout {
+  /**
+   * 左侧笔栏（48dp 竖栏），与 WebView 阅读器的「手写工具栏」同一套顺序与样式：
+   * 「划词」→ 笔 / 荧 / 擦 → 线宽 → 颜色 → 撤销 / 重做 / 清空。
+   * 外面包一层 ScrollView：手机横屏等短屏也能上下滑动点到全部控件。
+   */
+  private fun buildToolRail(): ScrollView {
     var selectedTool = InkCanvasView.Tool.PEN
     var selectedColor = penColors[0]
     var selectedWidth = penWidths[1]
@@ -500,12 +540,35 @@ class NativeInkActivity : AppCompatActivity() {
       refreshRail()
     }
 
-    return LinearLayout(this).apply {
+    val column = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       gravity = Gravity.CENTER_HORIZONTAL
       setBackgroundColor(Color.parseColor("#FAF7F0"))
       setPadding(0, dp(10), 0, dp(10))
-      layoutParams = LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.MATCH_PARENT)
+      layoutParams = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+      )
+
+      // 划词：切到 WebView 阅读器的划词模式（同一文档、同一页），可选字高亮 / 摘录 / 入生词本 / 问 AI。
+      // 空白手写本（无 PDF）没有文字层，不显示该按钮。
+      if (!pdfPath.isNullOrBlank()) {
+        val selectBtn = TextView(context).apply {
+          text = "划词"
+          contentDescription = "划词"
+          textSize = 10.5f
+          typeface = Typeface.DEFAULT_BOLD
+          gravity = Gravity.CENTER
+          setTextColor(Color.parseColor("#2F4F78"))
+          background = pillBg(Color.parseColor("#1A3D5D82"), Color.parseColor("#333D5D82"))
+          layoutParams = LinearLayout.LayoutParams(dp(38), dp(36)).apply {
+            bottomMargin = dp(6)
+          }
+          setOnClickListener { openSelectReader() }
+        }
+        addView(selectBtn)
+        addView(hairline())
+      }
 
       val tools = listOf(
         InkCanvasView.Tool.PEN to "笔",
@@ -574,8 +637,76 @@ class NativeInkActivity : AppCompatActivity() {
         addView(swatch)
       }
 
+      // 与 WebView 阅读器左侧笔栏保持同一套：末尾放撤销 / 重做 / 清空，两端笔栏完全一致。
+      addView(hairline())
+      val undoRail = railActionBtn("↶", "撤销") { inkView.undo() }
+      railUndoBtn = undoRail
+      addView(undoRail)
+      val redoRail = railActionBtn("↷", "重做") { inkView.redo() }
+      railRedoBtn = redoRail
+      addView(redoRail)
+      val clearRail = railActionBtn("清", "清空本页") {
+        AlertDialog.Builder(this@NativeInkActivity)
+          .setTitle("清空手写笔迹")
+          .setMessage("确定要清空当前画布上的所有手写笔迹吗？")
+          .setNegativeButton("取消", null)
+          .setPositiveButton("确定清空") { _, _ -> inkView.clearPage() }
+          .show()
+      }
+      railClearBtn = clearRail
+      addView(clearRail)
+
       refreshRail()
     }
+
+    return ScrollView(this).apply {
+      setBackgroundColor(Color.parseColor("#FAF7F0"))
+      isVerticalScrollBarEnabled = false
+      overScrollMode = View.OVER_SCROLL_NEVER
+      layoutParams = LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.MATCH_PARENT)
+      addView(column)
+    }
+  }
+
+  /** 左侧笔栏底部的撤销 / 重做 / 清空小按钮（32dp，初始置灰，有笔迹后点亮）。 */
+  private fun railActionBtn(label: String, desc: String, onClick: () -> Unit): TextView =
+    TextView(this).apply {
+      text = label
+      contentDescription = desc
+      textSize = 14f
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+      setTextColor(Color.parseColor("#475569"))
+      alpha = 0.35f
+      layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+        bottomMargin = dp(6)
+      }
+      setOnClickListener { onClick() }
+    }
+
+  /**
+   * v1.2.0 划词：原生手写页没有文字层，先落盘手写笔迹，再把「打开划词阅读器」的请求
+   * 写进 SharedPreferences 并关闭本页；回到 MainActivity 后由 onResume 通过
+   * window.__noteforgeNativeOpenSelect 交给前端，以划词模式打开同一文档、同一页。
+   */
+  private fun openSelectReader() {
+    if (pdfPath.isNullOrBlank()) {
+      Toast.makeText(this, "当前手写本没有 PDF 文字层，无法划词", Toast.LENGTH_SHORT).show()
+      return
+    }
+    if (::inkView.isInitialized) {
+      inkView.persistNow()
+    }
+    val payload = JSONObject().apply {
+      put("docId", docId)
+      put("title", docTitle)
+      put("page", currentPage)
+    }
+    getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+      .edit()
+      .putString(KEY_PENDING_SELECT_READER, payload.toString())
+      .apply()
+    finish()
   }
 
   private fun showJumpPageDialog() {

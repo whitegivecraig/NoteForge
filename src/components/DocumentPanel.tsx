@@ -107,6 +107,8 @@ async function collectNativeInkPageNumbers(doc: DocumentItem): Promise<number[]>
 export interface ReaderRequest {
   docId: string;
   page?: number | null;
+  /** "select"：绕过原生手写，直接以划词模式打开 WebView 阅读器（APK 左侧笔列表「划词」）。 */
+  tool?: "select" | "ink";
   nonce: number;
 }
 
@@ -146,6 +148,8 @@ interface DocumentPanelProps {
   onToast?: (kind: "success" | "error" | "info", message: string) => void;
   /** Fired after the reader queues a page for an external MCP harness. */
   onHarnessChanged?: () => void;
+  /** 生词本独立成课：确保「单词本」课程存在，划词入库统一收在这里。 */
+  onEnsureVocabCourse?: () => Promise<{ id: string } | null>;
 }
 
 export function DocumentPanel({
@@ -172,6 +176,7 @@ export function DocumentPanel({
   onDataChanged,
   onToast,
   onHarnessChanged,
+  onEnsureVocabCourse,
 }: DocumentPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingOpenScratchRef = useRef(false);
@@ -235,8 +240,28 @@ export function DocumentPanel({
     const req = readerRequest;
     if (!req || handledReaderNonceRef.current === req.nonce) return;
     const doc = documents.find((item) => item.id === req.docId);
-    if (!doc) return;
+    if (!doc) {
+      if (req.tool === "select") {
+        // Android 划词请求可能来自其他课程筛选：当前列表里找不到时全量查一次。
+        handledReaderNonceRef.current = req.nonce;
+        void api
+          .listDocuments(null)
+          .then((list) => {
+            const found = list.find((item) => item.id === req.docId);
+            if (found) openReader(found, req.page ?? undefined, "select");
+          })
+          .catch(() => {
+            // 文档已被删除或加载失败：保持书架不动。
+          });
+      }
+      return;
+    }
     handledReaderNonceRef.current = req.nonce;
+    if (req.tool === "select") {
+      // APK 原生手写页左侧「划词」：直接进 WebView 阅读器的划词模式（不跳回原生手写）。
+      openReader(doc, req.page ?? undefined, "select");
+      return;
+    }
     void handleOpenDoc(doc, req.page ?? undefined);
   }, [readerRequest, documents]);
   const [formOpen, setFormOpen] = useState(false);
@@ -256,11 +281,24 @@ export function DocumentPanel({
   const [excerptItems, setExcerptItems] = useState<ExcerptItem[]>([]);
   const [excerptLoading, setExcerptLoading] = useState(false);
   const [excerptDeletingId, setExcerptDeletingId] = useState<string | null>(null);
-  const [flashcardExcerpt, setFlashcardExcerpt] = useState<ExcerptItem | null>(null);
+  const [flashcardExcerpt, setFlashcardExcerpt] = useState<{
+    excerpt: ExcerptItem;
+    doc: DocumentItem;
+  } | null>(null);
   const [excerptTab, setExcerptTab] = useState<"excerpts" | "ink">("excerpts");
   const [inkPages, setInkPages] = useState<HandwritingPageEntry[]>([]);
   const [inkPagesLoading, setInkPagesLoading] = useState(false);
   const [inkPagesDocId, setInkPagesDocId] = useState<string | null>(null);
+
+  // Dedicated Excerpts page ("书架 | 摘录汇总")
+  const [docView, setDocView] = useState<"shelf" | "excerpts">("shelf");
+  const [allExcerpts, setAllExcerpts] = useState<
+    Array<{ excerpt: ExcerptItem; doc: DocumentItem }>
+  >([]);
+  const [allExcerptsLoading, setAllExcerptsLoading] = useState(false);
+  const [excerptSearch, setExcerptSearch] = useState("");
+  const [excerptFilterDocId, setExcerptFilterDocId] = useState<string>("all");
+  const [excerptFilterType, setExcerptFilterType] = useState<"all" | "text" | "image_crop">("all");
 
   const handleDeleteExcerptItem = async (id: string) => {
     if (excerptDeletingId) return;
@@ -269,9 +307,37 @@ export function DocumentPanel({
     setExcerptDeletingId(null);
     if (ok) {
       setExcerptItems((prev) => prev.filter((item) => item.id !== id));
+      setAllExcerpts((prev) => prev.filter((item) => item.excerpt.id !== id));
       setExcerptConfirmId(null);
     }
   };
+
+  useEffect(() => {
+    if (docView !== "excerpts") return;
+    let cancelled = false;
+    setAllExcerptsLoading(true);
+    Promise.all(
+      documents.map((doc) =>
+        onLoadExcerpts(doc.id)
+          .then((list) => list.map((excerpt) => ({ excerpt, doc })))
+          .catch(() => [] as Array<{ excerpt: ExcerptItem; doc: DocumentItem }>),
+      ),
+    )
+      .then((groups) => {
+        if (cancelled) return;
+        const flat = groups
+          .flat()
+          .filter((entry) => !isLegacyHarnessCaptureText(entry.excerpt.contentText))
+          .sort((a, b) => b.excerpt.updatedAt.localeCompare(a.excerpt.updatedAt));
+        setAllExcerpts(flat);
+      })
+      .finally(() => {
+        if (!cancelled) setAllExcerptsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [docView, documents, onLoadExcerpts]);
 
   // v1.1.1: clicking the same delete button twice within 2 s deletes directly.
   const {
@@ -527,6 +593,10 @@ export function DocumentPanel({
         setActiveReaderDoc(null);
         return true;
       }
+      if (docView === "excerpts") {
+        setDocView("shelf");
+        return true;
+      }
       return false;
     });
   }, [
@@ -537,6 +607,7 @@ export function DocumentPanel({
     fabOpen,
     confirmingId,
     setConfirmingId,
+    docView,
   ]);
 
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -631,6 +702,7 @@ export function DocumentPanel({
           onDataChanged={onDataChanged}
           onToast={onToast}
           onHarnessChanged={onHarnessChanged}
+          onEnsureVocabCourse={onEnsureVocabCourse}
         />
       </Suspense>
     );
@@ -644,11 +716,16 @@ export function DocumentPanel({
             <BookOpenIcon className="h-4 w-4" />
           </span>
           <div className="min-w-0">
-            <h2 id="documents-heading" className="font-display text-lg font-bold leading-tight text-ink-900">
-              电子书、文档阅读与手写批注
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="documents-heading" className="font-display text-lg font-bold leading-tight text-ink-900">
+                电子书、文档阅读与手写批注
+              </h2>
+              <span className="rounded-full bg-ink-900/[0.06] px-2 py-0.5 text-meta font-semibold text-ink-500">
+                {documents.length} 份
+              </span>
+            </div>
             <p className="mt-0.5 text-xs text-ink-400">
-              支持导入 PDF / EPUB / Markdown / 图片，内置阅读器与手写演算画布（共 {documents.length} 份）
+              支持导入 PDF / EPUB / Markdown / 图片，内置阅读器与手写演算画布
             </p>
           </div>
         </div>
@@ -804,6 +881,252 @@ export function DocumentPanel({
         </form>
       )}
 
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-b border-ink-900/10 pb-2.5">
+        <div
+          role="tablist"
+          aria-label="阅读与摘录视图切换"
+          className="inline-flex items-center rounded-xl border border-ink-900/10 bg-paper-50 p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={docView === "shelf"}
+            data-testid="docs-subtab-shelf"
+            onClick={() => setDocView("shelf")}
+            className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-lg px-3 text-xs font-semibold transition ${
+              docView === "shelf"
+                ? "bg-ink-900 text-paper-50 shadow-sm"
+                : "text-ink-600 hover:text-ink-900"
+            }`}
+          >
+            书架（{documents.length}）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={docView === "excerpts"}
+            data-testid="docs-subtab-excerpts"
+            onClick={() => setDocView("excerpts")}
+            className={`nf-compact-btn inline-flex h-8 items-center justify-center rounded-lg px-3 text-xs font-semibold transition ${
+              docView === "excerpts"
+                ? "bg-ink-900 text-paper-50 shadow-sm"
+                : "text-ink-600 hover:text-ink-900"
+            }`}
+          >
+            摘录汇总{allExcerpts.length > 0 ? `（${allExcerpts.length}）` : ""}
+          </button>
+        </div>
+        {docView === "excerpts" && (
+          <p className="text-meta text-ink-400">
+            点击任意摘录的「原文 P.N」即可直接跳到对应 PDF / 文档页码
+          </p>
+        )}
+      </div>
+
+      {docView === "excerpts" ? (
+        <div className="mt-4 space-y-3" data-testid="excerpts-page">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              value={excerptSearch}
+              onChange={(e) => setExcerptSearch(e.target.value)}
+              placeholder="搜索摘录内容、OCR 识别文字或文档名…"
+              aria-label="搜索摘录"
+              className="field min-w-[200px] flex-1 text-xs"
+            />
+            <select
+              value={excerptFilterDocId}
+              onChange={(e) => setExcerptFilterDocId(e.target.value)}
+              aria-label="按文档筛选摘录"
+              className="field text-xs"
+            >
+              <option value="all">全部文档（{documents.length}）</option>
+              {documents.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.title}
+                </option>
+              ))}
+            </select>
+            <div className="inline-flex items-center rounded-lg border border-ink-900/10 bg-paper-50 p-0.5">
+              {(
+                [
+                  { id: "all", label: "全部" },
+                  { id: "text", label: "文字" },
+                  { id: "image_crop", label: "截图" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setExcerptFilterType(opt.id)}
+                  className={`rounded-md px-2.5 py-1 text-meta font-semibold transition ${
+                    excerptFilterType === opt.id
+                      ? "bg-ink-900 text-paper-50"
+                      : "text-ink-500 hover:text-ink-800"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {allExcerptsLoading ? (
+            <div className="flex items-center justify-center gap-2 rounded-2xl border border-ink-900/10 bg-paper-50/50 py-10 text-xs text-ink-400">
+              <LoaderIcon className="h-4 w-4 animate-spin" />
+              正在汇总各文档摘录…
+            </div>
+          ) : (() => {
+            const q = excerptSearch.trim().toLowerCase();
+            const filtered = allExcerpts.filter(({ excerpt, doc }) => {
+              if (excerptFilterDocId !== "all" && doc.id !== excerptFilterDocId) return false;
+              if (excerptFilterType !== "all" && excerpt.excerptType !== excerptFilterType) return false;
+              if (!q) return true;
+              return (
+                excerpt.contentText.toLowerCase().includes(q) ||
+                doc.title.toLowerCase().includes(q)
+              );
+            });
+            if (filtered.length === 0) {
+              return (
+                <div className="rounded-2xl border border-dashed border-ink-900/[0.16] bg-paper-50/40 px-4 py-10 text-center">
+                  <p className="text-sm font-semibold text-ink-800">
+                    {allExcerpts.length === 0 ? "暂无摘录" : "没有匹配的摘录"}
+                  </p>
+                  <p className="mx-auto mt-1 max-w-md text-body text-ink-400">
+                    {allExcerpts.length === 0
+                      ? "打开任意 PDF 或文档，通过「划词 → 存为摘录」或「截图记笔记」保存的内容都会自动汇总到这里。"
+                      : "可以清空搜索关键词或切换文档筛选条件后再看。"}
+                  </p>
+                </div>
+              );
+            }
+            return (
+              <ul className="space-y-2.5">
+                {filtered.map(({ excerpt: exc, doc }) => (
+                  <li
+                    key={exc.id}
+                    data-testid={`excerpts-page-item-${exc.id}`}
+                    className="rounded-2xl border border-ink-900/10 bg-paper-50/90 p-3.5 text-xs shadow-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid={`excerpt-page-jump-${exc.id}`}
+                          onClick={() => void handleOpenDoc(doc, exc.pageNumber)}
+                          title={`直接跳转到《${doc.title}》第 ${exc.pageNumber} 页`}
+                          className="inline-flex max-w-full items-center gap-1 rounded-lg border border-ocean-500/30 bg-ocean-500/10 px-2 py-1 text-meta font-semibold text-ocean-800 transition hover:bg-ocean-500/20"
+                        >
+                          <BookOpenIcon className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{doc.title}</span>
+                          <span className="shrink-0 font-mono">· 原文 P.{exc.pageNumber}</span>
+                        </button>
+                        <span className="rounded-md bg-ink-900/[0.06] px-1.5 py-0.5 text-meta font-medium text-ink-500">
+                          {exc.excerptType === "image_crop" ? "截图" : "文字"}
+                        </span>
+                        <span className="text-meta text-ink-400">
+                          {formatRelativeTime(exc.updatedAt)}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3">
+                        {onCreateFlashcard &&
+                          (exc.contentText.trim() ||
+                            (exc.excerptType === "image_crop" && exc.imagePath)) && (
+                            <button
+                              type="button"
+                              onClick={() => setFlashcardExcerpt({ excerpt: exc, doc })}
+                              className="font-semibold text-violet-700 hover:underline"
+                            >
+                              生成闪卡
+                            </button>
+                          )}
+                        {(exc.contentText.trim() ||
+                          (exc.excerptType === "image_crop" && exc.imagePath)) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const parts: string[] = [];
+                              if (exc.excerptType === "image_crop" && exc.imagePath) {
+                                const clipName = clipFileNameFromPath(exc.imagePath);
+                                if (clipName) {
+                                  parts.push(
+                                    `![第 ${exc.pageNumber} 页截图](${clipMarkdownSrc(clipName)})`,
+                                  );
+                                }
+                              }
+                              if (exc.contentText.trim()) parts.push(exc.contentText.trim());
+                              void onExcerptToNote(
+                                doc.courseId,
+                                `${doc.title} · P${exc.pageNumber} 摘录`,
+                                parts.join("\n\n"),
+                                doc.id,
+                              );
+                            }}
+                            className="font-semibold text-ocean-600 hover:underline"
+                          >
+                            转为笔记
+                          </button>
+                        )}
+                        {excerptConfirmId === exc.id && (
+                          <span className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={excerptDeletingId === exc.id}
+                              onClick={() => void handleDeleteExcerptItem(exc.id)}
+                              className="font-semibold text-red-600 hover:underline disabled:opacity-50"
+                            >
+                              {excerptDeletingId === exc.id ? "删除中…" : "确认删除"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={excerptDeletingId === exc.id}
+                              onClick={() => setExcerptConfirmId(null)}
+                              className="text-ink-400 hover:text-ink-600 disabled:opacity-50"
+                            >
+                              取消
+                            </button>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          aria-expanded={excerptConfirmId === exc.id}
+                          title={excerptConfirmId === exc.id ? "2 秒内再点一次直接删除" : "删除摘录"}
+                          disabled={excerptDeletingId === exc.id}
+                          onClick={() => requestDeleteExcerpt(exc.id)}
+                          className={`font-semibold disabled:opacity-50 ${
+                            excerptConfirmId === exc.id
+                              ? "text-red-600"
+                              : "text-ink-400 hover:text-red-600"
+                          }`}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+
+                    {exc.excerptType === "image_crop" && exc.imagePath && (
+                      <div className="mt-2.5">
+                        <ClipImage
+                          fileName={clipFileNameFromPath(exc.imagePath)}
+                          alt={`第 ${exc.pageNumber} 页截图`}
+                          className="max-h-56 max-w-full rounded-lg border border-ink-900/10 bg-paper-50 object-contain"
+                        />
+                      </div>
+                    )}
+                    {exc.contentText && (
+                      <p className="mt-2 whitespace-pre-wrap leading-relaxed text-ink-700">
+                        {exc.contentText}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            );
+          })()}
+        </div>
+      ) : (
       <div className="mt-4">
         {loading ? (
           <div className="rounded-2xl border border-ink-900/10 bg-paper-50/50 px-4 py-8 text-center text-xs text-ink-400">
@@ -1007,6 +1330,7 @@ export function DocumentPanel({
           </div>
         )}
       </div>
+      )}
 
       {/* TouchNotes-style bottom-right floating action button (hidden in splitMode so it never floats over notes) */}
       {!splitMode && (
@@ -1044,7 +1368,7 @@ export function DocumentPanel({
           type="button"
           aria-label="新建手写本或导入文档"
           onClick={() => setFabOpen((v) => !v)}
-          className="grid h-14 w-14 place-items-center rounded-full bg-[#f26f4e] text-white shadow-lift transition hover:bg-[#e55f3d] active:scale-95"
+          className="grid h-14 w-14 place-items-center rounded-full bg-ink-900 text-paper-50 shadow-lift transition hover:bg-ink-800 active:scale-95"
         >
           <span
             className={`text-2xl font-light leading-none transition-transform ${
@@ -1062,7 +1386,7 @@ export function DocumentPanel({
           role="dialog"
           aria-modal="true"
           aria-label={`摘录：${excerptDoc.title}`}
-          className="fixed inset-0 z-40 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-4 backdrop-blur-sm"
           onClick={() => {
             setExcerptDoc(null);
             setFlashcardExcerpt(null);
@@ -1143,9 +1467,22 @@ export function DocumentPanel({
                     className="rounded-xl border border-ink-900/10 bg-paper-50 p-3 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-meta text-ink-400">
-                        第 {exc.pageNumber} 页 · {formatRelativeTime(exc.updatedAt)}
-                      </span>
+                      <button
+                        type="button"
+                        data-testid={`excerpt-jump-${exc.id}`}
+                        onClick={() => {
+                          const doc = excerptDoc;
+                          setExcerptDoc(null);
+                          void handleOpenDoc(doc, exc.pageNumber);
+                        }}
+                        title={`跳转到第 ${exc.pageNumber} 页`}
+                        className="inline-flex items-center gap-1 rounded-md border border-ocean-500/30 bg-ocean-500/10 px-2 py-0.5 font-mono text-meta font-semibold text-ocean-800 transition hover:bg-ocean-500/20"
+                      >
+                        <span>原文 P.{exc.pageNumber}</span>
+                        <span className="font-sans font-normal text-ocean-600">
+                          · {formatRelativeTime(exc.updatedAt)}
+                        </span>
+                      </button>
                       <div className="flex shrink-0 items-center gap-3">
                       {onCreateFlashcard &&
                         (exc.contentText.trim() ||
@@ -1153,7 +1490,7 @@ export function DocumentPanel({
                           <button
                             type="button"
                             data-testid={`excerpt-to-flashcard-${exc.id}`}
-                            onClick={() => setFlashcardExcerpt(exc)}
+                            onClick={() => setFlashcardExcerpt({ excerpt: exc, doc: excerptDoc })}
                             className="font-semibold text-violet-700 hover:underline"
                           >
                             生成闪卡
@@ -1276,21 +1613,21 @@ export function DocumentPanel({
         </div>
       )}
 
-      {flashcardExcerpt && excerptDoc && onCreateFlashcard && (() => {
-        const exc = flashcardExcerpt;
+      {flashcardExcerpt && onCreateFlashcard && (() => {
+        const { excerpt: exc, doc } = flashcardExcerpt;
         const draft = draftFlashcardFromExcerpt({
-          title: excerptDoc.title,
+          title: doc.title,
           pageNumber: exc.pageNumber,
           contentText: exc.contentText,
         });
         return (
           <FlashcardDraftModal
-            sourceLabel={`摘录 · ${excerptDoc.title} · 第 ${exc.pageNumber} 页`}
+            sourceLabel={`摘录 · ${doc.title} · 第 ${exc.pageNumber} 页`}
             initialFront={draft.frontMd}
             initialBack={draft.backMd}
             onSave={(frontMd, backMd) =>
               onCreateFlashcard({
-                courseId: excerptDoc.courseId,
+                courseId: doc.courseId,
                 excerptId: exc.id,
                 frontMd,
                 backMd,
@@ -1307,7 +1644,7 @@ export function DocumentPanel({
           role="dialog"
           aria-modal="true"
           aria-label="新建手写本"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-4 backdrop-blur-sm"
           onClick={() => {
             if (!creatingScratch) setScratchOpen(false);
           }}

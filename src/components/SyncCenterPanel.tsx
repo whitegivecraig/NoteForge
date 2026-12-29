@@ -304,7 +304,7 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
   const needsIndexRebuild = Boolean(integrity && !integrity.ftsOk);
 
   return (
-    <section className="card mt-3 p-4 sm:p-5" aria-labelledby="sync-center-heading">
+    <section className="card p-4 sm:p-5" aria-labelledby="sync-center-heading">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-ocean-500/10 text-ocean-700">

@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react";
 import type { ReviewDayStat } from "../lib/api";
 import type { StudyStats } from "../lib/studyStats";
+import type { NextClassInfo } from "../lib/timetable";
 import { MAX_DAILY_GOAL, MIN_DAILY_GOAL } from "../lib/studyStats";
-import { ClockIcon, PlayIcon } from "./Icons";
+import { CalendarIcon, ClockIcon, PlayIcon } from "./Icons";
 
 interface TodayBarProps {
   stats: StudyStats;
@@ -15,6 +16,9 @@ interface TodayBarProps {
   onChangeDailyGoal: (goal: number) => void;
   /** Per-day review totals for the "近 4 周" heatmap; null hides the strip. */
   reviewStats?: ReviewDayStat[] | null;
+  nextClass?: NextClassInfo | null;
+  onJumpToClass?: (courseId: string | null, courseName: string) => void;
+  onOpenTimetable?: () => void;
 }
 
 const HEAT_DAYS = 28;
@@ -81,6 +85,9 @@ export function TodayBar({
   onOpenFlashcards,
   onChangeDailyGoal,
   reviewStats = null,
+  nextClass = null,
+  onJumpToClass,
+  onOpenTimetable,
 }: TodayBarProps) {
   const [goalDraft, setGoalDraft] = useState<string | null>(null);
   const heat = useMemo(
@@ -202,6 +209,41 @@ export function TodayBar({
           </button>
         )}
       </div>
+
+      {nextClass && (
+        <div
+          data-testid="today-next-class"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-900/[0.06] bg-ocean-500/[0.05] px-3.5 py-2 text-xs sm:px-4"
+        >
+          <button
+            type="button"
+            onClick={() => onJumpToClass?.(nextClass.slot.courseId, nextClass.slot.courseName)}
+            className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-left text-ink-700 hover:text-ocean-800"
+          >
+            <span className="inline-flex items-center gap-1 rounded-md bg-ocean-500/15 px-1.5 py-0.5 text-meta font-semibold text-ocean-800">
+              <CalendarIcon className="h-3 w-3" />
+              {nextClass.status === "ongoing" ? "正在上课" : "今日下节课"}
+            </span>
+            <strong className="font-semibold text-ink-900">{nextClass.slot.courseName}</strong>
+            <span className="font-mono text-meta text-ink-500">
+              {nextClass.startTime}-{nextClass.endTime}
+            </span>
+            {nextClass.slot.location && (
+              <span className="text-meta text-ink-500">@{nextClass.slot.location}</span>
+            )}
+            <span className="text-meta font-semibold text-ocean-700">直达课程 ↗</span>
+          </button>
+          {onOpenTimetable && (
+            <button
+              type="button"
+              onClick={onOpenTimetable}
+              className="shrink-0 text-meta font-semibold text-ink-500 hover:text-ink-800"
+            >
+              查看周课表
+            </button>
+          )}
+        </div>
+      )}
 
       {showPlan && (
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-ink-900/[0.06] px-3.5 py-2.5 sm:px-4">

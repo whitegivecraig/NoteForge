@@ -1342,7 +1342,7 @@ export function AiPanel({
                     onClick={() => setTeachingMode(m.id)}
                     className={`rounded-md px-2 py-0.5 text-meta font-medium transition ${
                       active
-                        ? "bg-violet-600 text-white shadow-sm"
+                        ? "bg-ink-900 text-paper-50 shadow-sm"
                         : "text-ink-600 hover:text-ink-900"
                     }`}
                   >
@@ -1697,7 +1697,7 @@ export function AiPanel({
             aria-modal="true"
             aria-labelledby="ai-flashcard-draft-title"
             data-testid="ai-flashcard-dialog"
-            className="w-full max-w-xl rounded-2xl border border-ink-900/10 bg-paper-50 p-4 shadow-card sm:p-5"
+            className="w-full max-w-xl rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift sm:p-5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">

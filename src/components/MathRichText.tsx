@@ -182,7 +182,10 @@ export function RichText({
             <button
               key={key}
               type="button"
-              onClick={() => onWikilinkClick(target)}
+              onClick={(event) => {
+                event.stopPropagation();
+                onWikilinkClick(target);
+              }}
               title={hint}
               className="mx-0.5 inline-flex items-center rounded-md border border-ocean-500/25 bg-ocean-500/10 px-1.5 py-0.5 text-[0.85em] font-medium text-ocean-700 transition hover:bg-ocean-500/20"
             >

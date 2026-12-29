@@ -2,31 +2,48 @@
 
 适用：每个版本（补丁 / 次版本）发布前逐项确认。
 
-## 0. 一键发版（GitHub Actions Release 流水线）
+## 0. 一键发版（Windows / Android 独立双轨流水线）
 
-`.github/workflows/release.yml` 会在推送 `v*` tag 或手动触发（Actions → Release → Run workflow）时自动完成：校验 tag 与 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 版本一致 → 跑 `npm run qa`、`npm run check:licenses`、`cargo test --locked` → 构建 Windows MSI / NSIS（附 `noteforge-mcp.exe`）并生成 `SHA256SUMS.txt` → 创建 GitHub Release（`generate_release_notes: true`，最新 Release 供 A2 应用内更新识别 tag 与资产）。
+Windows 安装包与 Android APK 共享同一仓库 `main` 主干，但**版本号、发版 tag、GitHub Actions 流水线与应用内更新轨道已完全拆分**，两边可以按各自节奏独立发版，互不阻塞、互不误报更新：
+
+- **Windows（EXE / MSI）**：`.github/workflows/release-windows.yml`，监听 `v*` / `win-v*`（`make_latest: true` 兼容旧版桌面端）。
+- **Android（APK）**：`.github/workflows/release-android.yml`，监听 `android-v*`（`make_latest: false`，不抢桌面端 `/releases/latest`）。
+- **应用内更新**：`src-tauri/src/updater.rs` 拉取 `/releases?per_page=30` 并按平台过滤（Windows 只看 `v*` / `win-v*` + `.msi/.exe`；Android 只看 `android-v*` + `.apk`，过渡期兼认带 `.apk` 的旧 `v*`）。
+
+### 仅发 Windows 新版
 
 ```bash
-# 1. 同步各处版本号（package.json / Cargo.toml / tauri.conf.json / package-lock.json / Android tauri.properties）
-npm run version:set -- x.y.z
+# 1. 仅更新 Windows 版本号（package.json / Cargo.toml / tauri.conf.json / package-lock.json）
+npm run version:windows -- x.y.z
 
-# 2. 更新 CHANGELOG.md（顶部补本版条目）与 docs/roadmap.md（状态与勾选）
-#    建议顺手运行 cargo check 刷新 src-tauri/Cargo.lock，并跑一遍 npm run qa / cargo test --offline
+# 2. 刷新 Cargo.lock 并在 CHANGELOG.md 补充条目
+cargo check --manifest-path src-tauri/Cargo.toml
+git commit -am "release(windows): vx.y.z"
 
-# 3. 提交版本号与文档
-git commit -am "release: vx.y.z"
-
-# 4. 打 tag 并推送（tag 推送即触发 Release 流水线）
+# 3. 推送 Windows tag（触发 release-windows.yml）
 git tag vx.y.z
 git push && git push --tags
 ```
 
-- 若 tag 与三处版本号不一致，流水线会在 `prepare` job 直接失败并提示先运行 `npm run version:set -- x.y.z`。
-- 手动触发时可留空 tag（默认取 `package.json` 当前版本），也可勾选 `allow_android_debug` 构建 debug APK。
-- **可选 Android APK**：配置仓库 secrets `ANDROID_KEY_BASE64` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` 时自动构建签名 release APK 并上传；未配置时可设置仓库变量 `ALLOW_ANDROID_DEBUG=true`（或手动触发勾选 `allow_android_debug`）构建 debug APK；两者都没有则该 job 清晰跳过、在 job summary 说明，不影响 Windows 安装包与 Release 发布。
+### 仅发 Android 新版
+
+```bash
+# 1. 仅更新 Android 版本号（src-tauri/tauri.android.conf.json 及本地 tauri.properties）
+npm run version:android -- x.y.z
+
+# 2. 在 CHANGELOG.md 补充条目并提交
+git commit -am "release(android): android-vx.y.z"
+
+# 3. 推送 Android tag（触发 release-android.yml）
+git tag android-vx.y.z
+git push && git push --tags
+```
+
+> 若两边同期升到同一版本号，也可运行 `npm run version:set -- x.y.z` 一次性同步两端的版本文件，再按需推送 `vx.y.z` 与 `android-vx.y.z`。
+> Android 发版需在仓库 Settings → Secrets and variables → Actions 配置签名 secrets（`ANDROID_KEY_BASE64` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`），或配置仓库变量 `ALLOW_ANDROID_DEBUG=true` / 手动触发时勾选 `allow_android_debug` 构建 debug APK。
 
 ## 1. 版本号与记录
-- [ ] 用 `npm run version:set -- x.y.z` 同步 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`（存在 Android 工程时同时同步 `src-tauri/gen/android/app/tauri.properties` 的 versionName / versionCode）
+- [ ] Windows 发版用 `npm run version:windows -- x.y.z`；Android 发版用 `npm run version:android -- x.y.z`（双端同步用 `npm run version:set -- x.y.z`）
 - [ ] 运行 `cargo check` 更新 `src-tauri/Cargo.lock` 中的包版本
 - [ ] 在 `CHANGELOG.md` 顶部补充本版本条目
 - [ ] 更新 `docs/roadmap.md` 中对应版本的状态与勾选

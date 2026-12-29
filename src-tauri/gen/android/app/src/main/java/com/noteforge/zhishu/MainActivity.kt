@@ -1,15 +1,21 @@
 package com.noteforge.zhishu
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.print.PrintAttributes
+import android.print.PrintManager
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -19,6 +25,9 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -30,6 +39,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -37,10 +47,24 @@ class MainActivity : TauriActivity() {
   private var bridgeWebView: WebView? = null
   private val syncBusy = AtomicBoolean(false)
   private val discoverBusy = AtomicBoolean(false)
+  private var ttsEngine: TextToSpeech? = null
+  @Volatile private var ttsReady = false
+  @Volatile private var pendingTts: Triple<String, String, Float>? = null
+  private val ocrRecognizer by lazy {
+    TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+  }
 
   inner class NativeBridge {
     @JavascriptInterface
     fun isAvailable(): Boolean = true
+
+    /** Sync Android system status/navigation bars with the WebView light/dark theme. */
+    @JavascriptInterface
+    fun setSystemTheme(isDark: Boolean) {
+      runOnUiThread {
+        applySystemBarTheme(isDark)
+      }
+    }
 
     /**
      * v1.1.5 应用内更新：用系统默认浏览器打开 Release 页面或安装包下载链接。
@@ -732,6 +756,213 @@ class MainActivity : TauriActivity() {
         }
       }
     }
+
+    /** Offline on-device Chinese + English OCR via bundled ML Kit model. */
+    @JavascriptInterface
+    fun isOcrAvailable(): Boolean = true
+
+    @JavascriptInterface
+    fun ocrImageBase64(requestId: String, pngBase64: String) {
+      Thread {
+        try {
+          val clean = pngBase64.substringAfter("base64,", pngBase64).trim()
+          val bytes = Base64.decode(clean, Base64.DEFAULT)
+          val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            ?: throw IllegalArgumentException("无法解码图片数据")
+          runMlKitOcr(requestId, bmp)
+        } catch (err: Exception) {
+          notifyJsOcrResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "OCR 识别失败")
+            },
+          )
+        }
+      }.start()
+    }
+
+    @JavascriptInterface
+    fun ocrImageFile(requestId: String, filePath: String) {
+      Thread {
+        try {
+          val file = File(filePath)
+          if (!file.isFile) throw IllegalArgumentException("找不到截图文件：$filePath")
+          val bmp = BitmapFactory.decodeFile(file.absolutePath)
+            ?: throw IllegalArgumentException("无法读取图片：$filePath")
+          runMlKitOcr(requestId, bmp)
+        } catch (err: Exception) {
+          notifyJsOcrResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "OCR 识别失败")
+            },
+          )
+        }
+      }.start()
+    }
+
+    /** Native Android PrintManager integration (handles Print / Save as PDF). */
+    @JavascriptInterface
+    fun printCurrentPage(jobName: String): Boolean {
+      val webView = bridgeWebView ?: return false
+      val cleanName = jobName.trim().ifBlank { "NoteForge-导出" }
+      runOnUiThread {
+        try {
+          val printManager = getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return@runOnUiThread
+          val adapter = webView.createPrintDocumentAdapter(cleanName)
+          printManager.print(cleanName, adapter, PrintAttributes.Builder().build())
+        } catch (_: Exception) {
+        }
+      }
+      return true
+    }
+
+    /** Native SAF file save for Blob exports (Obsidian ZIP, Anki CSV, Markdown, JSON). */
+    @JavascriptInterface
+    fun saveExportFile(requestId: String, filename: String, mimeType: String, base64Data: String) {
+      runOnUiThread {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type = mimeType.ifBlank { "application/octet-stream" }
+          putExtra(Intent.EXTRA_TITLE, filename.ifBlank { "noteforge-export.bin" })
+        }
+        launchActivityForResult(intent) { result ->
+          if (result?.resultCode != Activity.RESULT_OK) {
+            notifyJsFileSaved(
+              requestId,
+              JSONObject().apply {
+                put("ok", false)
+                put("cancelled", true)
+              },
+            )
+            return@launchActivityForResult
+          }
+          val uri = result.data?.data
+          if (uri == null) {
+            notifyJsFileSaved(
+              requestId,
+              JSONObject().apply {
+                put("ok", false)
+                put("error", "未获取到目标保存路径")
+              },
+            )
+            return@launchActivityForResult
+          }
+          Thread {
+            try {
+              val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+              contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(bytes)
+                out.flush()
+              } ?: throw IllegalStateException("无法打开目标文件写入流")
+              notifyJsFileSaved(
+                requestId,
+                JSONObject().apply {
+                  put("ok", true)
+                  put("filename", queryDisplayName(uri))
+                },
+              )
+            } catch (err: Exception) {
+              notifyJsFileSaved(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("error", err.message ?: "保存文件失败")
+                },
+              )
+            }
+          }.start()
+        }
+      }
+    }
+
+    /** Native SAF directory tree picker for recursive Markdown folder import. */
+    @JavascriptInterface
+    fun pickMarkdownFolder(requestId: String) {
+      runOnUiThread {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        launchActivityForResult(intent) { result ->
+          if (result?.resultCode != Activity.RESULT_OK) {
+            notifyJsFolderPicked(
+              requestId,
+              JSONObject().apply {
+                put("ok", false)
+                put("cancelled", true)
+              },
+            )
+            return@launchActivityForResult
+          }
+          val treeUri = result.data?.data
+          if (treeUri == null) {
+            notifyJsFolderPicked(
+              requestId,
+              JSONObject().apply {
+                put("ok", false)
+                put("error", "未选择文件夹")
+              },
+            )
+            return@launchActivityForResult
+          }
+          Thread {
+            try {
+              val filesArr = JSONArray()
+              val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+              collectMarkdownTree(treeUri, rootDocId, "", filesArr, maxFiles = 400)
+              notifyJsFolderPicked(
+                requestId,
+                JSONObject().apply {
+                  put("ok", true)
+                  put("files", filesArr)
+                },
+              )
+            } catch (err: Exception) {
+              notifyJsFolderPicked(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("error", err.message ?: "读取文件夹失败")
+                },
+              )
+            }
+          }.start()
+        }
+      }
+    }
+
+    /** Offline native Android TextToSpeech bridge (replaces missing WebView speechSynthesis). */
+    @JavascriptInterface
+    fun isTtsAvailable(): Boolean = true
+
+    @JavascriptInterface
+    fun isTtsSpeaking(): Boolean =
+      pendingTts != null || try {
+        ttsEngine?.isSpeaking == true
+      } catch (_: Exception) {
+        false
+      }
+
+    @JavascriptInterface
+    fun speakText(text: String, lang: String, rate: Float): Boolean {
+      val clean = text.trim()
+      if (clean.isEmpty()) return false
+      runOnUiThread {
+        ensureTtsAndSpeak(clean, lang, rate)
+      }
+      return true
+    }
+
+    @JavascriptInterface
+    fun stopTts() {
+      runOnUiThread {
+        pendingTts = null
+        try {
+          ttsEngine?.stop()
+        } catch (_: Exception) {
+        }
+      }
+    }
   }
 
   private fun queryDisplayName(uri: Uri): String {
@@ -812,6 +1043,264 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /**
+   * 发布包 R8 瘦身后的真机自检入口：
+   * `adb shell am start -n com.noteforge.zhishu/.MainActivity --ez noteforge_ocr_selftest true`
+   * 直接走 ML Kit 中文识别器识别一张内置中文位图，并通过 logcat 输出
+   * `NoteForgeOcrSelfTest` 标记，便于构建脚本验证无 ClassNotFoundException /
+   * UnsatisfiedLinkError。正常启动不带该 extra，不会执行。
+   */
+  private fun maybeRunOcrSelfTest() {
+    if (intent?.getBooleanExtra("noteforge_ocr_selftest", false) != true) return
+    val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    Thread {
+      var bmp: Bitmap? = null
+      try {
+        val width = 720
+        val height = 180
+        val created = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bmp = created
+        val canvas = Canvas(created)
+        canvas.drawColor(Color.WHITE)
+        val paint = android.graphics.Paint().apply {
+          color = Color.BLACK
+          textSize = 72f
+          isAntiAlias = true
+          typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+        canvas.drawText("中文识别测试 123", 24f, 120f, paint)
+        recognizer.process(InputImage.fromBitmap(created, 0))
+          .addOnSuccessListener { visionText ->
+            val text = visionText.text.trim().replace("\n", " ")
+            android.util.Log.i("NoteForgeOcrSelfTest", "ok=true text=$text")
+            try { recognizer.close() } catch (_: Exception) {}
+            if (!created.isRecycled) created.recycle()
+          }
+          .addOnFailureListener { err ->
+            android.util.Log.e(
+              "NoteForgeOcrSelfTest",
+              "ok=false error=${err.javaClass.name}: ${err.message}",
+            )
+            try { recognizer.close() } catch (_: Exception) {}
+            if (!created.isRecycled) created.recycle()
+          }
+      } catch (t: Throwable) {
+        android.util.Log.e(
+          "NoteForgeOcrSelfTest",
+          "ok=false error=${t.javaClass.name}: ${t.message}",
+        )
+        try { recognizer.close() } catch (_: Exception) {}
+        if (bmp != null && !bmp.isRecycled) bmp.recycle()
+      }
+    }.start()
+  }
+
+  private fun runMlKitOcr(requestId: String, bmp: Bitmap) {
+    val imgW = bmp.width
+    val imgH = bmp.height
+    val inputImage = InputImage.fromBitmap(bmp, 0)
+    ocrRecognizer.process(inputImage)
+      .addOnSuccessListener { visionText ->
+        try {
+          val linesArr = JSONArray()
+          val allLines = ArrayList<String>()
+          for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+              val lineText = line.text.trim()
+              if (lineText.isEmpty()) continue
+              allLines.add(lineText)
+              val wordsArr = JSONArray()
+              for (elem in line.elements) {
+                val box = elem.boundingBox ?: continue
+                val et = elem.text.trim()
+                if (et.isEmpty()) continue
+                wordsArr.put(
+                  JSONObject().apply {
+                    put("text", et)
+                    put("x", box.left.toDouble())
+                    put("y", box.top.toDouble())
+                    put("w", box.width().coerceAtLeast(1).toDouble())
+                    put("h", box.height().coerceAtLeast(1).toDouble())
+                  },
+                )
+              }
+              if (wordsArr.length() == 0) {
+                val box = line.boundingBox
+                if (box != null) {
+                  wordsArr.put(
+                    JSONObject().apply {
+                      put("text", lineText)
+                      put("x", box.left.toDouble())
+                      put("y", box.top.toDouble())
+                      put("w", box.width().coerceAtLeast(1).toDouble())
+                      put("h", box.height().coerceAtLeast(1).toDouble())
+                    },
+                  )
+                }
+              }
+              if (wordsArr.length() > 0) {
+                linesArr.put(
+                  JSONObject().apply {
+                    put("text", lineText)
+                    put("words", wordsArr)
+                  },
+                )
+              }
+            }
+          }
+          notifyJsOcrResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", true)
+              put("width", imgW)
+              put("height", imgH)
+              put("text", allLines.joinToString("\n"))
+              put("lines", linesArr)
+            },
+          )
+        } finally {
+          if (!bmp.isRecycled) bmp.recycle()
+        }
+      }
+      .addOnFailureListener { err ->
+        if (!bmp.isRecycled) bmp.recycle()
+        notifyJsOcrResult(
+          requestId,
+          JSONObject().apply {
+            put("ok", false)
+            put("error", err.message ?: "Android 离线 OCR 识别失败")
+          },
+        )
+      }
+  }
+
+  private fun collectMarkdownTree(
+    treeUri: Uri,
+    parentDocId: String,
+    prefix: String,
+    out: JSONArray,
+    maxFiles: Int,
+  ) {
+    if (out.length() >= maxFiles) return
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+    val projection = arrayOf(
+      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+      DocumentsContract.Document.COLUMN_MIME_TYPE,
+      DocumentsContract.Document.COLUMN_SIZE,
+    )
+    contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+      val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+      val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+      val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+      val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+      while (cursor.moveToNext() && out.length() < maxFiles) {
+        val childId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+        val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: continue
+        val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null) ?: ""
+        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+        val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+          if (!name.startsWith(".")) {
+            collectMarkdownTree(treeUri, childId, relPath, out, maxFiles)
+          }
+          continue
+        }
+        val lower = name.lowercase(Locale.ROOT)
+        if (!lower.endsWith(".md") && !lower.endsWith(".markdown")) continue
+        if (size > 2L * 1024L * 1024L) continue
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+        try {
+          val text = contentResolver.openInputStream(docUri)?.use { input ->
+            input.bufferedReader(Charsets.UTF_8).readText()
+          } ?: continue
+          out.put(
+            JSONObject().apply {
+              put("name", relPath)
+              put("content", text)
+            },
+          )
+        } catch (_: Exception) {
+        }
+      }
+    }
+  }
+
+  private fun ensureTtsAndSpeak(text: String, lang: String, rate: Float) {
+    if (ttsEngine == null) {
+      pendingTts = Triple(text, lang, rate)
+      ttsEngine = TextToSpeech(this) { status ->
+        if (status == TextToSpeech.SUCCESS) {
+          ttsReady = true
+          val queued = pendingTts
+          pendingTts = null
+          if (queued != null) {
+            runOnUiThread { speakWithReadyTts(queued.first, queued.second, queued.third) }
+          }
+        }
+      }
+      return
+    }
+    if (!ttsReady) {
+      pendingTts = Triple(text, lang, rate)
+      return
+    }
+    speakWithReadyTts(text, lang, rate)
+  }
+
+  private fun speakWithReadyTts(text: String, lang: String, rate: Float) {
+    val engine = ttsEngine ?: return
+    try {
+      val locale = when {
+        lang.startsWith("zh", ignoreCase = true) -> Locale.SIMPLIFIED_CHINESE
+        lang.startsWith("en-GB", ignoreCase = true) -> Locale.UK
+        lang.startsWith("en", ignoreCase = true) -> Locale.US
+        lang.startsWith("ja", ignoreCase = true) -> Locale.JAPAN
+        else -> Locale.forLanguageTag(lang.ifBlank { "en-US" })
+      }
+      val res = engine.setLanguage(locale)
+      if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+        engine.language = Locale.US
+      }
+      engine.setSpeechRate(rate.coerceIn(0.5f, 2.0f))
+      engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "nf-${System.currentTimeMillis()}")
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun notifyJsOcrResult(requestId: String, payload: JSONObject) {
+    val qId = JSONObject.quote(requestId)
+    val qPayload = JSONObject.quote(payload.toString())
+    runOnUiThread {
+      bridgeWebView?.evaluateJavascript(
+        "window.__onNativeOcrResult && window.__onNativeOcrResult($qId, $qPayload);",
+        null,
+      )
+    }
+  }
+
+  private fun notifyJsFileSaved(requestId: String, payload: JSONObject) {
+    val qId = JSONObject.quote(requestId)
+    val qPayload = JSONObject.quote(payload.toString())
+    runOnUiThread {
+      bridgeWebView?.evaluateJavascript(
+        "window.__onNativeFileSaved && window.__onNativeFileSaved($qId, $qPayload);",
+        null,
+      )
+    }
+  }
+
+  private fun notifyJsFolderPicked(requestId: String, payload: JSONObject) {
+    val qId = JSONObject.quote(requestId)
+    val qPayload = JSONObject.quote(payload.toString())
+    runOnUiThread {
+      bridgeWebView?.evaluateJavascript(
+        "window.__onNativeFolderPicked && window.__onNativeFolderPicked($qId, $qPayload);",
+        null,
+      )
+    }
+  }
+
   private fun notifyJsDiscovered(payload: JSONObject) {
     val quoted = JSONObject.quote(payload.toString())
     runOnUiThread {
@@ -850,6 +1339,18 @@ class MainActivity : TauriActivity() {
           null,
         )
       }
+      // v1.2.0 划词：原生手写页左侧「划词」按钮写下的请求 → 交给前端以划词模式打开 WebView 阅读器。
+      // 页面还没注册处理器（如进程被回收后冷启）时先暂存在 window.__pendingNativeOpenSelect。
+      val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      val selectReaderRaw = inkPrefs.getString(NativeInkActivity.KEY_PENDING_SELECT_READER, null)
+      if (!selectReaderRaw.isNullOrBlank()) {
+        inkPrefs.edit().remove(NativeInkActivity.KEY_PENDING_SELECT_READER).apply()
+        val quotedSelect = JSONObject.quote(selectReaderRaw)
+        bridgeWebView?.evaluateJavascript(
+          "(function(r){ if (window.__noteforgeNativeOpenSelect) { window.__noteforgeNativeOpenSelect(r); } else { window.__pendingNativeOpenSelect = r; } })($quotedSelect);",
+          null,
+        )
+      }
     }, 350)
   }
 
@@ -880,6 +1381,15 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun applySystemBarTheme(isDark: Boolean) {
+    val bgColor = if (isDark) Color.parseColor("#141C2B") else Color.parseColor("#F4F0E8")
+    enableEdgeToEdge(
+      statusBarStyle = if (isDark) SystemBarStyle.dark(bgColor) else SystemBarStyle.light(bgColor, bgColor),
+      navigationBarStyle = if (isDark) SystemBarStyle.dark(bgColor) else SystemBarStyle.light(bgColor, bgColor),
+    )
+    findViewById<View>(android.R.id.content)?.setBackgroundColor(bgColor)
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     migrateLegacyAssetDirs()
     val paperColor = Color.parseColor("#F4F0E8")
@@ -888,6 +1398,7 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.light(paperColor, paperColor),
     )
     super.onCreate(savedInstanceState)
+    maybeRunOcrSelfTest()
 
     val content = findViewById<View>(android.R.id.content)
     content.setBackgroundColor(paperColor)
@@ -920,5 +1431,16 @@ class MainActivity : TauriActivity() {
     }
     backCallback.isEnabled = true
     onBackPressedDispatcher.addCallback(this, backCallback)
+  }
+
+  override fun onDestroy() {
+    try {
+      ttsEngine?.stop()
+      ttsEngine?.shutdown()
+    } catch (_: Exception) {
+    }
+    ttsEngine = null
+    ttsReady = false
+    super.onDestroy()
   }
 }

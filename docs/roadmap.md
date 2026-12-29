@@ -39,7 +39,7 @@
 | v1.1.4 | 体验收口（补丁版） | Windows OCR 隐藏 PowerShell 黑窗；PDF 空白页修复（离线 CMap/字体/wasm/ICC + 渲染失败占位与重试 + 当前页 ±2 必渲染）；Android 移除划词入口/切换、直接手写并带笔型/颜色/粗细/橡皮擦；顶栏与阅读器右上角按钮统一并修复粗指针下不居中；返回键逐层；摘录/书签面板内置「手写页」Tab；区分截图记笔记与 Harness 任务截图（不写入摘录） | 0.5 天 | 自动化完成（`npm run qa` pure 55/55 + smoke 65/65、`cargo test --offline` 通过）；待真机复核 |
 | v1.1.5 | 应用内更新（补丁版） | 设置 → 诊断新增「检查更新」：后端请求 GitHub Releases（User-Agent + 超时）、严格 SemVer 比较与平台资产匹配、系统浏览器打开下载链接、可忽略版本；不新增 TopBar 主 Tab、不影响离线启动 | 0.5 天 | 自动化完成（`npm run qa` pure 50 + smoke 63、`cargo test --offline` 56 单测 + 52 集成通过） |
 | v1.1.6 | CI 自动校验与 Release 发版流水线（补丁版） | 保留并加固 `ci.yml`（`frontend-qa` 补 Rust 工具链确保 Cargo 许可证审计不被跳过）；新增 `release.yml`：tag 版本一致性校验 → `npm run qa` / `check:licenses` / `cargo test --locked` → Windows MSI/NSIS + `noteforge-mcp.exe` + `SHA256SUMS.txt` → 可选 Android APK → 自动创建 GitHub Release；补齐一键发版步骤 | 0.5 天 | 自动化完成（`npm run qa` pure 55 + smoke 65 通过、`cargo test --offline` 56 单测 + 52 集成通过）；待推送 tag 验证远端 Release 流水线 |
-| v1.2 | 背单词与语音复习 | 复用 FSRS 扩展「单词本」模式（独立目标与队列）、PDF 划词查词一键入生词本、离线 TTS 朗读（SG-12）、拼写默写与开源词库导入 | 待排期 | 未开始 |
+| v1.2 | 背单词与语音复习 | 复用 FSRS 扩展「单词本」模式（独立每日词量目标与队列）、PDF 划词查词一键入生词本、离线 TTS 朗读（SG-12）、拼写默写与开源词库导入 | 1–2 周 | 进行中（单词本双轨 + 开源词表导入已落地并通过全量校验；划词生词本 / 离线朗读 / 练习模式 UI 收口中） |
 | v1.3 | 学期与课表中枢 | 课表导入（`.ics` / WakeUp·CSV / AI 截图识图）、周课表网格视图、首页「今日下节课」直达课程与教材、导入自动建课与导出 `.ics` | 待排期 | 未开始 |
 | v1.4 | 数据安全与外延采集 | E2EE 端到端加密 / WebDAV 加密目录、应用锁、浏览器剪藏扩展、只读分享与协同预研 | 待排期 | 未开始 |
 
@@ -341,12 +341,19 @@
 - [x] **版本号**：`npm run version:set -- 1.1.6` 同步 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` / `package-lock.json` / Android `tauri.properties`（versionName 1.1.6 / versionCode 11006），`src-tauri/Cargo.lock` 同步为 1.1.6。
 - [x] 校验：`node scripts/check-release-tag.mjs v1.1.6` 通过；`npm run qa`（pure 55/55 + smoke 65/65）、`cargo test --manifest-path src-tauri/Cargo.toml --offline`（56 单测 + 52 集成 + 1 ignored）通过。
 
-## v1.2 背单词与语音复习（次版本）
+## v1.2 背单词与语音复习（次版本，第一批 2026-12-29 落地）
 
-- [ ] **单词本模式**：在「闪卡」工作区内支持「学科闪卡 / 单词本」双轨模式，复用 FSRS 引擎但独立计算每日词量目标与复习队列。
-- [ ] **PDF 划词生词本**：阅读英文文献/真题 PDF 时划词查词并一键加入生词本，自动附带原句语境与 `[[doc:<id>#<page>]]` 回跳链接，可选 AI 补全音标、语境释义与词根词缀。
-- [ ] **离线语音朗读（SG-12）**：接入系统离线 TTS 朗读单词、例句、闪卡与笔记，零云端依赖。
-- [ ] **多练习模式与开放词书导入**：支持速刷、语境例句挖空、拼写默写；支持导入开源 JSON/CSV/Anki 词库（不内置版权词库）。
+- [x] **单词本模式**：在「闪卡」工作区内支持「学科闪卡 / 单词本」双轨模式（`FlashcardPanel` 内 `noteforge:flashcard-track` 记住上次轨道；刷新按钮、沉浸复习队列、快捷键与空态都按当前轨道取数），复用 FSRS 引擎但独立计算每日词量目标与复习队列（`src/lib/vocab.ts`：`clampVocabDailyGoal` / `buildVocabQueue` / `computeVocabToday`，词量目标单独存 `noteforge:vocab-daily-goal`）。单词本卡片用标签而不是新增 `source_type` 区分：写入统一为 `vocab`，读取互认「单词 / 生词 / vocab / vocabulary / wordbook」，Rust `FLASHCARD_SOURCE_TYPES` 仍只有 4 种。
+- [x] **单词表独立成课**：单词卡统一归属独立课程「单词本」（`VOCAB_COURSE_NAME` / `isVocabCourse` / `ensureVocabCourse`），导入与新建不再选择学科课程；单词本轨道按全量单词读取，不随左侧学科课程筛选变化。
+- [x] **开源词库 / 粘贴词单 / 英文文章提词导入（不内置版权词库，MIT 合规）**：`src/lib/vocabImport.ts` 支持三类入口——① 词表文件（JSON / CSV / TSV / Anki 文本）；② 自由粘贴词单（`buildPastedVocabPreview`，支持每行一词、`word - 释义`、`word /音标/ 释义` 与结构化文本）；③ 英文文章提词（`extractArticleVocab`，支持粘贴文章或读取 `.txt/.md`，自动去停用词与已有词、保留原文语境例句，勾选后批量写入独立课程「单词本」）。
+- [x] **Harness 基于学习记录的近义词 / 相近词例句对比**：`HarnessPanel`「发送闪卡」支持「全部 / 单词本」筛选、展示每张卡的遗忘/复习次数、提供「按学习记录选易忘词做近义词对比」一键勾选与快捷指令模板；MCP `get_course_context` 暴露 `lapses / difficulty / reps / tags`（修复新词 `due IS NULL` 读取）并在 `INSTRUCTIONS` 内置【单词本近义词与相近词例句对比】教学模板，自动产出对比表、同场景对比例句与语境辨析闪卡。
+- [x] **导入后与词书解析互认**：导入卡正面固定「单词 + 换行音标」、背面「释义 + `> 例句`」，`vocabWordFromFront` / `parseVocabEntry` 能直接读回，重复导入同一份文件会全部判重复。
+- [x] **PDF 划词生词本与回跳原文闭环**：阅读器内置「加入生词本」草稿面板（支持 AI 补全音标/语境释义/词根、离线试听发音、可编辑语境例句与已有词查重提示），入库自动归属独立课程「单词本」并附带 `[[doc:<id>#<page>]]`；单词本列表、沉浸复习与 `WordbookPanel` 练习台均可一键「回到原文 · 第 N 页」。
+- [x] **单词本搜索与离线语音朗读（SG-12）**：`src/lib/tts.ts` + `SpeakButton.tsx` 提供 Markdown 清洗、本地语音挑选与无语音包静默降级；`WordbookPanel` 新增可选「自动朗读」开关（`noteforge:vocab-auto-speak`）；单词本列表支持按单词/音标/释义/例句/标签多词实时搜索（`filterVocabCards`）。
+- [x] **速刷 / 挖空 / 拼写默写界面**：`FlashcardPanel.tsx` 单词本轨道接入「速刷 / 例句挖空 / 拼写默写」练习台（逐字标出多写/漏写/错位并回写 FSRS 评分），真机验证通过。
+- [x] **APK 左侧笔列表「划词」按钮**：`NativeInkActivity` 左侧 48dp 笔栏顶部新增「划词」（仅 PDF 可见，笔栏包 `ScrollView` 适配短屏）；点击落盘笔迹后经 `noteforge_ink_prefs/pending_select_reader_json` → `MainActivity.onResume` → `window.__noteforgeNativeOpenSelect` 回到 WebView 阅读器，以划词模式打开同一文档、同一页（`DocumentReader` 仅对 `initialTool="select"` 的 Android 请求放开划词，其余 PDF 仍为手写；划词结果复用高亮 / 摘录 / 生词本 / 问 AI）。
+- [x] **统一左侧笔栏（PDF 原生手写页 ↔ TXT / Markdown WebView 阅读器）**：`HandwritingCanvas` 的 `railMode` 重写为与 `NativeInkActivity.buildToolRail()` 同一套顺序与视觉（划词 → 笔/荧/擦 → 线宽 → 颜色 → 撤销/重做/清空，48px 竖栏、36px 单字粗体按钮、`nf-compact-btn` 保持粗指针下 36px）；新增 `selectMode` 让「划词」在划词模式高亮、点笔工具自动切回手写；`DocumentReader` 抽出 `enterSelectMode`/`enterInkMode` 共用，WebView PDF 手写工具栏也补上「划词」（`penOnly` 下隐藏）；原生笔栏底部补撤销/重做/清空按钮。`qa/smoke.mjs` 新增「v1.2.0 统一笔栏」断言。
+- [x] **校验**：`npx tsc -p tsconfig.json --noEmit`、`npm run qa`（pure 78/78 + smoke 67/67）、`cargo test --manifest-path src-tauri/Cargo.toml --offline`（56 单测 + 52 集成 + 1 ignored）全通过；`npm run version:set -- 1.2.0` 同步 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` / `package-lock.json` / Android `tauri.properties`（versionName 1.2.0 / versionCode 12000），`src-tauri/Cargo.lock` 同步 1.2.0。
 
 ## v1.3 学期与课表中枢（次版本）
 

@@ -59,6 +59,13 @@ export default {
           600: "rgb(var(--c-sky-600) / <alpha-value>)",
           700: "rgb(var(--c-sky-700) / <alpha-value>)",
         },
+        ocean: {
+          500: "rgb(var(--c-ocean-500) / <alpha-value>)",
+          600: "rgb(var(--c-ocean-600) / <alpha-value>)",
+          700: "rgb(var(--c-ocean-700) / <alpha-value>)",
+          800: "rgb(var(--c-ocean-800) / <alpha-value>)",
+          900: "rgb(var(--c-ocean-900) / <alpha-value>)",
+        },
         red: {
           600: "rgb(var(--c-red-600) / <alpha-value>)",
         },

@@ -1,0 +1,212 @@
+name: Release Windows
+
+# v* 或 win-v* tag 推送或手动触发 → 校验 Windows 版本一致 → 前置校验 → 构建 MSI / NSIS + noteforge-mcp.exe → 创建 GitHub Release。
+# 独立于 Android APK 发版；Android 发版见 .github/workflows/release-android.yml。
+on:
+  push:
+    tags:
+      - "v*"
+      - "win-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 Windows tag（如 v1.2.0 或 win-v1.2.0）；留空则使用 v<package.json 版本>"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 1) 解析 tag 并校验 package.json / Cargo.toml / tauri.conf.json 版本一致。
+  prepare:
+    name: Validate Windows tag + version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-}"
+            if [ -z "$TAG" ]; then
+              TAG="v$(node -p "require('./package.json').version")"
+            fi
+          else
+            TAG="$REF_NAME"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Windows release tag: $TAG"
+
+      - name: Check Windows tag matches package.json / Cargo.toml / tauri.conf.json
+        id: version
+        run: node scripts/check-release-tag.mjs --target windows "${{ steps.tag.outputs.tag }}"
+
+  # 2) 前置校验：前端 QA、许可证审计、Rust 测试，任一失败则不构建、不发布。
+  verify:
+    name: Pre-release verification (qa + licenses + cargo test)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Frontend build + pure/smoke QA
+        run: npm run qa
+
+      - name: License audit (npm + Cargo)
+        run: npm run check:licenses
+
+      - name: Rust unit + integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+  # 3) Windows 安装包：MSI + NSIS + noteforge-mcp.exe，并生成 SHA256SUMS.txt。
+  build-windows:
+    name: Build Windows installers (MSI + NSIS)
+    needs: [prepare, verify]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Tauri app (MSI + NSIS)
+        run: npm run tauri -- build
+
+      - name: Collect release assets + generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ needs.prepare.outputs.version }}"
+          $out = "release-assets"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $bundle = "src-tauri/target/release/bundle"
+          $msi = @(Get-ChildItem -Path "$bundle/msi" -Filter "*_${version}_*.msi" -File -ErrorAction SilentlyContinue)
+          $nsis = @(Get-ChildItem -Path "$bundle/nsis" -Filter "*_${version}_*.exe" -File -ErrorAction SilentlyContinue)
+          if ($msi.Count -eq 0) { throw "未找到版本 $version 的 MSI 安装包（$bundle/msi）" }
+          if ($nsis.Count -eq 0) { throw "未找到版本 $version 的 NSIS 安装包（$bundle/nsis）" }
+
+          foreach ($file in @($msi + $nsis)) {
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $out $file.Name) -Force
+          }
+          $mcp = "src-tauri/target/release/noteforge-mcp.exe"
+          if (Test-Path -LiteralPath $mcp) {
+            Copy-Item -LiteralPath $mcp -Destination (Join-Path $out "noteforge-mcp.exe") -Force
+          } else {
+            Write-Warning "未找到 $mcp，Release 将不包含独立 MCP 可执行文件"
+          }
+
+          $files = Get-ChildItem -Path $out -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          Set-Content -LiteralPath (Join-Path $out "SHA256SUMS.txt") -Value $lines -Encoding ascii
+          Get-Content -LiteralPath (Join-Path $out "SHA256SUMS.txt")
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # 4) 创建 Windows GitHub Release（make_latest: true 保持兼容旧版桌面客户端）。
+  publish-release:
+    name: Publish Windows GitHub Release
+    needs: [prepare, verify, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: NoteForge Windows ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          allowUpdates: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write release summary
+        shell: bash
+        run: |
+          {
+            echo "## NoteForge Windows ${{ needs.prepare.outputs.tag }}"
+            echo ""
+            echo "| 文件 | SHA-256 |"
+            echo "|---|---|"
+            while read -r hash name; do
+              echo "| \`$name\` | \`$hash\` |"
+            done < release-assets/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"

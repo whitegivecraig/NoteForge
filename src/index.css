@@ -56,6 +56,11 @@
     --c-sky-500: 14 165 233;
     --c-sky-600: 2 132 199;
     --c-sky-700: 3 105 161;
+    --c-ocean-500: 14 143 163;
+    --c-ocean-600: 13 116 144;
+    --c-ocean-700: 15 95 120;
+    --c-ocean-800: 20 77 99;
+    --c-ocean-900: 21 60 79;
     --c-red-600: 220 38 38;
     --canvas-dot: rgba(20, 34, 56, 0.055);
     --canvas-glow: rgba(61, 93, 130, 0.12);
@@ -126,6 +131,11 @@
     --c-sky-500: 14 165 233;
     --c-sky-600: 56 189 248;
     --c-sky-700: 125 211 252;
+    --c-ocean-500: 56 189 210;
+    --c-ocean-600: 14 134 156;
+    --c-ocean-700: 103 212 230;
+    --c-ocean-800: 165 232 243;
+    --c-ocean-900: 207 244 250;
     --c-red-600: 248 113 113;
     --canvas-dot: rgba(232, 238, 246, 0.05);
     --canvas-glow: rgba(95, 124, 159, 0.16);
@@ -171,22 +181,29 @@
   }
 
   * {
-    scrollbar-width: thin;
-    scrollbar-color: var(--scrollbar-thumb) transparent;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
   }
 
   *::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
-  }
-
-  *::-webkit-scrollbar-thumb {
-    border-radius: 9999px;
-    background: var(--scrollbar-thumb);
+    display: none;
+    width: 0;
+    height: 0;
   }
 }
 
 @layer components {
+  .nf-no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .nf-no-scrollbar::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
   .paper-canvas {
     background-color: rgb(var(--c-paper-100));
     background-image:

@@ -1,0 +1,681 @@
+import type { Flashcard } from "./api";
+import {
+  isVocabCard,
+  parseVocabEntry,
+  vocabWordForms,
+} from "./vocab.ts";
+
+/**
+ * v1.5 扇贝式英文精读纯逻辑层：
+ * - 查词多级回退（本地生词本 0ms → 本地缓存 → 免费在线词典 → AI 语境释义）
+ * - 英文文章切分（段落 / 句子边界 / 可点击单词 token）
+ * - 词形匹配与词典 JSON / AI JSON 解析
+ *
+ * 本文件不直接依赖 Tauri / React，所有网络与 AI 能力通过 providers 注入，
+ * 便于在 qa/pure.mjs 中用 Node 直接跑纯函数测试。
+ */
+
+export const DICT_CACHE_KEY = "noteforge:dict_cache:v1";
+export const DICT_CACHE_MAX_ENTRIES = 600;
+
+export interface WordDefinition {
+  partOfSpeech: string;
+  meanings: string[];
+}
+
+export interface WordLookupResult {
+  word: string;
+  phonetic: string;
+  definitions: WordDefinition[];
+  chineseMeaning: string;
+  englishMeaning: string;
+  examples: string[];
+  source: "local" | "cache" | "online" | "ai";
+  aiEnhanced?: boolean;
+  /** 友好提示：如在线词典未返回中文释义、AI 未配置等。 */
+  notice?: string;
+}
+
+export interface LookupProviderInfo {
+  id: string;
+  name?: string;
+  isDefault?: boolean;
+}
+
+export interface LookupProviders {
+  lookupOnline?: (word: string) => Promise<string>;
+  listAiProviders?: () => Promise<LookupProviderInfo[]>;
+  aiChat?: (
+    providerId: string,
+    messages: Array<{ role: string; content: string }>,
+    temperature?: number,
+  ) => Promise<string>;
+}
+
+interface CacheStore {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function defaultStore(): CacheStore | null {
+  try {
+    const candidate = (globalThis as { localStorage?: CacheStore }).localStorage;
+    return candidate ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+export function hasChinese(text: string): boolean {
+  return CJK_RE.test(text);
+}
+
+/** 规范英文单词：小写、统一撇号、去掉首尾非字母。 */
+export function normalizeLookupWord(raw: string): string {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/^[^a-z]+/, "")
+    .replace(/[^a-z'-]+$/, "");
+}
+
+/** 简单词形归并：复数 / 过去式 / 进行时 / 副词等，用于生词高亮与本地命中。 */
+export function simpleWordStems(word: string): string[] {
+  const base = normalizeLookupWord(word).replace(/'s$/, "");
+  if (!base) return [];
+  const stems = new Set<string>([base]);
+  const add = (value: string) => {
+    if (value.length >= 3) stems.add(value);
+  };
+  if (base.endsWith("ies") && base.length > 4) add(`${base.slice(0, -3)}y`);
+  if (base.endsWith("ied") && base.length > 4) add(`${base.slice(0, -3)}y`);
+  if (base.endsWith("es") && base.length > 3) add(base.slice(0, -2));
+  if (base.endsWith("s") && !base.endsWith("ss") && base.length > 3) add(base.slice(0, -1));
+  if (base.endsWith("ing") && base.length > 5) {
+    const stem = base.slice(0, -3);
+    add(stem);
+    add(`${stem}e`);
+    if (stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2]) {
+      add(stem.slice(0, -1));
+    }
+  }
+  if (base.endsWith("ed") && base.length > 4) {
+    const stem = base.slice(0, -2);
+    add(stem);
+    add(`${stem}e`);
+    if (stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2]) {
+      add(stem.slice(0, -1));
+    }
+  }
+  if (base.endsWith("ly") && base.length > 4) add(base.slice(0, -2));
+  return [...stems];
+}
+
+/** 判断生词本里的词与文章 token 是否匹配（忽略大小写与简单词形）。 */
+export function wordMatchesVocab(cardWord: string, token: string): boolean {
+  const a = normalizeLookupWord(cardWord);
+  const b = normalizeLookupWord(token);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const left = new Set(simpleWordStems(a));
+  const right = simpleWordStems(b);
+  if (right.some((form) => left.has(form))) return true;
+  const vocabForms = new Set(vocabWordForms(b).map(normalizeLookupWord));
+  return vocabForms.has(a) || vocabWordForms(a).map(normalizeLookupWord).includes(b);
+}
+
+/** 从生词本卡片中找本地释义（0ms 命中）。 */
+export function findLocalVocabCard(
+  word: string,
+  cards: readonly Flashcard[],
+): WordLookupResult | null {
+  for (const card of cards) {
+    if (!isVocabCard(card)) continue;
+    const entry = parseVocabEntry(card.frontMd, card.backMd);
+    const cardWord = entry.word || card.frontMd;
+    if (!wordMatchesVocab(cardWord, word)) continue;
+    const meanings = entry.meanings.filter(Boolean);
+    const result: WordLookupResult = {
+      word: cardWord || normalizeLookupWord(word),
+      phonetic: entry.phonetic,
+      definitions: [
+        {
+          partOfSpeech: entry.partOfSpeech,
+          meanings: meanings.length > 0 ? meanings : [""],
+        },
+      ],
+      chineseMeaning: meanings.join("；"),
+      englishMeaning: "",
+      examples: entry.example ? [entry.example] : [],
+      source: "local",
+    };
+    if (!result.chineseMeaning && !result.phonetic) continue;
+    return result;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 本地词典缓存（localStorage: noteforge:dict_cache:v1）
+// ---------------------------------------------------------------------------
+
+type DictCache = Record<string, WordLookupResult>;
+
+export function readDictCache(store: CacheStore | null = defaultStore()): DictCache {
+  if (!store) return {};
+  try {
+    const raw = store.getItem(DICT_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: DictCache = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue;
+      const item = value as Partial<WordLookupResult>;
+      if (typeof item.word !== "string") continue;
+      out[key] = {
+        word: item.word,
+        phonetic: typeof item.phonetic === "string" ? item.phonetic : "",
+        definitions: Array.isArray(item.definitions)
+          ? item.definitions
+              .filter((def): def is WordDefinition => Boolean(def && typeof def === "object"))
+              .map((def) => ({
+                partOfSpeech: typeof def.partOfSpeech === "string" ? def.partOfSpeech : "",
+                meanings: Array.isArray(def.meanings)
+                  ? def.meanings.filter((m): m is string => typeof m === "string")
+                  : [],
+              }))
+          : [],
+        chineseMeaning: typeof item.chineseMeaning === "string" ? item.chineseMeaning : "",
+        englishMeaning: typeof item.englishMeaning === "string" ? item.englishMeaning : "",
+        examples: Array.isArray(item.examples)
+          ? item.examples.filter((e): e is string => typeof e === "string")
+          : [],
+        source: item.source === "local" || item.source === "cache" || item.source === "online" || item.source === "ai"
+          ? item.source
+          : "online",
+        aiEnhanced: Boolean(item.aiEnhanced),
+        notice: typeof item.notice === "string" ? item.notice : undefined,
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeDictCache(
+  word: string,
+  result: WordLookupResult,
+  store: CacheStore | null = defaultStore(),
+): void {
+  if (!store) return;
+  const key = normalizeLookupWord(word);
+  if (!key) return;
+  try {
+    const cache = readDictCache(store);
+    cache[key] = result;
+    const keys = Object.keys(cache);
+    if (keys.length > DICT_CACHE_MAX_ENTRIES) {
+      const drop = keys.slice(0, keys.length - DICT_CACHE_MAX_ENTRIES);
+      for (const oldKey of drop) delete cache[oldKey];
+    }
+    store.setItem(DICT_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // 缓存失败不影响查词结果
+  }
+}
+
+export function readCachedWord(
+  word: string,
+  store: CacheStore | null = defaultStore(),
+): WordLookupResult | null {
+  const key = normalizeLookupWord(word);
+  if (!key) return null;
+  const cached = readDictCache(store)[key];
+  if (!cached) return null;
+  return { ...cached, source: "cache" };
+}
+
+// ---------------------------------------------------------------------------
+// 在线词典 JSON 解析（Free Dictionary API）
+// ---------------------------------------------------------------------------
+
+export interface ParsedDictionary {
+  phonetic: string;
+  definitions: WordDefinition[];
+  chineseMeaning: string;
+  englishMeaning: string;
+  examples: string[];
+}
+
+export function parseDictionaryApiJson(raw: string): ParsedDictionary | null {
+  const text = String(raw ?? "").trim();
+  if (!text) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const entries = Array.isArray(parsed) ? parsed : [parsed];
+  let phonetic = "";
+  const definitions: WordDefinition[] = [];
+  const chinese: string[] = [];
+  const english: string[] = [];
+  const examples: string[] = [];
+
+  for (const entry of entries.slice(0, 3)) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    if (!phonetic && typeof obj.phonetic === "string") phonetic = obj.phonetic.trim();
+    if (!phonetic && Array.isArray(obj.phonetics)) {
+      for (const item of obj.phonetics) {
+        if (item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string") {
+          const value = ((item as { text: string }).text || "").trim();
+          if (value) {
+            phonetic = value;
+            break;
+          }
+        }
+      }
+    }
+    const meanings = Array.isArray(obj.meanings) ? obj.meanings : [];
+    for (const meaning of meanings.slice(0, 6)) {
+      if (!meaning || typeof meaning !== "object") continue;
+      const m = meaning as Record<string, unknown>;
+      const partOfSpeech = typeof m.partOfSpeech === "string" ? m.partOfSpeech : "";
+      const defs = Array.isArray(m.definitions) ? m.definitions : [];
+      const collected: string[] = [];
+      for (const def of defs.slice(0, 4)) {
+        if (!def || typeof def !== "object") continue;
+        const d = def as Record<string, unknown>;
+        const definition = typeof d.definition === "string" ? d.definition.trim() : "";
+        if (!definition) continue;
+        collected.push(definition);
+        if (hasChinese(definition)) {
+          if (!chinese.includes(definition)) chinese.push(definition);
+        } else if (!english.includes(definition)) {
+          english.push(definition);
+        }
+        if (typeof d.example === "string" && d.example.trim() && examples.length < 3) {
+          const example = d.example.trim();
+          if (!examples.includes(example)) examples.push(example);
+        }
+      }
+      if (collected.length > 0) definitions.push({ partOfSpeech, meanings: collected });
+    }
+  }
+
+  if (definitions.length === 0 && !phonetic) return null;
+  return {
+    phonetic,
+    definitions: definitions.slice(0, 5),
+    chineseMeaning: chinese.slice(0, 3).join("；"),
+    englishMeaning: english.slice(0, 2).join("; "),
+    examples,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// AI 语境释义 / 翻译
+// ---------------------------------------------------------------------------
+
+export interface ParsedAiWord {
+  phonetic: string;
+  partOfSpeech: string;
+  meaning: string;
+  exampleTranslation: string;
+}
+
+export function parseAiWordJson(raw: string): ParsedAiWord {
+  const text = String(raw ?? "").trim();
+  const empty: ParsedAiWord = { phonetic: "", partOfSpeech: "", meaning: "", exampleTranslation: "" };
+  if (!text) return empty;
+  const match = /\{[\s\S]*\}/.exec(text);
+  if (!match) return { ...empty, meaning: text.slice(0, 160) };
+  try {
+    const obj = JSON.parse(match[0]) as Record<string, unknown>;
+    const pick = (...keys: string[]) => {
+      for (const key of keys) {
+        const value = obj[key];
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+      return "";
+    };
+    return {
+      phonetic: pick("phonetic", "ipa"),
+      partOfSpeech: pick("partOfSpeech", "pos", "part_of_speech"),
+      meaning: pick("meaning", "chinese", "definition", "explanation"),
+      exampleTranslation: pick("exampleTranslation", "sentenceTranslation", "translation"),
+    };
+  } catch {
+    return { ...empty, meaning: text.slice(0, 160) };
+  }
+}
+
+async function resolveAiProvider(providers?: LookupProviders): Promise<LookupProviderInfo | null> {
+  if (!providers?.aiChat || !providers.listAiProviders) return null;
+  try {
+    const list = await providers.listAiProviders();
+    const arr = Array.isArray(list) ? list : [];
+    if (arr.length === 0) return null;
+    return arr.find((item) => item.isDefault) ?? arr[0];
+  } catch {
+    return null;
+  }
+}
+
+export function hasAiProvider(providers?: LookupProviders): boolean {
+  return Boolean(providers?.aiChat && providers?.listAiProviders);
+}
+
+async function aiExplainWord(
+  word: string,
+  contextSentence: string,
+  providers?: LookupProviders,
+): Promise<{ parsed: ParsedAiWord; providerName: string }> {
+  const provider = await resolveAiProvider(providers);
+  if (!provider || !providers?.aiChat) {
+    throw new Error("还没配置 AI 模型：请先到「AI 助教」添加模型后再试");
+  }
+  const prompt = [
+    "你是英语学习词典与精读老师。根据单词与它所在的句子，只输出一个 JSON 对象，不要代码块与解释：",
+    '{"phonetic":"含斜杠的国际音标","partOfSpeech":"n. / v. / adj. 等","meaning":"结合该语境的中文释义，简明 30 字内","exampleTranslation":"所在句子的中文翻译"}',
+    `单词：${word}`,
+    `所在句子：${contextSentence.trim() || "（无，按常见义项解释）"}`,
+  ].join("\n");
+  const reply = await providers.aiChat(
+    provider.id,
+    [
+      { role: "system", content: "你只输出合法 JSON。" },
+      { role: "user", content: prompt },
+    ],
+    0.2,
+  );
+  const parsed = parseAiWordJson(reply);
+  if (!parsed.meaning && !parsed.phonetic) {
+    throw new Error("AI 返回内容无法解析，请稍后重试");
+  }
+  return { parsed, providerName: provider.name || "AI 模型" };
+}
+
+/** 针对当前句子，用 AI 解释该词的精准语境含义。 */
+export async function lookupWordWithAiContext(
+  word: string,
+  contextSentence: string,
+  providers?: LookupProviders,
+  base?: WordLookupResult | null,
+  store: CacheStore | null = defaultStore(),
+): Promise<WordLookupResult> {
+  const normalized = normalizeLookupWord(word);
+  if (!normalized) throw new Error("请输入要查询的英文单词");
+  const { parsed } = await aiExplainWord(normalized, contextSentence, providers);
+  const definitions = base?.definitions?.length ? [...base.definitions] : [];
+  if (parsed.partOfSpeech || parsed.meaning) {
+    definitions.unshift({
+      partOfSpeech: parsed.partOfSpeech || "语境",
+      meanings: [parsed.meaning || "（AI 未返回释义）"],
+    });
+  }
+  const result: WordLookupResult = {
+    word: base?.word || normalized,
+    phonetic: base?.phonetic || parsed.phonetic,
+    definitions,
+    chineseMeaning: parsed.meaning || base?.chineseMeaning || "",
+    englishMeaning: base?.englishMeaning || "",
+    examples: contextSentence.trim()
+      ? [contextSentence.trim()]
+      : base?.examples ?? [],
+    source: "ai",
+    aiEnhanced: true,
+    notice: parsed.exampleTranslation ? `语境翻译：${parsed.exampleTranslation}` : undefined,
+  };
+  writeDictCache(normalized, result, store);
+  return result;
+}
+
+/**
+ * 多级回退查词：
+ * 1) 本地生词本（0ms）→ 2) localStorage 词典缓存 → 3) 免费在线词典 → 4) AI 语境释义。
+ */
+export async function lookupWord(
+  word: string,
+  contextSentence: string,
+  existingVocabCards: readonly Flashcard[],
+  providers?: LookupProviders,
+  store: CacheStore | null = defaultStore(),
+): Promise<WordLookupResult> {
+  const normalized = normalizeLookupWord(word);
+  if (!normalized) throw new Error("请输入要查询的英文单词");
+
+  // 1. 本地生词本优先，0ms 命中
+  const local = findLocalVocabCard(normalized, existingVocabCards);
+  if (local) return local;
+
+  // 2. 本地词典缓存
+  const cached = readCachedWord(normalized, store);
+  if (cached) return cached;
+
+  // 3. 免费在线词典
+  let onlineError = "";
+  if (providers?.lookupOnline) {
+    try {
+      const raw = await providers.lookupOnline(normalized);
+      const parsed = parseDictionaryApiJson(raw);
+      if (parsed) {
+        let result: WordLookupResult = {
+          word: normalized,
+          phonetic: parsed.phonetic,
+          definitions: parsed.definitions,
+          chineseMeaning: parsed.chineseMeaning,
+          englishMeaning: parsed.englishMeaning,
+          examples: contextSentence.trim()
+            ? [contextSentence.trim(), ...parsed.examples.filter((e) => e !== contextSentence.trim())]
+            : parsed.examples,
+          source: "online",
+        };
+        // 在线词典未命中中文释义 → 尝试 AI 语境释义增强
+        if (!result.chineseMeaning) {
+          const provider = await resolveAiProvider(providers);
+          if (provider) {
+            try {
+              const { parsed: aiParsed } = await aiExplainWord(normalized, contextSentence, providers);
+              result = {
+                ...result,
+                phonetic: result.phonetic || aiParsed.phonetic,
+                definitions: aiParsed.meaning
+                  ? [
+                      {
+                        partOfSpeech: aiParsed.partOfSpeech || "语境",
+                        meanings: [aiParsed.meaning],
+                      },
+                      ...result.definitions,
+                    ]
+                  : result.definitions,
+                chineseMeaning: aiParsed.meaning,
+                aiEnhanced: true,
+                notice: aiParsed.exampleTranslation
+                  ? `语境翻译：${aiParsed.exampleTranslation}`
+                  : undefined,
+              };
+            } catch {
+              result.notice = "在线词典仅返回英文释义，配置 AI 模型可获得中文语境释义";
+            }
+          } else {
+            result.notice = "在线词典仅返回英文释义，配置 AI 模型可获得中文语境释义";
+          }
+        }
+        writeDictCache(normalized, result, store);
+        return result;
+      }
+      onlineError = "在线词典返回内容无法解析";
+    } catch (err) {
+      onlineError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // 4. AI 语境释义兜底
+  const provider = await resolveAiProvider(providers);
+  if (provider) {
+    try {
+      const { parsed } = await aiExplainWord(normalized, contextSentence, providers);
+      const result: WordLookupResult = {
+        word: normalized,
+        phonetic: parsed.phonetic,
+        definitions: [
+          {
+            partOfSpeech: parsed.partOfSpeech || "语境",
+            meanings: [parsed.meaning || "（AI 未返回释义）"],
+          },
+        ],
+        chineseMeaning: parsed.meaning,
+        englishMeaning: "",
+        examples: contextSentence.trim() ? [contextSentence.trim()] : [],
+        source: "ai",
+        aiEnhanced: true,
+        notice: parsed.exampleTranslation ? `语境翻译：${parsed.exampleTranslation}` : undefined,
+      };
+      writeDictCache(normalized, result, store);
+      return result;
+    } catch (aiError) {
+      const aiMessage = aiError instanceof Error ? aiError.message : String(aiError);
+      throw new Error(onlineError ? `${onlineError}；AI 释义失败：${aiMessage}` : `AI 释义失败：${aiMessage}`);
+    }
+  }
+
+  throw new Error(
+    onlineError
+      ? `${onlineError}；可到「AI 助教」配置模型后使用 AI 语境释义`
+      : "未配置在线词典或 AI 模型，暂时无法查询该单词",
+  );
+}
+
+/** 调用默认 AI 模型翻译一段文本（段落 / 选句）。 */
+export async function translateWithAi(text: string, providers?: LookupProviders): Promise<string> {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return "";
+  const provider = await resolveAiProvider(providers);
+  if (!provider || !providers?.aiChat) {
+    throw new Error("还没配置 AI 模型：请先到「AI 助教」添加模型后再翻译");
+  }
+  const reply = await providers.aiChat(
+    provider.id,
+    [
+      {
+        role: "system",
+        content: "你是专业的英译中翻译。只输出流畅自然的中文译文，不要解释、不要前缀或引号。",
+      },
+      { role: "user", content: trimmed },
+    ],
+    0.2,
+  );
+  return String(reply ?? "").trim();
+}
+
+// ---------------------------------------------------------------------------
+// 文章切分：段落 / 句子边界 / 可点击英文单词 token
+// ---------------------------------------------------------------------------
+
+export interface ArticleToken {
+  type: "word" | "text";
+  /** 原样保留的文本（标点、空白、换行）。 */
+  text: string;
+  /** 仅 word token：规范化后的可查词形（小写、去所有格）。 */
+  word?: string;
+  /** 仅 word token：所在原句（用于例句与 AI 语境）。 */
+  sentence?: string;
+  sentenceIndex?: number;
+}
+
+export interface ArticleParagraph {
+  id: string;
+  text: string;
+  tokens: ArticleToken[];
+}
+
+function splitSentences(paragraph: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  for (let i = 0; i < paragraph.length; i += 1) {
+    const ch = paragraph[i];
+    current += ch;
+    const isTerminator = ch === "." || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？";
+    if (!isTerminator) continue;
+    // 小数点 / 缩写（如 Mr.）不切：仅当后面是空白或结束时才算句末。
+    const next = paragraph[i + 1];
+    if (ch === "." && next && !/\s/.test(next)) continue;
+    let j = i + 1;
+    while (j < paragraph.length && /["'”’)\]]/.test(paragraph[j])) {
+      current += paragraph[j];
+      j += 1;
+    }
+    out.push(current);
+    current = "";
+    i = j - 1;
+  }
+  if (current.trim()) out.push(current);
+  return out.length > 0 ? out : [paragraph];
+}
+
+const WORD_RE = /[A-Za-z]+(?:['\u2019-][A-Za-z]+)*/g;
+
+export function tokenizeArticleParagraphs(text: string): ArticleParagraph[] {
+  const normalized = String(text ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+  const rawParagraphs = normalized
+    .split(/\n[ \t]*\n+/)
+    .map((para) => para.trim())
+    .filter(Boolean);
+
+  return rawParagraphs.map((para, paraIndex) => {
+    const sentences = splitSentences(para);
+    const tokens: ArticleToken[] = [];
+    sentences.forEach((sentence, sentenceIndex) => {
+      const trimmedSentence = sentence.trim();
+      let lastIndex = 0;
+      WORD_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = WORD_RE.exec(sentence)) !== null) {
+        if (match.index > lastIndex) {
+          tokens.push({ type: "text", text: sentence.slice(lastIndex, match.index) });
+        }
+        const rawWord = match[0];
+        tokens.push({
+          type: "word",
+          text: rawWord,
+          word: normalizeLookupWord(rawWord).replace(/'s$/, ""),
+          sentence: trimmedSentence,
+          sentenceIndex,
+        });
+        lastIndex = match.index + rawWord.length;
+      }
+      if (lastIndex < sentence.length) {
+        tokens.push({ type: "text", text: sentence.slice(lastIndex) });
+      }
+    });
+    return {
+      id: `p-${paraIndex}`,
+      text: para,
+      tokens: tokens.length > 0 ? tokens : [{ type: "text", text: para }],
+    };
+  });
+}
+
+/** 判断选中的文本是否为单个英文单词（用于阅读器划词「查词」入口）。 */
+export function isSingleEnglishWord(text: string): boolean {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed || trimmed.length > 48) return false;
+  return /^[A-Za-z]+(?:['\u2019-][A-Za-z]+)*$/.test(trimmed);
+}
+
+/** 判断选中内容是否主要为英文（用于阅读器划词「翻译」入口）。 */
+export function looksEnglishText(text: string): boolean {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return false;
+  const letters = (trimmed.match(/[A-Za-z]/g) ?? []).length;
+  const cjk = (trimmed.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
+  return letters >= 4 && letters > cjk * 2;
+}

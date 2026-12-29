@@ -115,7 +115,7 @@ export function RecycleBinPanel({ onChanged }: RecycleBinPanelProps) {
   const items = view?.items ?? [];
 
   return (
-    <section className="card mt-3 p-4 sm:p-5" aria-labelledby="recycle-heading">
+    <section className="card p-4 sm:p-5" aria-labelledby="recycle-heading">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-vermilion-500/10 text-vermilion-600">

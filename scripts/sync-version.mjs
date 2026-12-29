@@ -1,72 +1,113 @@
-// Sync the app version across the three places Tauri/JS read it from.
-// Usage: node scripts/sync-version.mjs 0.1.1   (or: npm run version:set -- 0.1.1)
+// Sync the app version for Windows (desktop), Android, or both.
+// Usage:
+//   node scripts/sync-version.mjs 1.2.1                    (sync both targets)
+//   node scripts/sync-version.mjs --target windows 1.2.1   (sync Windows/desktop only)
+//   node scripts/sync-version.mjs --target android 1.2.1   (sync Android only)
 import fs from "node:fs";
 import path from "node:path";
 
-const version = process.argv[2];
-if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) {
-  console.error("Usage: node scripts/sync-version.mjs <major.minor.patch>");
+const args = process.argv.slice(2);
+let target = "all";
+let version = "";
+
+for (let i = 0; i < args.length; i += 1) {
+  const arg = args[i];
+  if (arg === "--target" || arg === "-t") {
+    target = (args[i + 1] ?? "").trim().toLowerCase();
+    i += 1;
+  } else if (arg.startsWith("--target=")) {
+    target = arg.slice("--target=".length).trim().toLowerCase();
+  } else if (!arg.startsWith("-") && !version) {
+    version = arg.trim();
+  }
+}
+
+if (target === "desktop" || target === "win") target = "windows";
+
+if (!["all", "windows", "android"].includes(target) || !/^\d+\.\d+\.\d+$/.test(version)) {
+  console.error(
+    "Usage: node scripts/sync-version.mjs [--target all|windows|android] <major.minor.patch>",
+  );
   process.exit(1);
 }
 
 const root = process.cwd();
-const targets = {
-  pkg: path.join(root, "package.json"),
-  cargo: path.join(root, "src-tauri", "Cargo.toml"),
-  tauri: path.join(root, "src-tauri", "tauri.conf.json"),
-};
+const updated = [];
 
-// 1. package.json (JSON round-trip keeps 2-space formatting).
-const pkg = JSON.parse(fs.readFileSync(targets.pkg, "utf8"));
-pkg.version = version;
-fs.writeFileSync(targets.pkg, `${JSON.stringify(pkg, null, 2)}\n`);
+if (target === "all" || target === "windows") {
+  const pkgPath = path.join(root, "package.json");
+  const cargoPath = path.join(root, "src-tauri", "Cargo.toml");
+  const tauriPath = path.join(root, "src-tauri", "tauri.conf.json");
 
-// 2. src-tauri/Cargo.toml — only the `version` under [package], not dependency versions.
-let cargo = fs.readFileSync(targets.cargo, "utf8");
-cargo = cargo.replace(
-  /^(\[package\][\s\S]*?^version\s*=\s*")[^"]+(")/m,
-  `$1${version}$2`,
-);
-if (!/^\[package\][\s\S]*?^version\s*=\s*"[^"]+"$/m.test(cargo)) {
-  console.error("Failed to update version in src-tauri/Cargo.toml");
-  process.exit(1);
-}
-const cargoPkgVersion = cargo.match(/^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1];
-if (cargoPkgVersion !== version) {
-  console.error("src-tauri/Cargo.toml package version mismatch after update");
-  process.exit(1);
-}
-fs.writeFileSync(targets.cargo, cargo);
+  // 1. package.json (JSON round-trip keeps 2-space formatting).
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  pkg.version = version;
+  fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+  updated.push("package.json");
 
-// 3. package-lock.json — root "version" and packages[""].version (keeps `npm ci` happy).
-const lockPath = path.join(root, "package-lock.json");
-if (fs.existsSync(lockPath)) {
-  let lock = fs.readFileSync(lockPath, "utf8");
-  lock = lock.replace(/^(\s{2}"version":\s*")[^"]+(")/m, `$1${version}$2`);
-  lock = lock.replace(/("packages":\s*\{\s*"":\s*\{\s*"name":\s*"[^"]+",\s*"version":\s*")[^"]+(")/m, `$1${version}$2`);
-  fs.writeFileSync(lockPath, lock);
-}
+  // 2. src-tauri/Cargo.toml — only the `version` under [package], not dependency versions.
+  let cargo = fs.readFileSync(cargoPath, "utf8");
+  cargo = cargo.replace(
+    /^(\[package\][\s\S]*?^version\s*=\s*")[^"]+(")/m,
+    `$1${version}$2`,
+  );
+  const cargoPkgVersion = cargo.match(/^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1];
+  if (cargoPkgVersion !== version) {
+    console.error("Failed to update version in src-tauri/Cargo.toml");
+    process.exit(1);
+  }
+  fs.writeFileSync(cargoPath, cargo);
+  updated.push("src-tauri/Cargo.toml");
 
-// 4. src-tauri/tauri.conf.json — only the top-level "version" field.
-let tauri = fs.readFileSync(targets.tauri, "utf8");
-tauri = tauri.replace(/^(\s{2}"version":\s*")[^"]+(")/m, `$1${version}$2`);
-const tauriVersion = tauri.match(/^\s{2}"version":\s*"([^"]+)"/m)?.[1];
-if (tauriVersion !== version) {
-  console.error("Failed to update version in src-tauri/tauri.conf.json");
-  process.exit(1);
-}
-fs.writeFileSync(targets.tauri, tauri);
+  // 3. package-lock.json — root "version" and packages[""].version (keeps `npm ci` happy).
+  const lockPath = path.join(root, "package-lock.json");
+  if (fs.existsSync(lockPath)) {
+    let lock = fs.readFileSync(lockPath, "utf8");
+    lock = lock.replace(/^(\s{2}"version":\s*")[^"]+(")/m, `$1${version}$2`);
+    lock = lock.replace(
+      /("packages":\s*\{\s*"":\s*\{\s*"name":\s*"[^"]+",\s*"version":\s*")[^"]+(")/m,
+      `$1${version}$2`,
+    );
+    fs.writeFileSync(lockPath, lock);
+    updated.push("package-lock.json");
+  }
 
-// 5. Android generated project version (Tauri reads tauri.properties for Gradle).
-const androidProps = path.join(root, "src-tauri", "gen", "android", "app", "tauri.properties");
-if (fs.existsSync(androidProps)) {
-  const [major, minor, patch] = version.split(".").map(Number);
-  const versionCode = major * 10000 + minor * 1000 + patch;
-  const props = `// THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\ntauri.android.versionName=${version}\ntauri.android.versionCode=${versionCode}\n`;
-  fs.writeFileSync(androidProps, props);
+  // 4. src-tauri/tauri.conf.json — only the top-level "version" field.
+  let tauri = fs.readFileSync(tauriPath, "utf8");
+  tauri = tauri.replace(/^(\s{2}"version":\s*")[^"]+(")/m, `$1${version}$2`);
+  const tauriVersion = tauri.match(/^\s{2}"version":\s*"([^"]+)"/m)?.[1];
+  if (tauriVersion !== version) {
+    console.error("Failed to update version in src-tauri/tauri.conf.json");
+    process.exit(1);
+  }
+  fs.writeFileSync(tauriPath, tauri);
+  updated.push("src-tauri/tauri.conf.json");
 }
 
-console.log(
-  `Synced app version to ${version}: package.json, src-tauri/Cargo.toml, src-tauri/tauri.conf.json${fs.existsSync(androidProps) ? ", android tauri.properties" : ""}`,
-);
-console.log("Next: run `cargo check` (refreshes Cargo.lock) and add a CHANGELOG entry.");
+if (target === "all" || target === "android") {
+  // 5. src-tauri/tauri.android.conf.json — tracked Android-specific Tauri config override.
+  const androidConfPath = path.join(root, "src-tauri", "tauri.android.conf.json");
+  const androidConf = fs.existsSync(androidConfPath)
+    ? JSON.parse(fs.readFileSync(androidConfPath, "utf8"))
+    : { $schema: "https://schema.tauri.app/config/2" };
+  androidConf.version = version;
+  fs.writeFileSync(androidConfPath, `${JSON.stringify(androidConf, null, 2)}\n`);
+  updated.push("src-tauri/tauri.android.conf.json");
+
+  // 6. Local generated Android tauri.properties (gitignored, kept in sync when present).
+  const androidProps = path.join(root, "src-tauri", "gen", "android", "app", "tauri.properties");
+  if (fs.existsSync(androidProps)) {
+    const [major, minor, patch] = version.split(".").map(Number);
+    const versionCode = major * 1000000 + minor * 1000 + patch;
+    const props = `// THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\ntauri.android.versionName=${version}\ntauri.android.versionCode=${versionCode}\n`;
+    fs.writeFileSync(androidProps, props);
+    updated.push("src-tauri/gen/android/app/tauri.properties");
+  }
+}
+
+console.log(`Synced [${target}] version to ${version}: ${updated.join(", ")}`);
+if (target === "all" || target === "windows") {
+  console.log("Next: run `cargo check --manifest-path src-tauri/Cargo.toml` (refreshes Cargo.lock) and update CHANGELOG.md.");
+} else {
+  console.log("Next: update CHANGELOG.md and tag `android-v" + version + "`.");
+}

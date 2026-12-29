@@ -83,7 +83,10 @@ pub async fn export_exam_sprint_pack(
 #[tauri::command]
 pub async fn check_app_update() -> AppResult<AppUpdateInfo> {
     tauri::async_runtime::spawn_blocking(|| {
-        updater::check_for_update_blocking(env!("CARGO_PKG_VERSION"), updater::current_platform())
+        updater::check_for_update_blocking(
+            updater::current_app_version(),
+            updater::current_platform(),
+        )
     })
     .await
     .map_err(|err| AppError::Validation(format!("检查更新任务中断：{err}")))?
@@ -93,4 +96,354 @@ pub async fn check_app_update() -> AppResult<AppUpdateInfo> {
 #[tauri::command]
 pub fn open_external_url(url: String) -> AppResult<()> {
     updater::open_external_url(&url)
+}
+
+#[tauri::command]
+pub fn get_timetable(state: State<'_, AppState>) -> AppResult<Option<String>> {
+    state.db.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = 'timetable_v1'")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let val: String = row.get(0)?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+#[tauri::command]
+pub fn save_timetable(state: State<'_, AppState>, payload_json: String) -> AppResult<()> {
+    state.db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('timetable_v1', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![payload_json],
+        )?;
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 课表网页直连抓取（绕过 WebView 的 CORS 限制）
+// ---------------------------------------------------------------------------
+
+use std::io::Read;
+use std::time::Duration;
+
+/// 连接超时：10 秒。
+const TIMETABLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 读取 / 整体超时：15 秒。
+const TIMETABLE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// 响应体大小上限：4 MB。
+const TIMETABLE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// 课表网页地址最大长度。
+const TIMETABLE_MAX_URL_LEN: usize = 2048;
+/// 常见桌面浏览器 UA，避免教务系统按 UA 拒绝访问。
+const TIMETABLE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 NoteForge/1.3";
+
+/// 校验课表网页地址：只允许 http / https，拒绝空白、控制字符与超长链接。
+pub fn validate_timetable_url(url: &str) -> AppResult<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation(
+            "请输入课表网页地址（http:// 或 https://）".to_string(),
+        ));
+    }
+    if trimmed.len() > TIMETABLE_MAX_URL_LEN {
+        return Err(AppError::Validation(
+            "课表网页地址过长，请检查链接是否完整".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(AppError::Validation(
+            "课表网页地址包含空白或控制字符，请检查链接".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(stripped) = lower.strip_prefix("https://") {
+        stripped
+    } else if let Some(stripped) = lower.strip_prefix("http://") {
+        stripped
+    } else {
+        return Err(AppError::Validation(
+            "仅支持 http:// 或 https:// 开头的课表网页地址".to_string(),
+        ));
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(AppError::Validation(
+            "课表网页地址缺少域名，请检查链接".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 当响应体不是合法 UTF-8（如 GBK / GB2312 教务系统页面）时，用该前缀标记「原始字节」。
+/// 字节以 latin1（0x00-0xFF 一一对应 U+0000-U+00FF）无损编码，前端用 TextDecoder 按 GBK 解码。
+pub const RAW_BYTES_MARKER: &str = "__NOTEFORGE_RAW_BYTES__:";
+
+/// 把响应字节转为文本：UTF-8 直接返回；否则返回「标记 + latin1 字节串」交由前端解码。
+pub fn decode_timetable_body(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            let mut out = String::with_capacity(RAW_BYTES_MARKER.len() + bytes.len());
+            out.push_str(RAW_BYTES_MARKER);
+            for byte in bytes {
+                out.push(*byte as char);
+            }
+            out
+        }
+    }
+}
+
+fn describe_timetable_fetch_error(err: &attohttpc::Error) -> String {
+    let text = err.to_string();
+    let lower = text.to_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "课表网页请求超时（15 秒），请检查网络或稍后重试".to_string()
+    } else if lower.contains("dns") {
+        "课表网页域名无法解析，请检查链接是否正确".to_string()
+    } else {
+        format!("课表网页抓取失败：{text}")
+    }
+}
+
+/// 同步抓取课表网页文本（HTML / ICS / JSON / CSV），限制 15s 超时与 4MB 响应体。
+pub fn fetch_timetable_url_blocking(url: &str) -> AppResult<String> {
+    let target = validate_timetable_url(url)?;
+    let mut req = attohttpc::RequestBuilder::try_new(attohttpc::Method::GET, target.as_str())
+        .map_err(|err| AppError::Validation(format!("课表网页地址无效：{err}")))?;
+    req = req
+        .try_header("User-Agent", TIMETABLE_USER_AGENT)
+        .and_then(|r| {
+            r.try_header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,text/calendar,application/json;q=0.8,*/*;q=0.7",
+            )
+        })
+        .and_then(|r| r.try_header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6"))
+        .map_err(|_| AppError::Validation("课表抓取失败：无法构造请求头".to_string()))?;
+    let response = req
+        .connect_timeout(TIMETABLE_CONNECT_TIMEOUT)
+        .read_timeout(TIMETABLE_READ_TIMEOUT)
+        .timeout(TIMETABLE_READ_TIMEOUT)
+        .send()
+        .map_err(|err| AppError::Validation(describe_timetable_fetch_error(&err)))?;
+
+    let (status, _headers, reader) = response.split();
+    let code = status.as_u16();
+    if !(200..300).contains(&code) {
+        return Err(AppError::Validation(format!(
+            "课表网页返回异常状态（HTTP {code}），可能需要先在浏览器中登录教务系统"
+        )));
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut limited = reader.take((TIMETABLE_MAX_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|err| AppError::Validation(format!("读取课表网页内容失败：{err}")))?;
+    if buf.len() > TIMETABLE_MAX_BYTES {
+        return Err(AppError::Validation(
+            "课表网页内容超过 4 MB 上限，请改用 .ics 订阅链接或粘贴课表文本".to_string(),
+        ));
+    }
+    Ok(decode_timetable_body(&buf))
+}
+
+/// 直连抓取课表网页文本，供「网页导入」使用（规避 WebView CORS）。
+#[tauri::command]
+pub async fn fetch_timetable_url(url: String) -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || fetch_timetable_url_blocking(&url))
+        .await
+        .map_err(|err| AppError::Validation(format!("课表抓取任务中断：{err}")))?
+}
+
+// ---------------------------------------------------------------------------
+// v1.5 英文精读：在线查词（绕过 WebView CORS，免费词典接口）
+// ---------------------------------------------------------------------------
+
+/// 查词请求连接超时。
+const LOOKUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 查词请求读取 / 整体超时：10 秒。
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// 词典 JSON 响应体上限：512 KB。
+const LOOKUP_MAX_BYTES: usize = 512 * 1024;
+/// 英文单词最大长度。
+const LOOKUP_MAX_WORD_LEN: usize = 48;
+
+/// 清理并校验待查询的英文单词：去首尾标点、转小写，仅允许英文字母与词内连字符 / 撇号。
+pub fn normalize_lookup_word(raw: &str) -> AppResult<String> {
+    let lower = raw.trim().to_lowercase().replace(['\u{2019}', '\u{2018}'], "'");
+    let trimmed = lower.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'' && c != '-');
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("请输入要查询的英文单词".to_string()));
+    }
+    if trimmed.len() > LOOKUP_MAX_WORD_LEN {
+        return Err(AppError::Validation("单词过长，最多查询 48 个字符".to_string()));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-')
+    {
+        return Err(AppError::Validation(
+            "仅支持查询英文单词（字母、连字符或撇号）".to_string(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_alphabetic())
+        .unwrap_or(false)
+    {
+        return Err(AppError::Validation("请输入有效的英文单词".to_string()));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn percent_encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// 免费词典接口地址（Free Dictionary API）。
+pub fn lookup_word_url(word: &str) -> String {
+    format!(
+        "https://api.dictionaryapi.dev/api/v2/entries/en/{}",
+        percent_encode_path_segment(word)
+    )
+}
+
+fn describe_lookup_error(err: &attohttpc::Error) -> String {
+    let text = err.to_string();
+    let lower = text.to_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "查词请求超时（10 秒），请检查网络或稍后重试".to_string()
+    } else if lower.contains("dns") {
+        "词典服务域名无法解析，请检查网络连接".to_string()
+    } else {
+        format!("在线查词失败：{text}")
+    }
+}
+
+/// 同步请求免费词典并返回原始 JSON 文本（10s 超时、512KB 上限）。
+pub fn lookup_word_blocking(word: &str) -> AppResult<String> {
+    let clean = normalize_lookup_word(word)?;
+    let url = lookup_word_url(&clean);
+    let mut req = attohttpc::RequestBuilder::try_new(attohttpc::Method::GET, url.as_str())
+        .map_err(|err| AppError::Validation(format!("词典请求地址无效：{err}")))?;
+    req = req
+        .try_header("User-Agent", TIMETABLE_USER_AGENT)
+        .and_then(|r| r.try_header("Accept", "application/json"))
+        .map_err(|_| AppError::Validation("在线查词失败：无法构造请求头".to_string()))?;
+    let response = req
+        .connect_timeout(LOOKUP_CONNECT_TIMEOUT)
+        .read_timeout(LOOKUP_TIMEOUT)
+        .timeout(LOOKUP_TIMEOUT)
+        .send()
+        .map_err(|err| AppError::Validation(describe_lookup_error(&err)))?;
+
+    let (status, _headers, reader) = response.split();
+    let code = status.as_u16();
+    if code == 404 {
+        return Err(AppError::Validation(format!("词典中未查到「{clean}」")));
+    }
+    if !(200..300).contains(&code) {
+        return Err(AppError::Validation(format!(
+            "在线词典返回异常状态（HTTP {code}）"
+        )));
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut limited = reader.take((LOOKUP_MAX_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|err| AppError::Validation(format!("读取词典响应失败：{err}")))?;
+    if buf.len() > LOOKUP_MAX_BYTES {
+        return Err(AppError::Validation("词典响应过大，已停止解析".to_string()));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 在线查词，返回词典原始 JSON 文本；失败时由前端回退 AI 语境释义。
+#[tauri::command]
+pub async fn lookup_word_online(word: String) -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || lookup_word_blocking(&word))
+        .await
+        .map_err(|err| AppError::Validation(format!("查词任务中断：{err}")))?
+}
+
+#[cfg(test)]
+mod timetable_fetch_tests {
+    use super::*;
+
+    #[test]
+    fn validate_timetable_url_accepts_http_and_https() {
+        assert_eq!(
+            validate_timetable_url("  https://jw.example.edu.cn/kb?x=1  ").unwrap(),
+            "https://jw.example.edu.cn/kb?x=1"
+        );
+        assert_eq!(
+            validate_timetable_url("http://127.0.0.1:8080/calendar.ics").unwrap(),
+            "http://127.0.0.1:8080/calendar.ics"
+        );
+    }
+
+    #[test]
+    fn validate_timetable_url_rejects_unsafe_input() {
+        assert!(validate_timetable_url("").is_err());
+        assert!(validate_timetable_url("   ").is_err());
+        assert!(validate_timetable_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_timetable_url("ftp://jw.example.edu.cn/kb").is_err());
+        assert!(validate_timetable_url("javascript:alert(1)").is_err());
+        assert!(validate_timetable_url("https://").is_err());
+        assert!(validate_timetable_url("https://jw.example.edu.cn/a b").is_err());
+        assert!(validate_timetable_url(&format!("https://a.cn/{}", "x".repeat(2100))).is_err());
+    }
+
+    #[test]
+    fn decode_timetable_body_keeps_utf8() {
+        let body = "<html><body>高等数学</body></html>".as_bytes();
+        assert_eq!(decode_timetable_body(body), "<html><body>高等数学</body></html>");
+    }
+
+    #[test]
+    fn normalize_lookup_word_cleans_and_rejects_unsafe_input() {
+        assert_eq!(normalize_lookup_word("  “Resilience,” ").unwrap(), "resilience");
+        assert_eq!(normalize_lookup_word("well-being").unwrap(), "well-being");
+        assert_eq!(normalize_lookup_word("don't").unwrap(), "don't");
+        assert_eq!(normalize_lookup_word("don’t").unwrap(), "don't");
+        assert!(normalize_lookup_word("").is_err());
+        assert!(normalize_lookup_word("   ").is_err());
+        assert!(normalize_lookup_word("高等数学").is_err());
+        assert!(normalize_lookup_word("hello world").is_err());
+        assert!(normalize_lookup_word("a; rm -rf").is_err());
+        assert!(normalize_lookup_word(&"a".repeat(60)).is_err());
+        assert_eq!(
+            lookup_word_url("don't"),
+            "https://api.dictionaryapi.dev/api/v2/entries/en/don%27t"
+        );
+    }
+
+    #[test]
+    fn decode_timetable_body_marks_non_utf8_bytes() {
+        // GBK 编码的「课表」
+        let body: Vec<u8> = vec![0xBF, 0xCE, 0xB1, 0xED];
+        let decoded = decode_timetable_body(&body);
+        assert!(decoded.starts_with(RAW_BYTES_MARKER));
+        let payload: Vec<u32> = decoded[RAW_BYTES_MARKER.len()..]
+            .chars()
+            .map(|c| c as u32)
+            .collect();
+        assert_eq!(payload, vec![0xBF, 0xCE, 0xB1, 0xED]);
+    }
 }

@@ -1,0 +1,228 @@
+name: Release Android
+
+# android-v* tag 推送或手动触发 → 校验 Android 版本一致 → 前端构建与纯函数校验 → 构建 APK → 创建独立 GitHub Release。
+# 独立于 Windows EXE 发版（make_latest: false，不影响旧版桌面端 /releases/latest）；Windows 发版见 .github/workflows/release-windows.yml。
+on:
+  push:
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 Android tag（如 android-v1.2.0）；留空则使用 android-v<tauri.android.conf.json 版本>"
+        required: false
+        default: ""
+        type: string
+      allow_android_debug:
+        description: "未配置 Android 签名 secrets 时，允许构建 debug APK 并发布"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 1) 解析 android-v* tag 并校验 src-tauri/tauri.android.conf.json 版本一致；检测签名模式。
+  prepare:
+    name: Validate Android tag + signing mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      android_mode: ${{ steps.android.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-}"
+            if [ -z "$TAG" ]; then
+              TAG="android-v$(node -p "require('./src-tauri/tauri.android.conf.json').version")"
+            fi
+          else
+            TAG="$REF_NAME"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Android release tag: $TAG"
+
+      - name: Check Android tag matches tauri.android.conf.json
+        id: version
+        run: node scripts/check-release-tag.mjs --target android "${{ steps.tag.outputs.tag }}"
+
+      - name: Detect Android signing mode
+        id: android
+        shell: bash
+        env:
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ALLOW_ANDROID_DEBUG: ${{ vars.ALLOW_ANDROID_DEBUG }}
+          INPUT_ALLOW_ANDROID_DEBUG: ${{ inputs.allow_android_debug }}
+        run: |
+          if [ -n "${ANDROID_KEY_BASE64:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            MODE=release
+          elif [ "${ALLOW_ANDROID_DEBUG:-false}" = "true" ] || [ "${INPUT_ALLOW_ANDROID_DEBUG:-false}" = "true" ]; then
+            MODE=debug
+          else
+            echo "::error::未配置 Android 签名 secrets（ANDROID_KEY_BASE64 / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD），且未开启 ALLOW_ANDROID_DEBUG / allow_android_debug"
+            exit 1
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "Android build mode: $MODE"
+
+  # 2) 构建 Android APK（先跑前端 build + pure 单测，避免明显回归进入打包）。
+  build-android:
+    name: Build Android APK (${{ needs.prepare.outputs.android_mode }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Java (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Setup Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-37.0 build-tools;36.1.0 ndk;${{ env.NDK_VERSION }}"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Frontend build + pure unit tests
+        run: npm run build && node --experimental-strip-types qa/pure.mjs
+
+      - name: Build signed release APK
+        if: needs.prepare.outputs.android_mode == 'release'
+        shell: bash
+        env:
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          export ANDROID_NDK_HOME="${NDK_HOME}"
+          npm run tauri -- android build --apk --target aarch64
+
+      - name: Build debug APK
+        if: needs.prepare.outputs.android_mode == 'debug'
+        shell: bash
+        run: |
+          export NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          export ANDROID_NDK_HOME="${NDK_HOME}"
+          npm run tauri -- android build --apk --debug --target aarch64
+
+      - name: Collect APK assets + generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          OUT="release-assets-android"
+          mkdir -p "$OUT"
+          mapfile -t APKS < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' ! -name '*unsigned*' | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::未找到构建产物 APK"
+            exit 1
+          fi
+          for apk in "${APKS[@]}"; do
+            base="$(basename "$apk" .apk)"
+            cp "$apk" "$OUT/NoteForge_${VERSION}_android_${base}.apk"
+          done
+          cd "$OUT"
+          for file in $(find . -maxdepth 1 -type f -printf '%f\n' | sort); do
+            sha256sum -- "$file"
+          done > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload Android release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: release-assets-android/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # 3) 创建 Android 独立 GitHub Release（make_latest: false，由新版 Android 客户端按 android-v* 识别）。
+  publish-release:
+    name: Publish Android GitHub Release
+    needs: [prepare, build-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android assets
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-assets
+          path: release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: NoteForge Android v${{ needs.prepare.outputs.version }}
+          generate_release_notes: true
+          make_latest: false
+          allowUpdates: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write release summary
+        shell: bash
+        run: |
+          {
+            echo "## NoteForge Android ${{ needs.prepare.outputs.tag }} (${{ needs.prepare.outputs.android_mode }})"
+            echo ""
+            echo "| 文件 | SHA-256 |"
+            echo "|---|---|"
+            while read -r hash name; do
+              echo "| \`$name\` | \`$hash\` |"
+            done < release-assets/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"

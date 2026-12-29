@@ -26,6 +26,8 @@ export interface RawNativeInkStroke {
 
 export interface MappedNativeStroke {
   key: string;
+  /** Original 0-based index in `noteforge_ink/*.json`'s `strokes` array. */
+  sourceIndex: number;
   annoType: "ink" | "highlight";
   color: string;
   /** Normalized (0..1) coordinates relative to a single page. */
@@ -170,6 +172,7 @@ export function mapContinuousNativeInkToPages(
       }
       list.push({
         key: `native-${sIdx}-${segmentIdx}`,
+        sourceIndex: sIdx,
         annoType,
         color: cssColor,
         points: activePoints,
@@ -237,6 +240,7 @@ export function mapScratchNativeInkToPage(
 
   return strokes.map((s, idx) => ({
     key: `native-scratch-${idx}`,
+    sourceIndex: idx,
     annoType: s.tool === "HIGHLIGHTER" ? "highlight" : "ink",
     color: argbIntToCssColor(s.color),
     points: s.points.map(([x, y]) => [

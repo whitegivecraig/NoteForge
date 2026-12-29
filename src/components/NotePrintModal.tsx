@@ -51,12 +51,12 @@ export function NotePrintModal({
       aria-modal="true"
       aria-label="打印与导出 PDF 预览"
       data-testid="note-print-modal"
-      className="nf-print-overlay fixed inset-0 z-50 flex items-center justify-center bg-ink-900/50 p-3 backdrop-blur-sm sm:p-6"
+      className="nf-print-overlay fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-3 backdrop-blur-sm sm:p-6"
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="nf-print-shell flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-ink-900/15 bg-paper-50 shadow-2xl">
+      <div className="nf-print-shell flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-ink-900/15 bg-paper-50 shadow-lift">
         <header className="nf-print-chrome flex flex-wrap items-center justify-between gap-2 border-b border-ink-900/10 bg-paper-100/90 px-4 py-3">
           <div className="min-w-0">
             <h2 className="font-display text-base font-bold text-ink-900">
@@ -89,7 +89,18 @@ export function NotePrintModal({
             <button
               type="button"
               data-testid="note-print-trigger"
-              onClick={() => window.print()}
+              onClick={() => {
+                const nativeBridge = (
+                  window as unknown as {
+                    NoteForgeNative?: { printCurrentPage?: (jobName: string) => boolean };
+                  }
+                ).NoteForgeNative;
+                if (nativeBridge?.printCurrentPage) {
+                  nativeBridge.printCurrentPage(title || "NoteForge-导出");
+                } else {
+                  window.print();
+                }
+              }}
               className="btn-primary !px-3.5 !py-1.5 text-xs"
             >
               打印 / 另存为 PDF

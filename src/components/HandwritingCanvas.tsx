@@ -6,6 +6,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { api, type AnnotationItem, type AnnotationType } from "../lib/api";
 import { errorMessage } from "../lib/format";
 import type { MappedNativeStroke } from "../lib/nativeInk";
@@ -152,8 +153,20 @@ export interface HandwritingCanvasProps {
   onStrokeSaved: (item: AnnotationItem) => void;
   onAnnotationsCleared: () => void;
   onUndoLast: (id: string) => Promise<void>;
-  /** When true, renders a slim fixed left vertical pen rail (TouchNotes style). */
+  /** When true, renders a slim left vertical pen rail (TouchNotes style) while enabled. */
   railMode?: boolean;
+  /** Optional flex-row host element in the parent reader so the rail sits cleanly below the top bar without overlapping content. */
+  railContainer?: HTMLElement | null;
+  /**
+   * Unified reader rail (parity with the Android native ink page's left rail):
+   * adds a top 「划词」 entry and, while 划词 mode is active, lets tapping any
+   * pen tool / width / color switch the reader back to 手写 mode.
+   */
+  selectMode?: {
+    active: boolean;
+    onSelect: () => void;
+    onEnterInk: () => void;
+  };
   /** When true, renders only the raw <canvas> without its own toolbar or rail (for multi-page PDF stacks). */
   hideChrome?: boolean;
   /** Optional shared tool state controlled by parent when hideChrome is true. */
@@ -164,8 +177,10 @@ export interface HandwritingCanvasProps {
   };
   /** Double-tap pen/eraser toggle; when omitted the canvas toggles its local mode. */
   onToggleEraser?: () => void;
-  /** Read-only strokes projected from Android native ink (`noteforge_ink/*.json`). */
+  /** Strokes projected from Android native ink (`noteforge_ink/*.json`). */
   readonlyStrokes?: MappedNativeStroke[];
+  /** Optional handler to erase a synced Android native stroke by its source index. */
+  onEraseNativeStroke?: (sourceIndex: number) => void;
 }
 
 export function HandwritingCanvas({
@@ -179,10 +194,13 @@ export function HandwritingCanvas({
   onAnnotationsCleared,
   onUndoLast,
   railMode = false,
+  railContainer = null,
+  selectMode,
   hideChrome = false,
   externalTool,
   onToggleEraser,
   readonlyStrokes,
+  onEraseNativeStroke,
 }: HandwritingCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveStrokeRef = useRef<DrawableStroke | null>(null);
@@ -428,8 +446,23 @@ export function HandwritingCanvas({
             });
         }
       }
+      if (onEraseNativeStroke && readonlyStrokes && readonlyStrokes.length > 0) {
+        const hitIndices = new Set<number>();
+        for (const ns of readonlyStrokes) {
+          if (hitIndices.has(ns.sourceIndex)) continue;
+          const hit = ns.points.some(([px, py]) => {
+            const dx = px - pt[0];
+            const dy = py - pt[1];
+            return dx * dx + dy * dy <= hitRadiusSq;
+          });
+          if (hit) {
+            hitIndices.add(ns.sourceIndex);
+            onEraseNativeStroke(ns.sourceIndex);
+          }
+        }
+      }
     },
-    [savedStrokes, onUndoLast],
+    [savedStrokes, onUndoLast, onEraseNativeStroke, readonlyStrokes],
   );
 
   const isPenEraserEvent = (event: ReactPointerEvent<HTMLCanvasElement>) =>
@@ -863,103 +896,121 @@ export function HandwritingCanvas({
   }
 
   if (railMode) {
-    return (
-      <>
-        <div
-          aria-label="手写工具栏"
-          className="pointer-events-auto fixed bottom-0 left-0 top-12 z-50 flex w-12 flex-col items-center gap-2 overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-3 shadow-sm"
-        >
-          <button
-            type="button"
-            onClick={() => setMode("pen")}
-            aria-pressed={mode === "pen"}
-            disabled={!enabled}
-            title="钢笔"
-            className={`grid h-9 w-9 place-items-center rounded-xl transition ${
-              mode === "pen"
-                ? "bg-ink-900 text-paper-50 shadow-sm"
-                : "text-ink-500 hover:bg-ink-900/[0.06]"
-            } disabled:opacity-40`}
-          >
-            <PenLineIcon className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode("highlighter")}
-            aria-pressed={mode === "highlighter"}
-            disabled={!enabled}
-            title="荧光笔"
-            className={`grid h-9 w-9 place-items-center rounded-xl transition ${
-              mode === "highlighter"
-                ? "bg-amber-400/35 ring-1 ring-amber-500/60"
-                : "hover:bg-ink-900/[0.06]"
-            } disabled:opacity-40`}
-          >
-            <span className="h-2.5 w-5 rounded-full bg-amber-500/80" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode("eraser")}
-            aria-pressed={mode === "eraser"}
-            disabled={!enabled}
-            title="橡皮擦"
-            className={`grid h-9 w-9 place-items-center rounded-xl transition ${
-              mode === "eraser"
-                ? "bg-vermilion-500/15 text-vermilion-600 ring-1 ring-vermilion-500/40"
-                : "text-ink-500 hover:bg-ink-900/[0.06]"
-            } disabled:opacity-40`}
-          >
-            <EraserIcon className="h-4 w-4" />
-          </button>
+    // 与 PDF 阅读器保持一致：仅在手写模式（enabled=true）下显示左侧笔栏；
+    // 划词模式下只保留只读笔迹画布，不残留笔栏也不遮挡正文/顶栏。
+    const inSelectMode = Boolean(selectMode?.active);
+    const toolEnabled = enabled || inSelectMode;
+    const ensureInkMode = () => {
+      if (inSelectMode) selectMode?.onEnterInk();
+    };
+    const railEl = enabled ? (
+      <aside
+        aria-label="手写工具栏"
+        className={
+          railContainer
+            ? "pointer-events-auto flex w-12 shrink-0 flex-col items-center overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-2.5"
+            : "pointer-events-auto fixed bottom-0 left-0 top-12 z-50 flex w-12 flex-col items-center overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-2.5"
+        }
+      >
+          {selectMode && (
+            <>
+              <button
+                type="button"
+                onClick={() => selectMode.onSelect()}
+                aria-pressed={inSelectMode}
+                title="划词"
+                aria-label="划词"
+                className={`nf-compact-btn grid h-9 w-[38px] shrink-0 place-items-center rounded-lg text-[10.5px] font-bold transition ${
+                  inSelectMode
+                    ? "bg-ink-600 text-paper-50 shadow-sm"
+                    : "bg-ink-500/10 text-ink-600 ring-1 ring-ink-500/20 hover:bg-ink-500/15"
+                }`}
+              >
+                划词
+              </button>
+              <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
+            </>
+          )}
 
-          <div className="my-1 h-px w-6 bg-ink-900/10" />
+          {(
+            [
+              { id: "pen", short: "笔", label: "钢笔" },
+              { id: "highlighter", short: "荧", label: "荧光笔" },
+              { id: "eraser", short: "擦", label: "橡皮擦" },
+            ] as const
+          ).map((tool) => {
+            const active = !inSelectMode && mode === tool.id;
+            return (
+              <button
+                key={tool.id}
+                type="button"
+                onClick={() => {
+                  ensureInkMode();
+                  setMode(tool.id);
+                }}
+                aria-pressed={active}
+                disabled={!toolEnabled}
+                title={tool.label}
+                aria-label={tool.label}
+                className={`nf-compact-btn mb-1.5 grid h-9 w-9 shrink-0 place-items-center rounded-lg text-[13px] font-bold transition ${
+                  active ? "bg-ink-900 text-paper-50 shadow-sm" : "text-ink-500 hover:bg-ink-900/[0.06]"
+                } disabled:opacity-40`}
+              >
+                {tool.short}
+              </button>
+            );
+          })}
+
+          <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
 
           {LINE_WIDTHS.map((option) => (
             <button
               key={option}
               type="button"
-              onClick={() => setLineWidth(option)}
-              disabled={!enabled}
+              onClick={() => {
+                ensureInkMode();
+                setLineWidth(option);
+              }}
+              disabled={!toolEnabled}
               title={`线宽 ${option}`}
               aria-label={`线宽 ${option}`}
               aria-pressed={lineWidth === option}
-              className={`grid h-8 w-8 place-items-center rounded-lg transition ${
-                lineWidth === option ? "bg-paper-50 shadow-sm ring-1 ring-ink-900/15" : "hover:bg-paper-50/70"
+              className={`nf-compact-btn mb-1 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-lg transition ${
+                lineWidth === option ? "bg-paper-50 shadow-sm ring-1 ring-ink-900/20" : "hover:bg-ink-900/[0.04]"
               } disabled:opacity-40`}
             >
               <span
-                className="block rounded-full bg-ink-800"
-                style={{ width: option * 2 + 2, height: option * 2 + 2 }}
+                className="block rounded-full bg-ink-900"
+                style={{ width: option * 1.8 + 3, height: option * 1.8 + 3 }}
               />
             </button>
           ))}
 
-          <div className="my-1 h-px w-6 bg-ink-900/10" />
+          <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
 
           {PEN_COLORS.map((option) => (
             <button
               key={option.value}
               type="button"
-              onClick={() => setColor(option.value)}
-              disabled={!enabled}
+              onClick={() => {
+                ensureInkMode();
+                setColor(option.value);
+              }}
+              disabled={!toolEnabled}
               title={option.label}
               aria-label={`${option.label} ${option.value}`}
               aria-pressed={color === option.value}
-              className={`grid h-8 w-8 place-items-center rounded-full border-2 transition ${
+              className={`nf-compact-btn mb-2.5 h-[26px] w-[26px] shrink-0 rounded-full transition disabled:opacity-40 ${
                 color === option.value
-                  ? "border-ink-900"
-                  : "border-transparent hover:border-ink-900/20"
-              } disabled:opacity-40`}
-            >
-              <span
-                className="h-4 w-4 rounded-full"
-                style={{ backgroundColor: option.value }}
-              />
-            </button>
+                  ? "border-[3px] border-ink-900"
+                  : "border border-black/15 hover:border-ink-900/35"
+              }`}
+              style={{ backgroundColor: option.value }}
+            />
           ))}
 
-          <div className="my-1 h-px w-6 bg-ink-900/10" />
-          <div className="flex flex-col items-center gap-1.5 pt-1">
+          <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
+          <div className="flex shrink-0 flex-col items-center gap-1.5 pt-1">
             {busy && <LoaderIcon className="h-3.5 w-3.5 animate-spin text-ink-400" />}
             <button
               type="button"
@@ -967,7 +1018,7 @@ export function HandwritingCanvas({
               disabled={!enabled || !canUndo || undoing}
               title="撤销"
               aria-label="撤销"
-              className="grid h-8 w-8 place-items-center rounded-lg text-sm font-bold text-ink-600 hover:bg-ink-900/[0.06] disabled:opacity-35"
+              className="nf-compact-btn grid h-8 w-8 place-items-center rounded-lg text-sm font-bold text-ink-600 hover:bg-ink-900/[0.06] disabled:opacity-35"
             >
               ↶
             </button>
@@ -977,7 +1028,7 @@ export function HandwritingCanvas({
               disabled={!enabled || redoStack.length === 0 || redoing}
               title="重做"
               aria-label="重做"
-              className="grid h-8 w-8 place-items-center rounded-lg text-sm font-bold text-ink-600 hover:bg-ink-900/[0.06] disabled:opacity-35"
+              className="nf-compact-btn grid h-8 w-8 place-items-center rounded-lg text-sm font-bold text-ink-600 hover:bg-ink-900/[0.06] disabled:opacity-35"
             >
               ↷
             </button>
@@ -987,14 +1038,19 @@ export function HandwritingCanvas({
               disabled={!enabled || clearing || savedStrokes.length === 0}
               title={confirmClear ? "再次点击确认清空本页" : "清空本页"}
               aria-label={confirmClear ? "确认清空本页" : "清空本页"}
-              className={`grid h-8 w-8 place-items-center rounded-lg transition hover:bg-vermilion-500/10 disabled:opacity-35 ${
+              className={`nf-compact-btn grid h-8 w-8 place-items-center rounded-lg transition hover:bg-vermilion-500/10 disabled:opacity-35 ${
                 confirmClear ? "bg-vermilion-500/15 text-vermilion-600" : "text-ink-500"
               }`}
             >
               <TrashIcon className="h-3.5 w-3.5" />
             </button>
           </div>
-        </div>
+      </aside>
+    ) : null;
+
+    return (
+      <>
+        {railEl && (railContainer ? createPortal(railEl, railContainer) : railEl)}
 
         <canvas
           ref={canvasRef}

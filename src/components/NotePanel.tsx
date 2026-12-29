@@ -55,6 +55,7 @@ import {
 } from "../lib/mistake";
 import { draftFlashcardFromNote } from "../lib/flashcardDrafts";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
+import { SpeakButton } from "./SpeakButton";
 
 interface NotePanelProps {
   courses: Course[];
@@ -973,11 +974,13 @@ function NoteEditForm({
       <div className="mt-3 block">
         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold text-ink-500">正文</span>
-          <div
-            role="group"
-            aria-label="正文视图"
-            className="inline-flex items-center gap-0.5 rounded-lg border border-ink-900/10 bg-paper-100/80 p-0.5"
-          >
+          <div className="flex items-center gap-1.5">
+            <SpeakButton text={`${title}。\n${contentMd}`} label="朗读正文" />
+            <div
+              role="group"
+              aria-label="正文视图"
+              className="inline-flex items-center gap-0.5 rounded-lg border border-ink-900/10 bg-paper-100/80 p-0.5"
+            >
             {(
               [
                 { id: "preview", label: "预览" },
@@ -999,6 +1002,7 @@ function NoteEditForm({
                 {opt.label}
               </button>
             ))}
+            </div>
           </div>
         </div>
 
@@ -1663,7 +1667,7 @@ export function NotePanel({
           onChange={(event) => onSearchQueryChange(event.target.value)}
           type="search"
           enterKeyHint="search"
-          placeholder="搜索标题、正文或标签… (Ctrl+K)"
+          placeholder="搜索标题、正文或标签…"
           aria-label="搜索笔记"
           className="field !pl-10 !pr-11 [&::-webkit-search-cancel-button]:hidden"
           autoComplete="off"
@@ -2031,6 +2035,10 @@ export function NotePanel({
                       </h3>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      <SpeakButton
+                        text={`${note.title}。\n${note.contentMd}`}
+                        label={`朗读笔记「${note.title}」`}
+                      />
                       {onCreateFlashcard && (
                         <button
                           type="button"
