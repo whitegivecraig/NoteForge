@@ -1310,7 +1310,9 @@ check("v1.2 离线朗读：无 window 或无语音包时静默返回 { ok: false
 // v1.2 单词本（src/lib/vocab.ts）
 // ---------------------------------------------------------------------------
 
-const VOCAB_NOW = new Date("2026-12-29T08:00:00+08:00");
+// Use local 14:00 so subtracting 2–3 hours always stays on the same local calendar day
+// across UTC (GitHub Actions) and non-UTC developer timezones.
+const VOCAB_NOW = new Date(2026, 11, 29, 14, 0, 0);
 const vocabIso = (offsetMs) => new Date(VOCAB_NOW.getTime() + offsetMs).toISOString();
 const DAY = 24 * 60 * 60 * 1000;
 
