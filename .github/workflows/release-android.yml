@@ -14,7 +14,7 @@ on:
         default: ""
         type: string
       allow_android_debug:
-        description: "未配置 Android 签名 secrets 时，允许构建 debug APK 并发布"
+        description: "显式构建未开 R8 压缩的 debug APK（默认即使无正式签名也会走 Release R8 瘦身 + debug 签名回退）"
         required: false
         default: false
         type: boolean
@@ -77,16 +77,16 @@ jobs:
           ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ALLOW_ANDROID_DEBUG: ${{ vars.ALLOW_ANDROID_DEBUG }}
           INPUT_ALLOW_ANDROID_DEBUG: ${{ inputs.allow_android_debug }}
         run: |
-          if [ -n "${ANDROID_KEY_BASE64:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
-            MODE=release
-          elif [ "${ALLOW_ANDROID_DEBUG:-false}" = "true" ] || [ "${INPUT_ALLOW_ANDROID_DEBUG:-false}" = "true" ]; then
+          if [ "${INPUT_ALLOW_ANDROID_DEBUG:-false}" = "true" ]; then
             MODE=debug
+          elif [ -n "${ANDROID_KEY_BASE64:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            MODE=release-signed
           else
-            echo "::error::未配置 Android 签名 secrets（ANDROID_KEY_BASE64 / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD），且未开启 ALLOW_ANDROID_DEBUG / allow_android_debug"
-            exit 1
+            # build.gradle.kts 已开启 Release R8 极限瘦身并在缺少 keystore.properties 时自动回退 debug 签名，
+            # 因此无需正式 keystore 也能直接产出可安装的瘦身 Release APK。
+            MODE=release-debug-signed
           fi
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
           echo "Android build mode: $MODE"
@@ -135,19 +135,41 @@ jobs:
       - name: Frontend build + pure unit tests
         run: npm run build && node --experimental-strip-types qa/pure.mjs
 
-      - name: Build signed release APK
-        if: needs.prepare.outputs.android_mode == 'release'
+      - name: Prepare Android release keystore
+        if: needs.prepare.outputs.android_mode == 'release-signed'
         shell: bash
         env:
           ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEY_DIR="src-tauri/gen/android"
+          printf '%s' "$ANDROID_KEY_BASE64" | tr -d '\r\n' | base64 --decode > "${KEY_DIR}/release.keystore"
+          STORE_PW="${ANDROID_STORE_PASSWORD:-$ANDROID_KEY_PASSWORD}"
+          cat > "${KEY_DIR}/keystore.properties" <<EOF
+          storeFile=release.keystore
+          storePassword=${STORE_PW}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+
+      - name: Build release APK (R8 slim)
+        if: needs.prepare.outputs.android_mode == 'release-signed' || needs.prepare.outputs.android_mode == 'release-debug-signed'
+        shell: bash
         run: |
           export NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"
           export ANDROID_NDK_HOME="${NDK_HOME}"
           npm run tauri -- android build --apk --target aarch64
 
-      - name: Build debug APK
+      - name: Clean temporary Android keystore
+        if: always() && needs.prepare.outputs.android_mode == 'release-signed'
+        shell: bash
+        run: |
+          rm -f src-tauri/gen/android/release.keystore src-tauri/gen/android/keystore.properties
+
+      - name: Build debug APK (unminified)
         if: needs.prepare.outputs.android_mode == 'debug'
         shell: bash
         run: |
