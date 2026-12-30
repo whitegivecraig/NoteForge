@@ -32,29 +32,34 @@ for (let i = 0; i < args.length; i += 1) {
 }
 
 if (expectedTarget === "desktop" || expectedTarget === "win") expectedTarget = "windows";
-if (expectedTarget && !["windows", "android"].includes(expectedTarget)) {
-  fail(`不支持的 --target「${expectedTarget}」，仅支持 windows 或 android`);
+if (expectedTarget && !["windows", "linux", "android"].includes(expectedTarget)) {
+  fail(`不支持的 --target「${expectedTarget}」，仅支持 windows、linux 或 android`);
 }
 
 let platform = "";
 let version = "";
 
 const androidMatch = /^android-v(\d+\.\d+\.\d+)$/.exec(rawTag);
+const linuxMatch = /^linux-v(\d+\.\d+\.\d+)$/.exec(rawTag);
 const winMatch = /^(?:(?:win|windows)-)?v(\d+\.\d+\.\d+)$/.exec(rawTag);
 
 if (androidMatch) {
   platform = "android";
   version = androidMatch[1];
+} else if (linuxMatch) {
+  platform = "linux";
+  version = linuxMatch[1];
 } else if (winMatch) {
   platform = "windows";
   version = winMatch[1];
 } else {
   fail(
-    `tag「${rawTag || "(空)"}」不是有效的发布 tag，应为 vX.Y.Z / win-vX.Y.Z（Windows）或 android-vX.Y.Z（Android）`,
+    `tag「${rawTag || "(空)"}」不是有效的发布 tag，应为 vX.Y.Z / win-vX.Y.Z（Windows）、linux-vX.Y.Z（Linux）或 android-vX.Y.Z（Android）`,
   );
 }
 
-if (expectedTarget && platform !== expectedTarget) {
+// A generic `vX.Y.Z` tag is allowed to trigger both Windows and Linux release pipelines.
+if (expectedTarget && platform !== expectedTarget && !(expectedTarget === "linux" && /^v\d+\.\d+\.\d+$/.test(rawTag))) {
   fail(`tag「${rawTag}」属于 ${platform} 平台，与当前流水线目标 ${expectedTarget} 不匹配`);
 }
 
@@ -62,7 +67,7 @@ const root = process.cwd();
 const recorded = {};
 const warnings = [];
 
-if (platform === "windows") {
+if (platform === "windows" || platform === "linux") {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
   const cargo = fs.readFileSync(path.join(root, "src-tauri", "Cargo.toml"), "utf8");
   const cargoVersion = cargo.match(/^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1];

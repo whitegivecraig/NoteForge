@@ -30,6 +30,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use base64::Engine as _;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter};
 
 use crate::db::{sync, sync_v2, Database};
@@ -163,15 +164,18 @@ impl PairingGuard {
 }
 
 /// Tauri-managed snapshot of the LAN hub state for the settings UI.
+#[cfg(feature = "desktop")]
 pub struct LanSyncState {
     inner: Mutex<LanRuntime>,
 }
 
+#[cfg(feature = "desktop")]
 struct LanRuntime {
     info: LanSyncInfo,
     server: Option<LanServer>,
 }
 
+#[cfg(feature = "desktop")]
 impl LanSyncState {
     pub fn stopped() -> Self {
         Self {
@@ -190,6 +194,7 @@ impl LanSyncState {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn get_lan_sync_info(state: tauri::State<'_, LanSyncState>) -> LanSyncInfo {
     state.snapshot()
@@ -197,6 +202,7 @@ pub fn get_lan_sync_info(state: tauri::State<'_, LanSyncState>) -> LanSyncInfo {
 
 /// Starts the LAN hub on demand (never at app boot). Returns the hub info
 /// including the fresh pairing code that clients must present.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn start_lan_sync(
     app: AppHandle,
@@ -243,6 +249,7 @@ pub fn hub_enabled(db: &Database) -> bool {
 
 /// Resumes the LAN hub at desktop startup only if the user previously started
 /// it and never stopped it. First-run stays OFF (explicit opt-in + pairing code).
+#[cfg(feature = "desktop")]
 pub fn auto_start_if_enabled(app: AppHandle, state: &LanSyncState, db: &Arc<Database>) {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         return;
@@ -287,6 +294,7 @@ pub fn set_hub_enabled(db: &Database, enabled: bool) {
 }
 
 /// 重置配对码：生成新的 6 位码并持久化；服务运行中则用新码重启（已配对的平板需重新输入一次）。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn reset_lan_pairing_code(
     app: AppHandle,
@@ -325,6 +333,7 @@ pub fn reset_lan_pairing_code(
 
 /// Stops the running LAN hub (the persisted pairing code stays the same for next
 /// start) and remembers that the user wants it off, so boot won't auto-resume it.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn stop_lan_sync(
     state: tauri::State<'_, LanSyncState>,
@@ -375,6 +384,7 @@ fn lan_urls(port: u16) -> Vec<String> {
 /// Starts the built-in LAN hub on `0.0.0.0:8765` (or `NOTEFORGE_LAN_PORT`).
 /// Called from the explicit `start_lan_sync` command and, if the user left the
 /// hub enabled last session, from `auto_start_if_enabled` at boot.
+#[cfg(feature = "desktop")]
 pub fn launch_lan_sync(app: AppHandle, db: Arc<Database>) -> Result<(LanSyncInfo, LanServer), LanSyncInfo> {
     let port = std::env::var("NOTEFORGE_LAN_PORT")
         .ok()
@@ -412,6 +422,46 @@ pub fn launch_lan_sync(app: AppHandle, db: Arc<Database>) -> Result<(LanSyncInfo
         pairing_code: Some(server.pairing_code.clone()),
     };
     Ok((info, server))
+}
+
+/// Public helper for headless CLI (`noteforge-mcp --sync-port`): starts the
+/// sync hub on `(bind_ip, port)` sharing `db` and `data_dir`, returning the
+/// running `LanServer` and effective 6-digit pairing code.
+pub fn start_headless_sync_hub(
+    bind_ip: IpAddr,
+    port: u16,
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    pairing_code_override: Option<String>,
+) -> io::Result<(LanServer, String)> {
+    let listener = TcpListener::bind((bind_ip, port))?;
+    let pairing_code = match pairing_code_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(code) => {
+            if !is_valid_pairing_code(code) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "配对码必须是 6 位数字",
+                ));
+            }
+            let _ = store_pairing_code(&db, code);
+            code.to_string()
+        }
+        None => load_or_create_pairing_code(&db),
+    };
+    let on_import: Callback = Arc::new(|report: SyncMergeReport| {
+        if report.changed_rows > 0 {
+            eprintln!(
+                "[noteforge-sync] merged bundle: {} rows changed",
+                report.changed_rows
+            );
+        }
+    });
+    let server = spawn_server(listener, db, data_dir, on_import, pairing_code.clone());
+    Ok((server, pairing_code))
 }
 
 type Callback = Arc<dyn Fn(SyncMergeReport) + Send + Sync>;

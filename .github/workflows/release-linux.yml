@@ -1,0 +1,236 @@
+name: Release Linux
+
+# v* 或 linux-v* tag 推送或手动触发 → 校验版本一致 → 构建：
+#   1) 纯无头 Rust MCP 二进制（零 GTK/WebKit 依赖，适合云服务器 24/7 常驻）
+#   2) Linux 桌面 GUI 安装包（.deb / .AppImage）
+# → 生成 SHA256SUMS.txt → 创建/更新 GitHub Release。
+on:
+  push:
+    tags:
+      - "v*"
+      - "linux-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 Linux tag（如 v2.1.0 或 linux-v2.1.0）；留空则使用 v<package.json 版本>"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Validate Linux tag + version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-}"
+            if [ -z "$TAG" ]; then
+              TAG="v$(node -p "require('./package.json').version")"
+            fi
+          else
+            TAG="$REF_NAME"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Linux release tag: $TAG"
+
+      - name: Check Linux tag matches package.json / Cargo.toml / tauri.conf.json
+        id: version
+        run: node scripts/check-release-tag.mjs --target linux "${{ steps.tag.outputs.tag }}"
+
+  build-linux-mcp:
+    name: Build headless noteforge-mcp (Linux x86_64, zero GUI deps)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: linux-mcp-headless
+
+      - name: Build headless noteforge-mcp
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin noteforge-mcp
+
+      - name: Smoke test headless binary
+        shell: bash
+        run: |
+          BIN="src-tauri/target/release/noteforge-mcp"
+          "$BIN" --version
+          "$BIN" --help | head -n 20
+          echo "--- dynamic libraries ---"
+          ldd "$BIN"
+
+      - name: Package MCP tarball
+        shell: bash
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          STAGE="noteforge-mcp-${VERSION}-linux-x86_64"
+          mkdir -p "$STAGE" release-mcp
+          cp src-tauri/target/release/noteforge-mcp "$STAGE/noteforge-mcp"
+          chmod +x "$STAGE/noteforge-mcp"
+          cp deploy/linux/noteforge-mcp.service "$STAGE/"
+          cp deploy/linux/noteforge-mcp.env.example "$STAGE/"
+          cp docs/deploy-linux-mcp.md "$STAGE/README-linux.md"
+          tar -czf "release-mcp/${STAGE}.tar.gz" "$STAGE"
+          ls -lh "release-mcp/"
+
+      - name: Upload headless MCP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-mcp-assets
+          path: release-mcp/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux-gui:
+    name: Build Linux desktop installers (.deb + .AppImage)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: linux-gui
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri app (.deb + .AppImage)
+        run: npm run tauri -- build --bundles deb,appimage
+
+      - name: Collect GUI bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-gui
+          BUNDLE="src-tauri/target/release/bundle"
+          find "$BUNDLE/deb" -maxdepth 1 -type f -name "*.deb" -exec cp -v {} release-gui/ \;
+          find "$BUNDLE/appimage" -maxdepth 1 -type f -name "*.AppImage" -exec cp -v {} release-gui/ \;
+          ls -lh release-gui/
+          test -n "$(ls -A release-gui)"
+
+      - name: Upload Linux GUI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-gui-assets
+          path: release-gui/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish Linux GitHub Release
+    needs: [prepare, build-linux-mcp, build-linux-gui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux MCP assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-mcp-assets
+          path: release-assets
+
+      - name: Download Linux GUI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-gui-assets
+          path: release-assets
+
+      - name: Generate Linux SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * | sort -k2 > SHA256SUMS-linux.txt
+          cat SHA256SUMS-linux.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: NoteForge ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          make_latest: false
+          allowUpdates: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write release summary
+        shell: bash
+        run: |
+          {
+            echo "## NoteForge Linux ${{ needs.prepare.outputs.tag }}"
+            echo ""
+            echo "| 文件 | SHA-256 |"
+            echo "|---|---|"
+            while read -r hash name; do
+              echo "| \`$name\` | \`$hash\` |"
+            done < release-assets/SHA256SUMS-linux.txt
+          } >> "$GITHUB_STEP_SUMMARY"

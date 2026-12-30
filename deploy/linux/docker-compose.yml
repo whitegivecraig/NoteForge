@@ -1,0 +1,25 @@
+services:
+  noteforge-mcp:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/Dockerfile
+    container_name: noteforge-mcp
+    restart: unless-stopped
+    environment:
+      NOTEFORGE_DATA_DIR: /data
+      # Streamable HTTP MCP 监听配置（必填强随机 TOKEN）
+      NOTEFORGE_MCP_BIND: 0.0.0.0
+      NOTEFORGE_MCP_PORT: 8766
+      NOTEFORGE_MCP_TOKEN: ${NOTEFORGE_MCP_TOKEN:?请在 .env 或环境变量中设置 NOTEFORGE_MCP_TOKEN}
+      # 可选：启用内置云端同步 Hub（取消注释即可让平板/PC 直接同步到云端，无需电脑开机）
+      # NOTEFORGE_SYNC_BIND: 0.0.0.0
+      # NOTEFORGE_SYNC_PORT: 8765
+      # NOTEFORGE_SYNC_CODE: "123456"  # 留空则自动生成并持久化到数据库，日志里可查看
+    ports:
+      # 默认仅绑定宿主机回环地址，推荐通过 Nginx HTTPS 反向代理对外暴露
+      - "127.0.0.1:8766:8766"
+      # 启用内置同步 Hub 时取消注释：
+      # - "127.0.0.1:8765:8765"
+    volumes:
+      - ./data:/data
+    command: ["--http"]

@@ -2,6 +2,24 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v2.1.0（2026-12-30）— Linux 云端无头 MCP 服务与桌面客户端（次版本）
+
+- **纯 Rust 无头 `noteforge-mcp`（零 GTK / WebKit2GTK 依赖，`src-tauri/Cargo.toml`、`src-tauri/build.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/db/system.rs`）**：
+  - 引入 Cargo feature `default = ["desktop"]` / `desktop = ["dep:tauri", "dep:tauri-build"]`，`noteforge` GUI 二进制声明 `required-features = ["desktop"]`；
+  - 执行 `cargo build --release --no-default-features --bin noteforge-mcp` 即可在无桌面环境的 Linux 云服务器编译出体积极小、零 GUI 依赖的独立 MCP 服务二进制。
+- **可选内置云端同步 Hub（`src-tauri/src/lan_sync.rs`、`src-tauri/src/bin/noteforge-mcp.rs`）**：
+  - 解耦 `lan_sync` 核心服务逻辑与 Tauri 命令层，新增 `start_headless_sync_hub`；
+  - `noteforge-mcp` 新增 `--sync` / `--sync-port` / `--sync-bind` / `--sync-code`（及对应 `NOTEFORGE_SYNC_*`、`NOTEFORGE_MCP_*` 环境变量），支持云端 24/7 常驻并共享同一份 `noteforge.db` 与 `clips/`、`library/`、`noteforge_ink/`——家庭电脑关机时平板/PC 也能随时同步题目并由云端 MCP 持续处理。
+- **Linux 部署资产与文档（`deploy/linux/*`、`docs/deploy-linux-mcp.md`）**：
+  - 新增多阶段 `Dockerfile`、`docker-compose.yml`、`noteforge-mcp.service`（systemd 加固单元）、`noteforge-mcp.env.example` 与完整部署指南（含 Nginx HTTPS 反向代理 `/mcp` 与 `/noteforge/` 模板及 `.deb` / `.AppImage` 安装说明）。
+- **Linux 发布流水线（`.github/workflows/release-linux.yml`、`scripts/check-release-tag.mjs`）**：
+  - 支持 `v*` 与 `linux-v*` tag 自动校验并并行构建：`noteforge-mcp-<ver>-linux-x86_64.tar.gz`（无头零依赖）与 Linux 桌面 `.deb` / `.AppImage`，生成 `SHA256SUMS-linux.txt` 并创建/更新 GitHub Release。
+- **错题卡联动（零费本地替换、保留 FSRS 进度，`src/lib/noteFlashcardSync.ts`、`src/components/LinkedFlashcardsSyncModal.tsx`、`src/App.tsx`）**：
+  - 编辑并保存已关联闪卡的笔记/错题时（仅当标题或正文有实质改动），自动弹出确认替换弹窗，展示每张关联闪卡当前的 FSRS 进度摘要（已复习次数、遗忘次数、稳定性天数）与新旧内容对照；
+  - 默认保留用户原写的正面提问、仅替换背面内容（可勾选同时同步正面标题并逐卡编辑），确认后调用本地 `update_flashcard` 仅更新内容字段，**完整保留全部 FSRS 复习进度**；全程 100% 本地离线、0 API 费、0 联网。
+- **前端构建瘦身（`vite.config.ts`）**：
+  - 将 `build.emptyOutDir` 改为 `true`，清理堆积的历史哈希 bundle（`dist/` 由 `82.97 MB` / `342` 文件降至 `7.61 MB` / `69` 文件；Windows EXE `29.66 MB → 11.66 MB`、Android `arm64-v8a` Release APK `34.67 MB → 16.68 MB`）。
+
 ## v2.0.0（2026-12-30）— 知识地图、AI 费曼考官、PDF/RSS 离线精读与架构模块化（大版本）
 
 - **课程知识地图（`KnowledgeMapPanel.tsx`、`src/lib/knowledgeMap.ts`）**：

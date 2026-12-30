@@ -28,8 +28,8 @@ export default defineConfig({
     },
   },
   build: {
-    // 不清空 dist：打包产物按内容哈希命名，覆盖写入即可，避免构建时触发批量删除保护。
-    emptyOutDir: false,
+    // 清空 dist，防止历史内容哈希 bundle 堆积被 Tauri 一并打进 EXE / APK 导致体积膨胀。
+    emptyOutDir: true,
     // Tauri 2 supported WebView targets: Windows WebView2, macOS WKWebView, Linux WebKitGTK, Android WebView.
     target: ["es2021", "chrome105", "safari13"],
     sourcemap: false,

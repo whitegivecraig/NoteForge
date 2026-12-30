@@ -431,8 +431,13 @@ pub fn collect_system_info(db: &Database) -> AppResult<SystemInfo> {
         let schema_version = migrations::current_version(conn)?;
         let db_size_bytes = fs::metadata(db.path()).map(|meta| meta.len()).unwrap_or(0);
 
+        #[cfg(feature = "desktop")]
+        let app_version = crate::updater::current_app_version().to_string();
+        #[cfg(not(feature = "desktop"))]
+        let app_version = env!("CARGO_PKG_VERSION").to_string();
+
         Ok(SystemInfo {
-            app_version: crate::updater::current_app_version().to_string(),
+            app_version,
             platform: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             db_path: db.path().display().to_string(),

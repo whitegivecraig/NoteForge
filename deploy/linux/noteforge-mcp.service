@@ -1,0 +1,26 @@
+[Unit]
+Description=NoteForge (知枢) Headless MCP Server
+Documentation=https://github.com/whitegivecraig/NoteForge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=noteforge
+Group=noteforge
+EnvironmentFile=-/etc/noteforge-mcp.env
+ExecStart=/usr/local/bin/noteforge-mcp --http
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/noteforge
+
+[Install]
+WantedBy=multi-user.target

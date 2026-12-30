@@ -1,3 +1,4 @@
+#[cfg(feature = "desktop")]
 pub mod commands;
 pub mod db;
 pub mod error;
@@ -6,17 +7,23 @@ pub mod mcp_server;
 pub mod models;
 pub mod offline_dict;
 pub mod secrets;
+#[cfg(feature = "desktop")]
 pub mod updater;
 
+#[cfg(feature = "desktop")]
 use db::Database;
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
+#[cfg(feature = "desktop")]
 use tauri::Manager;
 
 /// Shared application state managed by Tauri.
+#[cfg(feature = "desktop")]
 pub struct AppState {
     pub db: Arc<Database>,
 }
 
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     boot_trace("run() entered");
@@ -274,19 +281,19 @@ pub fn run() {
 /// Resolves the same directory as `app.path().app_data_dir()` (data_dir + identifier),
 /// without needing a live `App` handle, so the single-instance guard can run before the
 /// builder creates any window. Mirrors Tauri's desktop implementation (dirs::data_dir()).
-#[cfg(desktop)]
+#[cfg(all(feature = "desktop", desktop))]
 fn early_app_data_dir(context: &tauri::Context<tauri::Wry>) -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|dir| dir.join(&context.config().identifier))
 }
 
 /// Holds an exclusive OS advisory lock on `<app_data_dir>/.noteforge.instance.lock`
 /// for the lifetime of the process.
-#[cfg(desktop)]
+#[cfg(all(feature = "desktop", desktop))]
 struct InstanceLock {
     _file: std::fs::File,
 }
 
-#[cfg(desktop)]
+#[cfg(all(feature = "desktop", desktop))]
 fn acquire_instance_lock(
     data_dir: &std::path::Path,
 ) -> std::io::Result<Option<InstanceLock>> {
@@ -304,6 +311,7 @@ fn acquire_instance_lock(
 }
 
 /// Best-effort native error dialog for failures that happen before the webview exists.
+#[cfg(feature = "desktop")]
 fn report_fatal_startup(message: &str) {
     eprintln!("[noteforge] fatal: {message}");
     #[cfg(target_os = "windows")]
@@ -325,7 +333,7 @@ fn report_fatal_startup(message: &str) {
 
 /// Lightweight debug-only boot trace written to the OS temp directory.
 /// Helps diagnose startup issues on devices where stdout/stderr is not attached.
-#[cfg(debug_assertions)]
+#[cfg(all(feature = "desktop", debug_assertions))]
 fn boot_trace(message: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("noteforge-boot.log");
@@ -338,5 +346,5 @@ fn boot_trace(message: &str) {
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(all(feature = "desktop", not(debug_assertions)))]
 fn boot_trace(_message: &str) {}

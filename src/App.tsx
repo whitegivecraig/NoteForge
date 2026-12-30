@@ -18,7 +18,12 @@ import {
   RefreshIcon,
 } from "./components/Icons";
 import { NotePanel } from "./components/NotePanel";
+import { LinkedFlashcardsSyncModal } from "./components/LinkedFlashcardsSyncModal";
 import { MistakePracticeModal } from "./components/MistakePracticeModal";
+import {
+  findLinkedFlashcards,
+  hasNoteContentChanged,
+} from "./lib/noteFlashcardSync";
 import { WebHubPanel } from "./components/WebHubPanel";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { useAndroidNativeBridge } from "./hooks/useAndroidNativeBridge";
@@ -219,6 +224,10 @@ export default function App() {
   const [fontScale, setFontScale] = useState<FontScale>(() => readFontScale());
   // v1.1.1 first-run onboarding — shown once, reopenable from 设置 → 偏好.
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !isOnboardingDone());
+  const [pendingLinkedSync, setPendingLinkedSync] = useState<{
+    note: Note;
+    cards: Flashcard[];
+  } | null>(null);
   const [reminderNow, setReminderNow] = useState<number>(() => Date.now());
   const [reminderDismissNonce, setReminderDismissNonce] = useState(0);
   // SG-06 deadline checklist (local table).
@@ -1156,18 +1165,50 @@ export default function App() {
   };
 
   const handleUpdateNote = async (input: UpdateNoteInput): Promise<boolean> => {
+    const prevNote =
+      notes.find((item) => item.id === input.id) ??
+      homeNotes.find((item) => item.id === input.id) ??
+      null;
     try {
       const updated = await api.updateNote(input);
       const [list, sys] = await Promise.all([api.listCourses(), api.systemInfo()]);
       setCourses(list);
       setInfo(sys);
       setNotesRefreshKey((key) => key + 1);
-      showToast("success", `已更新笔记「${updated.title}」`);
+      const linkedCards = findLinkedFlashcards(updated.id, allFlashcards);
+      if (linkedCards.length > 0 && hasNoteContentChanged(prevNote, updated)) {
+        setPendingLinkedSync({ note: updated, cards: linkedCards });
+        showToast(
+          "success",
+          `已更新笔记「${updated.title}」，检测到 ${linkedCards.length} 张关联闪卡可同步替换`,
+        );
+      } else {
+        showToast("success", `已更新笔记「${updated.title}」`);
+      }
       return true;
     } catch (error) {
       showToast("error", `更新笔记失败：${errorMessage(error)}`);
       return false;
     }
+  };
+
+  const handleApplyLinkedFlashcardSync = async (
+    updates: Array<{ id: string; frontMd: string; backMd: string }>,
+  ): Promise<void> => {
+    await Promise.all(
+      updates.map((item) =>
+        api.updateFlashcard({
+          id: item.id,
+          frontMd: item.frontMd,
+          backMd: item.backMd,
+        }),
+      ),
+    );
+    setFlashcardsRefreshKey((key) => key + 1);
+    showToast(
+      "success",
+      `已替换 ${updates.length} 张关联闪卡内容，FSRS 复习进度已完整保留`,
+    );
   };
 
   const handleDeleteNote = async (note: Note): Promise<boolean> => {
@@ -3174,6 +3215,15 @@ export default function App() {
           onClose={handleCloseOnboarding}
           showStarterProfiles={webCourses.length === 0}
           onApplyStarterProfile={handleApplyStarterProfile}
+        />
+      )}
+
+      {pendingLinkedSync && (
+        <LinkedFlashcardsSyncModal
+          note={pendingLinkedSync.note}
+          linkedCards={pendingLinkedSync.cards}
+          onApply={handleApplyLinkedFlashcardSync}
+          onClose={() => setPendingLinkedSync(null)}
         />
       )}
 
