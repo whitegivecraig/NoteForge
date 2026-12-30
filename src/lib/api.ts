@@ -576,6 +576,29 @@ export interface OcrPageResult {
   lines: OcrLine[];
 }
 
+// ---------------------------------------------------------------------------
+// v2.0 Batch 3：独立本地离线英汉词典（<app_data_dir>/offline_dict.db）
+// ---------------------------------------------------------------------------
+
+export interface OfflineDictEntry {
+  word: string;
+  phonetic: string;
+  definition: string;
+  translation: string;
+  tag: string;
+}
+
+export interface OfflineDictImportReport {
+  imported: number;
+  skipped: number;
+  total: number;
+}
+
+export interface OfflineDictStats {
+  count: number;
+  bytes: number;
+}
+
 /** Result of the one-shot OCR pass over screenshot excerpts / notes. */
 export interface ClipOcrBackfill {
   excerptsFilled: number;
@@ -809,6 +832,15 @@ export const api = {
     decodeTimetableResponse(await invoke<string>("fetch_timetable_url", { url })),
   /** v1.5 英文精读：后端直连免费词典查词，返回原始 JSON 文本（规避 WebView CORS）。 */
   lookupWordOnline: (word: string) => invoke<string>("lookup_word_online", { word }),
+  /** v2.0 Batch 3：独立离线词典（offline_dict.db），0 联网 0 API 费秒查音标与中文释义。 */
+  lookupOfflineDictionary: (word: string) =>
+    invoke<OfflineDictEntry | null>("lookup_offline_dictionary", { word }),
+  offlineDictionaryStats: () => invoke<OfflineDictStats>("offline_dictionary_stats"),
+  importOfflineDictionaryPath: (path: string) =>
+    invoke<OfflineDictImportReport>("import_offline_dictionary_path", { path }),
+  importOfflineDictionaryText: (content: string) =>
+    invoke<OfflineDictImportReport>("import_offline_dictionary_text", { content }),
+  clearOfflineDictionary: () => invoke<OfflineDictStats>("clear_offline_dictionary"),
 
   listCourses: () => invoke<Course[]>("list_courses"),
   createCourse: (input: CreateCourseInput) => invoke<Course>("create_course", { input }),
@@ -833,13 +865,17 @@ export const api = {
       limit: input.limit ?? null,
     }),
 
-  listFlashcards: (courseId?: string | null, dueOnly?: boolean) =>
+  listFlashcards: (courseId?: string | null, dueOnly?: boolean, limit?: number | null) =>
     invoke<Flashcard[]>("list_flashcards", {
       courseId: courseId ?? null,
       dueOnly: dueOnly ?? false,
+      limit: limit ?? null,
     }),
   createFlashcard: (input: CreateFlashcardInput) =>
     invoke<Flashcard>("create_flashcard", { input }),
+  /** 单词本整本导入：单事务批量建卡（后端 20,000 条上限）。 */
+  createFlashcardsBatch: (inputs: CreateFlashcardInput[]) =>
+    invoke<Flashcard[]>("create_flashcards_batch", { inputs }),
   updateFlashcard: (input: UpdateFlashcardInput) =>
     invoke<Flashcard>("update_flashcard", { input }),
   deleteFlashcard: (id: string) => invoke<void>("delete_flashcard", { id }),

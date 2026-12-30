@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
@@ -557,6 +557,39 @@ export function SyncSettingsPanel({
   const [davUrl, setDavUrl] = useState("");
   const [davUser, setDavUser] = useState("");
   const [davPass, setDavPass] = useState("");
+  const davUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const [davPresetHint, setDavPresetHint] = useState<string | null>(null);
+  const [davPresetFocus, setDavPresetFocus] = useState(0);
+  useLayoutEffect(() => {
+    if (davPresetFocus === 0) return;
+    const input = davUrlInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, [davPresetFocus]);
+  const applyWebDavPreset = (presetId: "jianguoyun" | "alist" | "nextcloud") => {
+    // 只填入地址，不覆盖用户已填的账号 / 密码
+    if (presetId === "jianguoyun") {
+      setDavUrl("https://dav.jianguoyun.com/dav/");
+      setDavPresetHint(
+        "坚果云密码请填写官网『安全选项 → 第三方应用管理』生成的应用密码，而非登录密码",
+      );
+      return;
+    }
+    if (presetId === "alist") {
+      setDavUrl("http://127.0.0.1:5244/dav/");
+      setDavPresetHint("局域网平板同步时请将 127.0.0.1 改为电脑局域网 IP");
+      return;
+    }
+    setDavUrl("https://你的域名/remote.php/dav/files/用户名/");
+    setDavPresetHint("将占位域名与用户名替换为你的 Nextcloud / 自建 WebDAV 地址后保存");
+    const input = davUrlInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+    setDavPresetFocus((n) => n + 1);
+  };
   const [davHasPass, setDavHasPass] = useState(false);
   const [davSaving, setDavSaving] = useState(false);
   const [davSyncing, setDavSyncing] = useState(false);
@@ -1244,8 +1277,46 @@ export function SyncSettingsPanel({
             </button>
           </div>
         </div>
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5" data-testid="webdav-presets">
+          <span className="text-meta font-semibold text-ink-500">常用预设：</span>
+          <button
+            type="button"
+            data-testid="webdav-preset-jianguoyun"
+            onClick={() => applyWebDavPreset("jianguoyun")}
+            className="rounded-full border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:border-ocean-500/40 hover:bg-ocean-500/10 hover:text-ocean-700"
+          >
+            坚果云
+          </button>
+          <button
+            type="button"
+            data-testid="webdav-preset-alist"
+            onClick={() => applyWebDavPreset("alist")}
+            className="rounded-full border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:border-ocean-500/40 hover:bg-ocean-500/10 hover:text-ocean-700"
+          >
+            Alist / OpenList
+          </button>
+          <button
+            type="button"
+            data-testid="webdav-preset-nextcloud"
+            onClick={() => applyWebDavPreset("nextcloud")}
+            className="rounded-full border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:border-ocean-500/40 hover:bg-ocean-500/10 hover:text-ocean-700"
+          >
+            Nextcloud / 自建
+          </button>
+        </div>
+        <p
+          data-testid="webdav-preset-hint"
+          className={
+            davPresetHint
+              ? "mt-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-meta leading-relaxed text-amber-800"
+              : "hidden"
+          }
+        >
+          {davPresetHint || ""}
+        </p>
         <div className="mt-2.5 grid gap-2 sm:grid-cols-3">
           <input
+            ref={davUrlInputRef}
             type="text"
             value={davUrl}
             onChange={(e) => setDavUrl(e.target.value)}

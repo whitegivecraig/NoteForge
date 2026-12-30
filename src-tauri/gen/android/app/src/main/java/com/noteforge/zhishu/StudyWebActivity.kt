@@ -89,7 +89,17 @@ class StudyWebActivity : Activity() {
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(0, bars.top, 0, bars.bottom)
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val bottomInset = maxOf(bars.bottom, ime.bottom)
+            view.setPadding(bars.left, bars.top, bars.right, bottomInset)
+            if (ime.bottom > 0 && ::webView.isInitialized) {
+                webView.post {
+                    webView.evaluateJavascript(
+                        "(function(){try{var el=document.activeElement;if(el&&el.scrollIntoView){el.scrollIntoView({block:'nearest',inline:'nearest'});}}catch(e){}})()",
+                        null,
+                    )
+                }
+            }
             insets
         }
 
@@ -261,13 +271,11 @@ class StudyWebActivity : Activity() {
         webView.reload()
     }
 
+    @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
-        } else {
-            super.onBackPressed()
-        }
+        // 系统返回/侧滑手势直接返回 NoteForge 主界面；网页历史后退使用顶部「后退」按钮。
+        finish()
     }
 
     private fun deliverCapture(payload: JSONObject): Int {

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
@@ -17,6 +19,21 @@ const FLASHCARD_SELECT: &str = "
       FROM flashcards f
       JOIN courses c ON c.id = f.course_id AND c.deleted_at IS NULL
 ";
+
+/// 单词本整本导入上限：20,000 词一次读全，供列表分页渲染与筛选。
+const MAX_FLASHCARD_LIST_LIMIT: i64 = 20_000;
+
+fn validate_flashcard_text<'a>(front_md: &'a str, back_md: &'a str) -> AppResult<(&'a str, &'a str)> {
+    let front = front_md.trim();
+    if front.is_empty() {
+        return Err(AppError::Validation("闪卡正面内容不能为空".into()));
+    }
+    let back = back_md.trim();
+    if back.is_empty() {
+        return Err(AppError::Validation("闪卡背面答案不能为空".into()));
+    }
+    Ok((front, back))
+}
 
 fn validate_source_type(source_type: &str) -> AppResult<()> {
     if FLASHCARD_SOURCE_TYPES.contains(&source_type) {
@@ -143,7 +160,7 @@ pub fn list_flashcards(
     due_only: bool,
     limit: Option<i64>,
 ) -> AppResult<Vec<Flashcard>> {
-    let limit = limit.unwrap_or(200).clamp(1, 500);
+    let limit = limit.unwrap_or(200).clamp(1, MAX_FLASHCARD_LIST_LIMIT);
     let now = now_iso();
     let sql = if due_only {
         format!(
@@ -178,14 +195,7 @@ pub fn list_flashcards(
 }
 
 pub fn create_flashcard(conn: &Connection, input: &CreateFlashcardInput) -> AppResult<Flashcard> {
-    let front_md = input.front_md.trim();
-    if front_md.is_empty() {
-        return Err(AppError::Validation("闪卡正面内容不能为空".into()));
-    }
-    let back_md = input.back_md.trim();
-    if back_md.is_empty() {
-        return Err(AppError::Validation("闪卡背面答案不能为空".into()));
-    }
+    let (front_md, back_md) = validate_flashcard_text(&input.front_md, &input.back_md)?;
 
     let course_exists: Option<String> = conn
         .query_row(
@@ -270,6 +280,145 @@ pub fn create_flashcard(conn: &Connection, input: &CreateFlashcardInput) -> AppR
     )?;
 
     get_flashcard(conn, &id)
+}
+
+/// 单词本整本导入：在单个 SQLite 事务里批量插入词卡。
+///
+/// 几千～两万条词卡一次落盘（耗时百毫秒级），期间逐条触发既有的
+/// `sync_flashcards_ai` 触发器写入 `sync_changes`，跨端同步语义不变。
+/// 任意一条校验失败时整个事务回滚，不会留下半截导入结果。
+pub fn create_flashcards_batch(
+    conn: &Connection,
+    inputs: Vec<CreateFlashcardInput>,
+) -> AppResult<Vec<Flashcard>> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let now = now_iso();
+    let mut validated_courses: HashSet<String> = HashSet::new();
+    let mut validated_notes: HashSet<String> = HashSet::new();
+    let mut validated_excerpts: HashSet<String> = HashSet::new();
+    let mut created = Vec::with_capacity(inputs.len());
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO flashcards (
+                id, course_id, note_id, excerpt_id, front_md, back_md, source_type,
+                tags, state, due, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, ?9)",
+        )?;
+        for input in &inputs {
+            let (front_md, back_md) = validate_flashcard_text(&input.front_md, &input.back_md)?;
+
+            if !validated_courses.contains(&input.course_id) {
+                let exists: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM courses WHERE id = ?1 AND deleted_at IS NULL",
+                        params![input.course_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(AppError::NotFound(format!(
+                        "课程 {} 不存在或已删除",
+                        input.course_id
+                    )));
+                }
+                validated_courses.insert(input.course_id.clone());
+            }
+
+            let source_type = input
+                .source_type
+                .as_deref()
+                .unwrap_or("manual")
+                .trim()
+                .to_string();
+            validate_source_type(&source_type)?;
+
+            let note_id: Option<&str> = match input.note_id.as_deref() {
+                Some(nid) => {
+                    if !validated_notes.contains(nid) {
+                        let exists = tx
+                            .query_row(
+                                "SELECT 1 FROM notes WHERE id = ?1 AND deleted_at IS NULL",
+                                params![nid],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()?
+                            .is_some();
+                        if !exists {
+                            return Err(AppError::Validation(format!(
+                                "关联笔记 {nid} 不存在或已删除"
+                            )));
+                        }
+                        validated_notes.insert(nid.to_string());
+                    }
+                    Some(nid)
+                }
+                None => None,
+            };
+            let excerpt_id: Option<&str> = match input.excerpt_id.as_deref() {
+                Some(eid) => {
+                    if !validated_excerpts.contains(eid) {
+                        let exists = tx
+                            .query_row(
+                                "SELECT 1 FROM excerpts WHERE id = ?1 AND deleted_at IS NULL",
+                                params![eid],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()?
+                            .is_some();
+                        if !exists {
+                            return Err(AppError::Validation(format!(
+                                "关联摘录 {eid} 不存在或已删除"
+                            )));
+                        }
+                        validated_excerpts.insert(eid.to_string());
+                    }
+                    Some(eid)
+                }
+                None => None,
+            };
+
+            let tags = normalize_tags(input.tags.as_deref());
+            let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+            let id = Uuid::new_v4().to_string();
+
+            stmt.execute(params![
+                &id,
+                &input.course_id,
+                note_id,
+                excerpt_id,
+                front_md,
+                back_md,
+                &source_type,
+                &tags_json,
+                &now,
+            ])?;
+
+            created.push(Flashcard {
+                id,
+                course_id: input.course_id.clone(),
+                note_id: note_id.map(|value| value.to_string()),
+                excerpt_id: excerpt_id.map(|value| value.to_string()),
+                front_md: front_md.to_string(),
+                back_md: back_md.to_string(),
+                source_type,
+                tags,
+                state: 0,
+                due: None,
+                stability: 0.0,
+                difficulty: 0.0,
+                reps: 0,
+                lapses: 0,
+                last_review: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+        }
+    }
+    tx.commit()?;
+    Ok(created)
 }
 
 pub fn update_flashcard(conn: &Connection, input: &UpdateFlashcardInput) -> AppResult<Flashcard> {
@@ -585,6 +734,112 @@ fn fsrs_schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::repo;
+    use crate::db::Database;
+    use crate::models::CreateCourseInput;
+    use std::time::Instant;
+
+    #[test]
+    fn create_flashcards_batch_inserts_thousand_cards_in_one_transaction() {
+        let db = Database::open_in_memory().unwrap();
+        let course = db
+            .with_conn(|conn| {
+                repo::create_course(
+                    conn,
+                    &CreateCourseInput {
+                        name: "单词本".into(),
+                        semester: "长期".into(),
+                        color: None,
+                        status: None,
+                        exam_date: None,
+                    },
+                )
+            })
+            .unwrap();
+
+        let inputs: Vec<CreateFlashcardInput> = (0..1000)
+            .map(|i| CreateFlashcardInput {
+                course_id: course.id.clone(),
+                note_id: None,
+                excerpt_id: None,
+                front_md: format!("word-{i}"),
+                back_md: format!("释义-{i}"),
+                source_type: Some("manual".into()),
+                tags: Some(vec!["单词".into(), "CET-6".into(), " CET-6 ".into()]),
+            })
+            .collect();
+
+        let started = Instant::now();
+        let created = db
+            .with_conn(|conn| create_flashcards_batch(conn, inputs))
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(created.len(), 1000);
+        let unique_ids: HashSet<&str> = created.iter().map(|card| card.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), 1000);
+        assert!(created.iter().enumerate().all(|(i, card)| {
+            card.course_id == course.id
+                && card.front_md == format!("word-{i}")
+                && card.back_md == format!("释义-{i}")
+                && card.source_type == "manual"
+                && card.tags == vec!["单词".to_string(), "CET-6".to_string()]
+                && card.state == 0
+                && card.due.is_none()
+        }));
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "单事务批量创建 1000 条词卡耗时过长：{elapsed:?}"
+        );
+
+        let (count, sync_count) = db
+            .with_conn(|conn| -> AppResult<(i64, i64)> {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM flashcards WHERE course_id = ?1 AND deleted_at IS NULL",
+                    params![course.id],
+                    |row| row.get(0),
+                )?;
+                let sync_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sync_changes WHERE entity_type = 'flashcard'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((count, sync_count))
+            })
+            .unwrap();
+        assert_eq!(count, 1000);
+        assert_eq!(sync_count, 1000, "插入触发器应为每条词卡写入 sync_changes");
+
+        // 任意一条非法时整批回滚，不留下半截导入结果。
+        let bad_batch = vec![
+            CreateFlashcardInput {
+                course_id: course.id.clone(),
+                note_id: None,
+                excerpt_id: None,
+                front_md: "resilient".into(),
+                back_md: "有韧性的".into(),
+                source_type: Some("manual".into()),
+                tags: None,
+            },
+            CreateFlashcardInput {
+                course_id: course.id.clone(),
+                note_id: None,
+                excerpt_id: None,
+                front_md: "   ".into(),
+                back_md: "空正面".into(),
+                source_type: Some("manual".into()),
+                tags: None,
+            },
+        ];
+        let failed = db.with_conn(|conn| create_flashcards_batch(conn, bad_batch));
+        assert!(failed.is_err());
+        let after: i64 = db
+            .with_conn(|conn| -> AppResult<i64> {
+                Ok(conn.query_row("SELECT COUNT(*) FROM flashcards", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(after, 1000, "失败批次不得写入任何词卡");
+    }
 
     #[test]
     fn fsrs_initial_ratings_produce_ordered_stability_and_intervals() {

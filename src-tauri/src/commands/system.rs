@@ -446,6 +446,85 @@ pub async fn lookup_word_online(word: String) -> AppResult<String> {
         .map_err(|err| AppError::Validation(format!("查词任务中断：{err}")))?
 }
 
+// ── v2.0 Batch 3：独立本地离线英汉词典（offline_dict.db，与主库隔离） ──────────────
+
+fn offline_dict_path(state: &State<'_, AppState>) -> std::path::PathBuf {
+    crate::offline_dict::offline_dict_path_for_db(state.db.path())
+}
+
+/// 离线词典统计：未导入过时返回 0，不主动创建空库文件。
+#[tauri::command]
+pub fn offline_dictionary_stats(
+    state: State<'_, AppState>,
+) -> AppResult<crate::offline_dict::OfflineDictStats> {
+    let path = offline_dict_path(&state);
+    if !path.exists() {
+        return Ok(crate::offline_dict::OfflineDictStats { count: 0, bytes: 0 });
+    }
+    crate::offline_dict::OfflineDict::open(&path)?.stats()
+}
+
+/// 桌面端大文件按本机路径流式导入（零 IPC 内存拷贝）。
+#[tauri::command]
+pub async fn import_offline_dictionary_path(
+    state: State<'_, AppState>,
+    path: String,
+) -> AppResult<crate::offline_dict::OfflineDictImportReport> {
+    let db_path = offline_dict_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::offline_dict::import_from_path(std::path::Path::new(&path), &db_path)
+    })
+    .await
+    .map_err(|err| AppError::Validation(format!("离线词典导入任务中断：{err}")))?
+}
+
+/// 兼容前端文件选择器与移动端：直接导入词表文本内容。
+#[tauri::command]
+pub async fn import_offline_dictionary_text(
+    state: State<'_, AppState>,
+    content: String,
+) -> AppResult<crate::offline_dict::OfflineDictImportReport> {
+    let db_path = offline_dict_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dict = crate::offline_dict::OfflineDict::open(&db_path)?;
+        dict.import_csv_str(&content)
+    })
+    .await
+    .map_err(|err| AppError::Validation(format!("离线词典导入任务中断：{err}")))?
+}
+
+/// 离线查词：精确命中 + 常见词形回退；未导入词典时返回 None。
+#[tauri::command]
+pub fn lookup_offline_dictionary(
+    state: State<'_, AppState>,
+    word: String,
+) -> AppResult<Option<crate::offline_dict::OfflineDictEntry>> {
+    let path = offline_dict_path(&state);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let dict = crate::offline_dict::OfflineDict::open(&path)?;
+    Ok(dict.lookup_word(&word))
+}
+
+/// 清空离线词典并返回最新统计。
+#[tauri::command]
+pub async fn clear_offline_dictionary(
+    state: State<'_, AppState>,
+) -> AppResult<crate::offline_dict::OfflineDictStats> {
+    let path = offline_dict_path(&state);
+    if !path.exists() {
+        return Ok(crate::offline_dict::OfflineDictStats { count: 0, bytes: 0 });
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dict = crate::offline_dict::OfflineDict::open(&path)?;
+        dict.clear()?;
+        dict.stats()
+    })
+    .await
+    .map_err(|err| AppError::Validation(format!("清空离线词典任务中断：{err}")))?
+}
+
 #[cfg(test)]
 mod timetable_fetch_tests {
     use super::*;

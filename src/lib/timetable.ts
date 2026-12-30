@@ -66,6 +66,86 @@ export const DEFAULT_PERIODS: PeriodTime[] = [
   { index: 12, start: "21:45", end: "22:30" },
 ];
 
+export type PeriodPresetId = "standard_45" | "long_50" | "late_830";
+
+export interface PeriodPreset {
+  id: PeriodPresetId;
+  label: string;
+  description: string;
+  periods: PeriodTime[];
+}
+
+/** v2.0 Batch 4：高校通用作息一键模板（套用后仍可在作息时间面板微调） */
+export const PERIOD_PRESETS: PeriodPreset[] = [
+  {
+    id: "standard_45",
+    label: "标准 45 分钟早八制",
+    description: "上午 08:00 起 4 节 · 下午 14:00 起 4 节 · 晚上 19:00 起 4 节",
+    periods: DEFAULT_PERIODS.map((p) => ({ ...p })),
+  },
+  {
+    id: "long_50",
+    label: "50 分钟长节制",
+    description: "上午 08:00 起每节 50 分钟 · 下午 14:00 起 · 晚上 18:30 起",
+    periods: [
+      { index: 1, start: "08:00", end: "08:50" },
+      { index: 2, start: "09:00", end: "09:50" },
+      { index: 3, start: "10:10", end: "11:00" },
+      { index: 4, start: "11:10", end: "12:00" },
+      { index: 5, start: "14:00", end: "14:50" },
+      { index: 6, start: "15:00", end: "15:50" },
+      { index: 7, start: "16:10", end: "17:00" },
+      { index: 8, start: "17:10", end: "18:00" },
+      { index: 9, start: "18:30", end: "19:20" },
+      { index: 10, start: "19:30", end: "20:20" },
+      { index: 11, start: "20:30", end: "21:20" },
+      { index: 12, start: "21:30", end: "22:20" },
+    ],
+  },
+  {
+    id: "late_830",
+    label: "早八半 45 分钟制",
+    description: "上午 08:30 起 4 节 · 下午 14:00 起 4 节 · 晚上 19:00 起 4 节",
+    periods: [
+      { index: 1, start: "08:30", end: "09:15" },
+      { index: 2, start: "09:25", end: "10:10" },
+      { index: 3, start: "10:30", end: "11:15" },
+      { index: 4, start: "11:25", end: "12:10" },
+      { index: 5, start: "14:00", end: "14:45" },
+      { index: 6, start: "14:55", end: "15:40" },
+      { index: 7, start: "16:00", end: "16:45" },
+      { index: 8, start: "16:55", end: "17:40" },
+      { index: 9, start: "19:00", end: "19:45" },
+      { index: 10, start: "19:55", end: "20:40" },
+      { index: 11, start: "20:50", end: "21:35" },
+      { index: 12, start: "21:45", end: "22:30" },
+    ],
+  },
+];
+
+/** 校验一组作息时间是否按节次严格递增且每节起止时间合法。 */
+export function isValidPeriodSequence(periods: ReadonlyArray<PeriodTime>): boolean {
+  if (!Array.isArray(periods) || periods.length === 0) return false;
+  let prevEnd = -1;
+  for (let i = 0; i < periods.length; i += 1) {
+    const p = periods[i];
+    if (!p || p.index !== i + 1) return false;
+    const start = hhmmToMinutes(p.start);
+    const end = hhmmToMinutes(p.end);
+    if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return false;
+    if (start < prevEnd) return false;
+    prevEnd = end;
+  }
+  return true;
+}
+
+/** 按预设 id 返回 12 节作息时间副本；未知 id 回退标准 45 分钟早八制。 */
+export function applyPeriodPreset(presetId: string): PeriodTime[] {
+  const preset = PERIOD_PRESETS.find((item) => item.id === presetId) ?? PERIOD_PRESETS[0];
+  const cloned = preset.periods.map((p, i) => ({ index: i + 1, start: p.start, end: p.end }));
+  return isValidPeriodSequence(cloned) ? cloned : DEFAULT_PERIODS.map((p) => ({ ...p }));
+}
+
 export function defaultSemesterMonday(now = new Date()): string {
   const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const day = d.getDay(); // 0=Sun..6=Sat

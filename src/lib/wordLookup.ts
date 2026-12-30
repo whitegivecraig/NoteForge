@@ -1,4 +1,4 @@
-import type { Flashcard } from "./api";
+import type { Flashcard, OfflineDictEntry } from "./api";
 import {
   isVocabCard,
   parseVocabEntry,
@@ -6,7 +6,7 @@ import {
 } from "./vocab.ts";
 
 /**
- * v1.5 扇贝式英文精读纯逻辑层：
+ * v1.5 互动英文精读纯逻辑层：
  * - 查词多级回退（本地生词本 0ms → 本地缓存 → 免费在线词典 → AI 语境释义）
  * - 英文文章切分（段落 / 句子边界 / 可点击单词 token）
  * - 词形匹配与词典 JSON / AI JSON 解析
@@ -30,7 +30,8 @@ export interface WordLookupResult {
   chineseMeaning: string;
   englishMeaning: string;
   examples: string[];
-  source: "local" | "cache" | "online" | "ai";
+  /** v2.0 Batch 3：新增 offline（本地离线英汉词典，0 联网 0 API 费）。 */
+  source: "local" | "offline" | "cache" | "online" | "ai";
   aiEnhanced?: boolean;
   /** 友好提示：如在线词典未返回中文释义、AI 未配置等。 */
   notice?: string;
@@ -44,6 +45,8 @@ export interface LookupProviderInfo {
 
 export interface LookupProviders {
   lookupOnline?: (word: string) => Promise<string>;
+  /** v2.0 Batch 3：独立本地离线词典（offline_dict.db）查词；命中后不再联网、不调用 AI。 */
+  lookupOfflineDict?: (word: string) => Promise<OfflineDictEntry | null>;
   listAiProviders?: () => Promise<LookupProviderInfo[]>;
   aiChat?: (
     providerId: string,
@@ -194,7 +197,7 @@ export function readDictCache(store: CacheStore | null = defaultStore()): DictCa
         examples: Array.isArray(item.examples)
           ? item.examples.filter((e): e is string => typeof e === "string")
           : [],
-        source: item.source === "local" || item.source === "cache" || item.source === "online" || item.source === "ai"
+        source: item.source === "local" || item.source === "offline" || item.source === "cache" || item.source === "online" || item.source === "ai"
           ? item.source
           : "online",
         aiEnhanced: Boolean(item.aiEnhanced),
@@ -438,9 +441,95 @@ export async function lookupWordWithAiContext(
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// v2.0 Batch 3：本地离线英汉词典条目 → 查词结果
+// ---------------------------------------------------------------------------
+
+const OFFLINE_POS_RE =
+  /^((?:n|v|vt|vi|adj|adv|prep|conj|pron|num|art|int|interj|aux|modal|abbr|pl|det)\.)\s*/i;
+
+/** 把 ECDICT 风格单元格里的字面量 `\n` 与真实换行统一拆成多行。 */
+function expandOfflineLines(raw: string): string[] {
+  return String(raw ?? "")
+    .replace(/\\n/g, "\n")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+function parseOfflinePosLine(line: string): { partOfSpeech: string; rest: string } {
+  const match = OFFLINE_POS_RE.exec(line);
+  if (!match) return { partOfSpeech: "", rest: line.trim() };
+  return { partOfSpeech: match[1].toLowerCase(), rest: line.slice(match[0].length).trim() };
+}
+
+/**
+ * 把离线词典条目转换为统一查词结果：
+ * 直接展示音标 + 中文释义，source 标记为 offline（离线词典），0 联网 0 API 费。
+ */
+export function offlineEntryToLookupResult(
+  word: string,
+  entry: OfflineDictEntry | null | undefined,
+  contextSentence = "",
+): WordLookupResult | null {
+  if (!entry) return null;
+  const translationLines = expandOfflineLines(entry.translation);
+  const definitionLines = expandOfflineLines(entry.definition);
+  const definitions: WordDefinition[] = [];
+
+  for (const line of translationLines.slice(0, 5)) {
+    const parsed = parseOfflinePosLine(line);
+    const meanings = parsed.rest
+      .split(/[;；]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (meanings.length === 0 && !parsed.rest) continue;
+    definitions.push({
+      partOfSpeech: parsed.partOfSpeech,
+      meanings: meanings.length > 0 ? meanings : [parsed.rest],
+    });
+  }
+  // 没有中文释义时退回英文释义，保证离线也能解释生词。
+  if (definitions.length === 0) {
+    for (const line of definitionLines.slice(0, 4)) {
+      const parsed = parseOfflinePosLine(line);
+      const meanings = parsed.rest
+        .split(/[;；]/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (meanings.length > 0) {
+        definitions.push({ partOfSpeech: parsed.partOfSpeech, meanings });
+      }
+    }
+  }
+
+  const phonetic = String(entry.phonetic ?? "").trim();
+  const chineseMeaning =
+    translationLines.length > 0
+      ? parseOfflinePosLine(translationLines[0]).rest || translationLines[0]
+      : "";
+  if (!chineseMeaning && !phonetic && definitions.length === 0) return null;
+
+  const headword = String(entry.word ?? "").trim() || normalizeLookupWord(word) || word;
+  return {
+    word: headword,
+    phonetic,
+    definitions: definitions.slice(0, 5),
+    chineseMeaning,
+    englishMeaning:
+      translationLines.length > 0 && definitionLines.length > 0
+        ? definitionLines.slice(0, 2).join("; ")
+        : "",
+    examples: contextSentence.trim() ? [contextSentence.trim()] : [],
+    source: "offline",
+  };
+}
+
 /**
  * 多级回退查词：
- * 1) 本地生词本（0ms）→ 2) localStorage 词典缓存 → 3) 免费在线词典 → 4) AI 语境释义。
+ * 1) 本地生词本（0ms）→ 2) 本地离线英汉词典（0 联网 0 API 费）→ 3) localStorage 词典缓存
+ * → 4) 免费在线词典 → 5) AI 语境释义。
  */
 export async function lookupWord(
   word: string,
@@ -456,11 +545,22 @@ export async function lookupWord(
   const local = findLocalVocabCard(normalized, existingVocabCards);
   if (local) return local;
 
-  // 2. 本地词典缓存
+  // 2. 本地离线英汉词典（offline_dict.db，秒出音标 + 中文释义，不联网、不花 API 费）
+  if (providers?.lookupOfflineDict) {
+    try {
+      const entry = await providers.lookupOfflineDict(normalized);
+      const offline = offlineEntryToLookupResult(normalized, entry, contextSentence);
+      if (offline) return offline;
+    } catch {
+      // 离线词典不可用时静默回退到缓存 / 在线词典 / AI
+    }
+  }
+
+  // 3. 本地词典缓存
   const cached = readCachedWord(normalized, store);
   if (cached) return cached;
 
-  // 3. 免费在线词典
+  // 4. 免费在线词典
   let onlineError = "";
   if (providers?.lookupOnline) {
     try {
@@ -518,7 +618,7 @@ export async function lookupWord(
     }
   }
 
-  // 4. AI 语境释义兜底
+  // 5. AI 语境释义兜底
   const provider = await resolveAiProvider(providers);
   if (provider) {
     try {

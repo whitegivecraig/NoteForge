@@ -4,6 +4,7 @@ pub mod error;
 pub mod lan_sync;
 pub mod mcp_server;
 pub mod models;
+pub mod offline_dict;
 pub mod secrets;
 pub mod updater;
 
@@ -137,6 +138,11 @@ pub fn run() {
             commands::system::save_timetable,
             commands::system::fetch_timetable_url,
             commands::system::lookup_word_online,
+            commands::system::offline_dictionary_stats,
+            commands::system::import_offline_dictionary_path,
+            commands::system::import_offline_dictionary_text,
+            commands::system::lookup_offline_dictionary,
+            commands::system::clear_offline_dictionary,
             commands::data::list_note_revisions,
             commands::data::restore_note_revision,
             commands::data::list_recycle_bin,
@@ -172,6 +178,7 @@ pub fn run() {
             commands::flashcards::list_review_days,
             commands::flashcards::review_day_stats,
             commands::flashcards::create_flashcard,
+            commands::flashcards::create_flashcards_batch,
             commands::flashcards::update_flashcard,
             commands::flashcards::delete_flashcard,
             commands::flashcards::restore_flashcard,

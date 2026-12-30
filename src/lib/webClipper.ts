@@ -372,3 +372,101 @@ export function extractReadableMarkdownFromHtml(html: string, sourceUrl: string)
     isMostlyEnglish: detectMostlyEnglish(body),
   };
 }
+
+const MONTH_NAME_RE =
+  "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const DATE_META_LINE_RE = new RegExp(
+  `^(?:(?:published|updated|posted|last\\s+updated)\\s*(?:on\\s*)?)?(?:${MONTH_NAME_RE}\\s+\\d{1,2},?\\s+\\d{4}|\\d{1,2}\\s+${MONTH_NAME_RE}\\s+\\d{4}|\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2})(?:\\s*[|·•—–-]\\s*(?:\\d+\\s*min(?:ute)?s?(?:\\s*read)?|by\\s+[^|]+))?$`,
+  "i",
+);
+const READ_TIME_LINE_RE = /^(?:(?:estimated\s+)?reading\s+time\s*[:：]\s*)?\d+\s*min(?:ute)?s?(?:\s+read)?$/i;
+const SHARE_LINE_RE =
+  /^(?:share(?:\s+(?:this(?:\s+(?:article|post|story|page))?|on|via|to|article|post))?|tweet|post\s+on\s+x|facebook|linkedin|reddit|hacker\s+news|copy\s+link|print|bookmark|email)(?:(?:\s*[:：|·•,/&-]\s*|\s+)(?:x|twitter|facebook|linkedin|reddit|email|copy\s+link|hacker\s+news|whatsapp|telegram|bluesky|mastodon))*[\s:：|·•,/&-]*$/i;
+const NAV_BOILERPLATE_LINE_RE =
+  /^(?:tags?|categories|filed\s+under|topics?|related\s+(?:posts|articles|stories)|table\s+of\s+contents|skip\s+to\s+(?:main\s+)?content|back\s+to\s+top|subscribe(?:\s+now)?|sign\s+up|follow\s+us|leave\s+a\s+comment|comments?|author|written\s+by|previous|next)\s*[:：]?$/i;
+
+function isReadingBoilerplateLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (/^[|\s·•—–\-_*~=/\\]+$/.test(trimmed)) return true;
+  if (/^https?:\/\/\S+$/i.test(trimmed)) return true;
+  if (SHARE_LINE_RE.test(trimmed)) return true;
+  if (DATE_META_LINE_RE.test(trimmed)) return true;
+  if (READ_TIME_LINE_RE.test(trimmed)) return true;
+  if (NAV_BOILERPLATE_LINE_RE.test(trimmed)) return true;
+  return false;
+}
+
+/**
+ * 将网页剪藏 / RSS 正文 Markdown 进一步清洗为适合「英文精读」逐词点查的纯段落文本：
+ * - 去除 `# ` 标题符、`> 原文链接：...`、图片语法、列表前缀、代码块围栏与行内 Markdown 强调/链接语法；
+ * - 过滤常见博客/外刊样板行（如 `- Share:`、`December 29, 2026 | 10 minutes`、`10 min read`、`Tags:` 等）；
+ * - 保留清晰可读的英文段落与语义正文。
+ */
+export function cleanMarkdownForIntensiveReading(markdown: string): string {
+  const rawLines = String(markdown ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n");
+
+  const blocks: string[] = [];
+  let currentBlock: string[] = [];
+
+  const flushBlock = () => {
+    if (currentBlock.length === 0) return;
+    const joined = currentBlock.join("\n").trim();
+    if (joined) blocks.push(joined);
+    currentBlock = [];
+  };
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushBlock();
+      continue;
+    }
+    if (/^```/.test(trimmed)) {
+      flushBlock();
+      continue;
+    }
+    if (/^>\s*原文链接\s*[:：]/.test(trimmed)) {
+      continue;
+    }
+    if (/^[-*_]{3,}\s*$/.test(trimmed)) {
+      flushBlock();
+      continue;
+    }
+
+    let line = trimmed;
+    // 去标题、引用、列表前缀
+    line = line.replace(/^#{1,6}\s+/, "");
+    line = line.replace(/^(?:>\s*)+/, "");
+    line = line.replace(/^[-*+•]\s+/, "");
+    line = line.replace(/^\d+[.)]\s+/, "");
+
+    // 去图片语法，展开 Markdown 链接为可读标签文本
+    line = line.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
+    line = line.replace(/\[([^\]]+)\]\((?:https?:\/\/|mailto:|\/|#)[^)]*\)/gi, "$1");
+    line = line.replace(/\[\s*\]\([^)]*\)/g, " ");
+
+    // 去行内 Markdown 强调与行内代码符号
+    line = line.replace(/\*\*([^*]+)\*\*/g, "$1");
+    line = line.replace(/__([^_]+)__/g, "$1");
+    line = line.replace(/~~([^~]+)~~/g, "$1");
+    line = line.replace(/`([^`]+)`/g, "$1");
+    line = line.replace(/(^|[\s([{"'“‘])\*([^*\n]+)\*(?=$|[\s.,;:!?)\]}"'”’])/g, "$1$2");
+    line = line.replace(/(^|[\s([{"'“‘])_([^_\n]+)_(?=$|[\s.,;:!?)\]}"'”’])/g, "$1$2");
+
+    // 表格行竖线整理，折叠多余空白
+    line = line.replace(/\s*\|\s*/g, " | ").replace(/\s{2,}/g, " ").trim();
+    // 去掉仅在首尾遗留的孤立竖线
+    line = line.replace(/^\|\s*|\s*\|$/g, "").trim();
+
+    if (isReadingBoilerplateLine(line)) {
+      continue;
+    }
+    currentBlock.push(line);
+  }
+  flushBlock();
+
+  return blocks.join("\n\n").trim();
+}

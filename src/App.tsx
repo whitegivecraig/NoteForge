@@ -21,7 +21,8 @@ import { NotePanel } from "./components/NotePanel";
 import { MistakePracticeModal } from "./components/MistakePracticeModal";
 import { WebHubPanel } from "./components/WebHubPanel";
 import { OnboardingModal } from "./components/OnboardingModal";
-import { runBackHandlers } from "./lib/backStack";
+import { useAndroidNativeBridge } from "./hooks/useAndroidNativeBridge";
+import type { FeynmanSeed } from "./lib/knowledgeMap";
 import { saveExportBlob } from "./lib/exportFile";
 import { SettingsModal } from "./components/SettingsModal";
 import { Toast, type ToastMessage } from "./components/Toast";
@@ -72,13 +73,12 @@ import {
 } from "./lib/harness";
 import { clampDailyGoal, computeStudyStats, readDailyGoal, saveDailyGoal } from "./lib/studyStats";
 import { VOCAB_COURSE_NAME, isVocabCourse } from "./lib/vocab";
+import { STARTER_PROFILES, planStarterCourses, type StarterProfileId } from "./lib/starterProfiles";
 import {
-  MISTAKE_REASONS,
-  buildMistakeNoteDraft,
   isMistakeUnmastered,
   mistakeMastery,
 } from "./lib/mistake";
-import { normalizeWebUrl, parseWebCapturePayload } from "./lib/webHub";
+import { normalizeWebUrl } from "./lib/webHub";
 import { bumpUsage } from "./lib/usageCounters";
 import { getAutoSyncEnabled, runHarnessRelaySyncNow, runSyncNow, setAutoSyncEnabled } from "./lib/webdavSync";
 import { requestDocCovers } from "./lib/pdfThumb";
@@ -160,6 +160,9 @@ export default function App() {
   const platformInitRef = useRef(false);
   const [splitMode, setSplitMode] = useState(false);
   const [splitRightTab, setSplitRightTab] = useState<"notes" | "ai">("notes");
+  /** v2.0 Batch 1：知识地图「发起费曼抽查」带入 AiPanel 提问框的结构化草稿。 */
+  // v2.0 Batch 2：知识地图 / 笔记触发的「发起费曼抽查」种子 → AiPanel 自动切到「费曼考官」页签。
+  const [feynmanSeed, setFeynmanSeed] = useState<FeynmanSeed | null>(null);
   const [sidebarOverlay, setSidebarOverlay] = useState<boolean>(() => sidebarShouldOverlay());
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !sidebarShouldOverlay());
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -452,6 +455,56 @@ export default function App() {
     [showToast],
   );
 
+  // v2.0 Batch 4：空库首屏 / 新手引导「10 秒一键开局」——批量创建场景模板里缺失的课程空间。
+  const handleApplyStarterProfile = useCallback(
+    async (profileId: StarterProfileId) => {
+      const profile = STARTER_PROFILES.find((item) => item.id === profileId);
+      if (!profile) return;
+      let existingCourses: Course[] = courses;
+      try {
+        const fresh = await api.listCourses();
+        if (Array.isArray(fresh)) existingCourses = fresh;
+      } catch {
+        // 读取失败时退回当前内存列表
+      }
+      const missing = planStarterCourses(profileId, existingCourses);
+      if (missing.length === 0) {
+        showToast("info", `「${profile.label}」的课程空间已经存在，无需重复创建`);
+        return;
+      }
+      let createdCount = 0;
+      try {
+        for (const name of missing) {
+          const created = await api.createCourse({ name, semester: "" });
+          if (created) createdCount += 1;
+        }
+        try {
+          const fresh = await api.listCourses();
+          if (Array.isArray(fresh)) setCourses(fresh);
+        } catch {
+          // 列表刷新失败时由后续刷新兜底
+        }
+        if (createdCount > 0) {
+          showToast(
+            "success",
+            `已创建 ${createdCount} 门${profile.shortLabel}课程空间，可以开始导入教材或课表了`,
+          );
+        } else {
+          showToast("info", "没有需要新建的课程空间");
+        }
+      } catch (error) {
+        try {
+          const fresh = await api.listCourses();
+          if (Array.isArray(fresh)) setCourses(fresh);
+        } catch {
+          // ignore
+        }
+        showToast("error", `一键创建课程失败：${errorMessage(error)}`);
+      }
+    },
+    [courses, showToast],
+  );
+
   // 跟随窗口宽度 / 指针类型切换侧栏形态（平板横屏触控始终为浮层）。
   useEffect(() => {
     const sync = () => setSidebarOverlay(sidebarShouldOverlay());
@@ -705,6 +758,29 @@ export default function App() {
     [selectedCourseId],
   );
 
+  // v2.0 Batch 2：知识地图「发起费曼抽查」→ 切到 AI 标签页的「费曼考官」，
+// 自动预填主题、模式与上下文；若节点属于其他课程，顺手切到该课程以便挑出本课薄弱点。
+  const handleStartFeynman = useCallback(
+    (seed: FeynmanSeed) => {
+      if (
+        seed.courseId &&
+        seed.courseId !== selectedCourseId &&
+        courses.some((course) => course.id === seed.courseId)
+      ) {
+        handleSelectCourse(seed.courseId);
+      }
+      setViewMode("course");
+      setActiveTab("ai");
+      if (splitMode) setSplitRightTab("ai");
+      setFeynmanSeed({
+        ...seed,
+        mode: seed.mode === "variant" || seed.mode === "quiz5" ? seed.mode : "feynman",
+        nonce: seed.nonce > 0 ? seed.nonce : Date.now(),
+      });
+    },
+    [courses, handleSelectCourse, selectedCourseId, splitMode],
+  );
+
   // Global SG-08 reminder banner → always enters the all-courses review queue.
   // `dueOnlyMode=false` is "study ahead": no cards are due, so queue every card
   // instead of opening an empty due-only queue. Only clear the note list when a
@@ -917,504 +993,35 @@ export default function App() {
       });
   }, [refreshHarnessTasks]);
 
-  useEffect(() => {
-    if (!tauriRuntime || booting || bootError) return;
-    const win = window as unknown as { __noteforgeNativeHarnessTask?: (raw: string) => void };
-    win.__noteforgeNativeHarnessTask = (raw: string) => {
-      void (async () => {
-        try {
-          const payload = JSON.parse(raw) as {
-            title?: string;
-            questionMd?: string;
-            sourceDocId?: string | null;
-            sourcePage?: number | null;
-            capturePath?: string | null;
-            targetWorker?: string | null;
-          };
-          await api.createHarnessTask({
-            courseId: null,
-            title: payload.title || "页面题目",
-            questionMd: payload.questionMd || "",
-            sourceDocId: payload.sourceDocId ?? null,
-            sourcePage: payload.sourcePage ?? null,
-            capturePath: payload.capturePath ?? null,
-            flashcardIds: [],
-            targetWorker: payload.targetWorker ?? null,
-          });
-          showToast("success", `已把第 ${payload.sourcePage ?? "?"} 页（含手写批注截图）交给 Harness`);
-          handleHarnessChanged();
-          openHarness("queue");
-        } catch (error) {
-          showToast("error", `发送失败：${errorMessage(error)}`);
-        }
-      })();
-    };
-    return () => {
-      delete win.__noteforgeNativeHarnessTask;
-    };
-  }, [tauriRuntime, booting, bootError, handleHarnessChanged, openHarness, showToast]);
-
-  // Native "clip region -> note" bridge (Android reader): the native layer saves
-  // the cropped PNG under clips/ and hands the metadata back here to create a
-  // screenshot note (plus an image_crop excerpt when the source document exists).
-  useEffect(() => {
-    if (!tauriRuntime || booting || bootError) return;
-    const win = window as unknown as { __noteforgeNativeClipNote?: (raw: string) => void };
-    win.__noteforgeNativeClipNote = (raw: string) => {
-      void (async () => {
-        try {
-          const payload = JSON.parse(raw) as {
-            title?: string;
-            sourceDocId?: string | null;
-            sourcePage?: number | null;
-            fileName?: string | null;
-            capturePath?: string | null;
-            asMistake?: boolean;
-            mistakeReason?: string | null;
-          };
-          const asMistake = payload.asMistake === true;
-          const capturePath = (payload.capturePath ?? "").trim() || null;
-          const fileName =
-            (payload.fileName ?? "").trim() ||
-            (capturePath ? capturePath.replace(/\\/g, "/").split("/").pop() ?? "" : "");
-          if (!fileName) throw new Error("缺少截图文件名");
-          const title = (payload.title ?? "").trim() || "区域截图笔记";
-          const sourcePage =
-            typeof payload.sourcePage === "number" && payload.sourcePage > 0
-              ? Math.floor(payload.sourcePage)
-              : 1;
-          const sourceDocId = (payload.sourceDocId ?? "").trim() || null;
-          let doc: DocumentItem | undefined = sourceDocId
-            ? documents.find((item) => item.id === sourceDocId)
-            : undefined;
-          if (sourceDocId && !doc) {
-            try {
-              const list = await api.listDocuments(null);
-              doc = list.find((item) => item.id === sourceDocId);
-            } catch {
-              // The excerpt below is skipped when the source document cannot be resolved.
-            }
-          }
-          let courseId: string | null = doc?.courseId ?? selectedCourseId;
-          if (!courseId) {
-            const courseList = courses.length > 0 ? courses : await api.listCourses();
-            courseId = courseList[0]?.id ?? null;
-          }
-          if (!courseId) throw new Error("还没有课程，请先创建一门课程");
-          let ocrBlock = "";
-          let ocrExcerptText = "";
-          if (capturePath) {
-            try {
-              const recognized = (await api.ocrClipText(capturePath)).trim();
-              if (recognized) {
-                ocrExcerptText = recognized;
-                ocrBlock = `\n\n> 图内文字（OCR）：${recognized}`;
-              }
-            } catch {
-              // Best-effort offline OCR; screenshot note still saves even if OCR fails.
-            }
-          }
-          const markdown = `![${title}](noteforge-clip://${fileName})${ocrBlock}`;
-          if (asMistake) {
-            const reason = (payload.mistakeReason ?? "").trim() || MISTAKE_REASONS[0];
-            const draft = buildMistakeNoteDraft({
-              title,
-              stemMd: markdown,
-              reason,
-              docLink: sourceDocId ? `[[doc:${sourceDocId}#${sourcePage}]]` : undefined,
-              extraTags: ["手写截图"],
-            });
-            const note = await api.createNote({
-              courseId,
-              title: draft.title,
-              contentMd: draft.contentMd,
-              noteType: draft.noteType,
-              tags: draft.tags,
-              ...(sourceDocId && doc ? { documentId: sourceDocId } : {}),
-            });
-            await api.createFlashcard({
-              courseId,
-              noteId: note.id,
-              frontMd: markdown,
-              backMd: ocrExcerptText || "（待补充解析）",
-              sourceType: "manual",
-              tags: draft.tags,
-            });
-            handleReaderDataChanged();
-            showToast(
-              "success",
-              `截图已收入错题本（错因：${reason}），并生成 FSRS 重刷闪卡`,
-            );
-            return;
-          }
-          await api.createNote({
-            courseId,
-            title,
-            contentMd: markdown,
-            noteType: "note",
-            ...(sourceDocId && doc ? { documentId: sourceDocId } : {}),
-          });
-          if (sourceDocId && doc) {
-            try {
-              await api.createExcerpt({
-                documentId: sourceDocId,
-                pageNumber: sourcePage,
-                excerptType: "image_crop",
-                contentText: ocrExcerptText || title,
-                imagePath: capturePath ?? fileName,
-              });
-            } catch {
-              // Excerpt creation is best-effort; the screenshot note is already saved.
-            }
-          }
-          handleReaderDataChanged();
-          showToast("success", `已保存截图笔记「${title}」`);
-        } catch (error) {
-          showToast("error", `保存截图笔记失败：${errorMessage(error)}`);
-        }
-      })();
-    };
-    return () => {
-      delete win.__noteforgeNativeClipNote;
-    };
-  }, [
+  useAndroidNativeBridge({
     tauriRuntime,
     booting,
     bootError,
+    courses,
     documents,
-    courses,
     selectedCourseId,
-    handleReaderDataChanged,
-    showToast,
-  ]);
-
-  // Android 原生手写页左侧「划词」：NativeInkActivity 关闭后由 MainActivity 回传
-  // { docId, page, title }，这里切到资料页并以划词模式打开同一文档、同一页。
-  useEffect(() => {
-    if (!tauriRuntime || booting || bootError) return;
-    const win = window as unknown as {
-      __noteforgeNativeOpenSelect?: (raw: string) => void;
-      __pendingNativeOpenSelect?: string;
-    };
-    const handleNativeOpenSelect = (raw: string) => {
-      try {
-        const payload = JSON.parse(raw) as { docId?: string; page?: number };
-        const docId = (payload.docId ?? "").trim();
-        if (!docId) return;
-        const page =
-          typeof payload.page === "number" && payload.page > 0 ? Math.floor(payload.page) : 1;
-        setActiveTab("documents");
-        setReaderRequest((prev) => ({
-          docId,
-          page,
-          tool: "select",
-          nonce: (prev?.nonce ?? 0) + 1,
-        }));
-      } catch {
-        // 忽略格式错误的原生回调
-      }
-    };
-    win.__noteforgeNativeOpenSelect = handleNativeOpenSelect;
-    if (win.__pendingNativeOpenSelect) {
-      const pending = win.__pendingNativeOpenSelect;
-      delete win.__pendingNativeOpenSelect;
-      handleNativeOpenSelect(pending);
-    }
-    return () => {
-      if (win.__noteforgeNativeOpenSelect === handleNativeOpenSelect) {
-        delete win.__noteforgeNativeOpenSelect;
-      }
-    };
-  }, [tauriRuntime, booting, bootError]);
-
-  // 单写入口：Android 原生手写页擦除同步过来的桌面批注后，通过 Rust delete_annotation 统一写库与触发同步。
-  useEffect(() => {
-    if (!tauriRuntime || booting || bootError) return;
-    const win = window as unknown as {
-      __noteforgeNativeDeleteAnnotations?: (raw: string) => void;
-      __pendingNativeDeleteAnnotations?: string;
-    };
-    const handleNativeDeleteAnnotations = (raw: string) => {
-      void (async () => {
-        try {
-          const parsed = JSON.parse(raw) as unknown;
-          if (!Array.isArray(parsed)) return;
-          const ids = parsed
-            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-            .map((item) => item.trim());
-          if (ids.length === 0) return;
-          for (const id of ids) {
-            try {
-              await api.deleteAnnotation(id);
-            } catch {
-              // 单条可能已被对端删除，继续清理其余条目
-            }
-          }
-          setDocumentsRefreshKey((k) => k + 1);
-        } catch {
-          // 忽略格式错误的原生回调
-        }
-      })();
-    };
-    win.__noteforgeNativeDeleteAnnotations = handleNativeDeleteAnnotations;
-    if (win.__pendingNativeDeleteAnnotations) {
-      const pending = win.__pendingNativeDeleteAnnotations;
-      delete win.__pendingNativeDeleteAnnotations;
-      handleNativeDeleteAnnotations(pending);
-    }
-    return () => {
-      if (win.__noteforgeNativeDeleteAnnotations === handleNativeDeleteAnnotations) {
-        delete win.__noteforgeNativeDeleteAnnotations;
-      }
-    };
-  }, [tauriRuntime, booting, bootError]);
-
-  // v1.3 Batch 3 学习 Web：Android StudyWebActivity 的截屏 / 抓取 / 下载结果回传。
-  useEffect(() => {
-    if (!tauriRuntime || booting || bootError) return;
-    const win = window as unknown as {
-      __noteforgeNativeWebCapture?: (raw: string) => void;
-      __pendingNativeWebCapture?: string;
-    };
-    const handleNativeWebCapture = (raw: string) => {
-      void (async () => {
-        const payload = parseWebCapturePayload(raw);
-        if (!payload) {
-          showToast("error", "学习 Web 回传数据格式无效");
-          return;
-        }
-        try {
-          const list = courses.length > 0 ? courses : await api.listCourses();
-          const explicit = payload.courseId
-            ? list.find((course) => course.id === payload.courseId)
-            : undefined;
-          const byName = payload.courseName
-            ? list.find((course) => course.name.trim() === payload.courseName!.trim())
-            : undefined;
-          const target = webTargetCourseId
-            ? list.find((course) => course.id === webTargetCourseId)
-            : undefined;
-          const course =
-            explicit ??
-            byName ??
-            target ??
-            list.find((item) => !item.deletedAt && !isVocabCourse(item)) ??
-            list.find((item) => !item.deletedAt) ??
-            null;
-          if (!course) {
-            showToast("error", "还没有课程，请先创建一门课程再导入");
-            return;
-          }
-
-          if (payload.kind === "screenshot") {
-            const fileName =
-              payload.fileName ||
-              (payload.imagePath
-                ? payload.imagePath.replace(/\\/g, "/").split("/").pop() ?? ""
-                : "");
-            if (!fileName) throw new Error("缺少截图文件名");
-            let ocrText = "";
-            if (payload.imagePath) {
-              try {
-                ocrText = (await api.ocrClipText(payload.imagePath)).trim();
-              } catch {
-                ocrText = "";
-              }
-            }
-            const baseTitle =
-              payload.note?.trim() ||
-              payload.pageTitle?.trim() ||
-              `${course.name} · 网课截图`;
-            const title = baseTitle.length > 40 ? `${baseTitle.slice(0, 40)}…` : baseTitle;
-            const imageMd = `![${title}](noteforge-clip://${fileName})`;
-            const ocrBlock = ocrText
-              ? `> 图内文字（OCR）：${ocrText.length > 1200 ? `${ocrText.slice(0, 1200)}…` : ocrText}`
-              : "";
-            const stemMd = `${imageMd}${ocrBlock ? `\n\n${ocrBlock}` : ""}${
-              payload.pageUrl ? `\n\n来源：${payload.pageUrl}` : ""
-            }`;
-            const action = payload.action ?? "note";
-            if (action === "harness") {
-              await api.createHarnessTask({
-                courseId: course.id,
-                title,
-                questionMd:
-                  payload.note?.trim() ||
-                  `来自学习 Web 的网课截图：${payload.pageUrl || title}`,
-                capturePath: payload.imagePath ?? null,
-                flashcardIds: [],
-              });
-              handleHarnessChanged();
-              showToast("success", `已把网课截图交给 Harness 解题（${course.name}）`, {
-                label: "查看队列",
-                onClick: () => openHarness("queue"),
-              });
-              return;
-            }
-            if (action === "mistake") {
-              const reason = payload.reason?.trim() || MISTAKE_REASONS[0];
-              const draft = buildMistakeNoteDraft({ title, stemMd, reason });
-              const note = await api.createNote({
-                courseId: course.id,
-                title: draft.title,
-                contentMd: draft.contentMd,
-                noteType: draft.noteType,
-                tags: draft.tags,
-              });
-              await api.createFlashcard({
-                courseId: course.id,
-                noteId: note.id,
-                frontMd: stemMd,
-                backMd: ocrText || "（待补充解析）",
-                sourceType: "manual",
-                tags: draft.tags,
-              });
-              handleReaderDataChanged();
-              showToast(
-                "success",
-                `网课截图已收入「${course.name}」错题本（错因：${reason}），并生成重刷闪卡`,
-                { label: "去查看", onClick: () => handleOpenHomeCourse(course.id) },
-              );
-              return;
-            }
-            await api.createNote({
-              courseId: course.id,
-              title,
-              contentMd: stemMd,
-              noteType: "note",
-              tags: ["学习Web"],
-            });
-            handleReaderDataChanged();
-            showToast("success", `网课截图已存为「${course.name}」课程笔记`, {
-              label: "去查看",
-              onClick: () => handleOpenHomeCourse(course.id),
-            });
-            return;
-          }
-
-          if (payload.kind === "text") {
-            const rawTitle = payload.pageTitle?.trim() || "网页正文";
-            const title = rawTitle.length > 40 ? `${rawTitle.slice(0, 40)}…` : rawTitle;
-            const sourceLine = payload.pageUrl ? `> 来源：${payload.pageUrl}\n\n` : "";
-            const contentMd = `# ${rawTitle}\n\n${sourceLine}${payload.text ?? ""}`;
-            await api.createNote({
-              courseId: course.id,
-              title,
-              contentMd,
-              noteType: "note",
-              tags: ["学习Web", "网页抓取"],
-            });
-            handleReaderDataChanged();
-            showToast("success", `已把网页正文存为「${course.name}」课程笔记`, {
-              label: "去查看",
-              onClick: () => handleOpenHomeCourse(course.id),
-            });
-            return;
-          }
-
-          const localPath = payload.localPath ?? "";
-          const rawName =
-            payload.fileName ||
-            localPath.replace(/\\/g, "/").split("/").pop() ||
-            "网盘文件";
-          const ext = rawName.split(".").pop()?.toLowerCase() ?? "";
-          const fileType =
-            ext === "pdf"
-              ? "pdf"
-              : ext === "epub"
-                ? "epub"
-                : ext === "md" || ext === "markdown"
-                  ? "markdown"
-                  : ext === "txt"
-                    ? "txt"
-                    : "other";
-          const title = rawName.replace(/\.[^.]+$/, "") || rawName;
-          await api.importDocumentPath({
-            courseId: course.id,
-            title,
-            filePath: localPath,
-            fileType,
-          });
-          handleReaderDataChanged();
-          showToast("success", `已把下载文件「${title}」导入「${course.name}」书架`, {
-            label: "去书架",
-            onClick: () => handleOpenHomeCourse(course.id),
-          });
-        } catch (error) {
-          showToast("error", `学习 Web 导入失败：${errorMessage(error)}`);
-        }
-      })();
-    };
-    win.__noteforgeNativeWebCapture = handleNativeWebCapture;
-    if (win.__pendingNativeWebCapture) {
-      const pending = win.__pendingNativeWebCapture;
-      delete win.__pendingNativeWebCapture;
-      handleNativeWebCapture(pending);
-    }
-    return () => {
-      if (win.__noteforgeNativeWebCapture === handleNativeWebCapture) {
-        delete win.__noteforgeNativeWebCapture;
-      }
-    };
-  }, [
-    tauriRuntime,
-    booting,
-    bootError,
-    courses,
     webTargetCourseId,
+    onboardingOpen,
+    setOnboardingOpen,
+    toolsOpen,
+    setToolsOpen,
+    harnessOpen,
+    setHarnessOpen,
+    timetableOpen,
+    setTimetableOpen,
+    sidebarOpen,
+    setSidebarOpen,
+    sidebarOverlay,
+    activeTab,
+    setActiveTab,
+    setReaderRequest,
+    setDocumentsRefreshKey,
     handleReaderDataChanged,
     handleHarnessChanged,
     handleOpenHomeCourse,
     openHarness,
     showToast,
-  ]);
-
-  // Android hardware back button bridge: unwind the topmost layer first
-  // (settings / harness / onboarding → registered overlays such as the PDF
-  // reader → overlay drawer → non-home tab → finally leave the app to background).
-  useEffect(() => {
-    const win = window as unknown as { __noteforgeHandleBack?: () => boolean };
-    win.__noteforgeHandleBack = () => {
-      if (onboardingOpen) {
-        markOnboardingDone();
-        setOnboardingOpen(false);
-        return true;
-      }
-      if (toolsOpen) {
-        setToolsOpen(false);
-        return true;
-      }
-      if (harnessOpen) {
-        setHarnessOpen(false);
-        return true;
-      }
-      if (timetableOpen) {
-        setTimetableOpen(false);
-        return true;
-      }
-      if (runBackHandlers()) return true;
-      if (sidebarOpen && sidebarOverlay) {
-        setSidebarOpen(false);
-        return true;
-      }
-      if (activeTab !== "notes") {
-        setActiveTab("notes");
-        return true;
-      }
-      return false;
-    };
-    return () => {
-      delete win.__noteforgeHandleBack;
-    };
-  }, [
-    onboardingOpen,
-    toolsOpen,
-    harnessOpen,
-    timetableOpen,
-    sidebarOpen,
-    sidebarOverlay,
-    activeTab,
-  ]);
+  });
 
   const handleOpenHarnessNote = useCallback(
     async (noteId: string) => {
@@ -1613,7 +1220,8 @@ export default function App() {
     let cancelled = false;
     setTodayLoading(true);
     api
-      .listFlashcards(null, false)
+      // 20,000 上限：整本万词词书一次拉全，单词本列表在前端分页渲染；课程工作区按需再用切片。
+      .listFlashcards(null, false, 20000)
       .then((list) => {
         if (!cancelled) setAllFlashcards(Array.isArray(list) ? list : []);
       })
@@ -1812,18 +1420,45 @@ export default function App() {
     }
   };
 
-  // v1.2 单词本：批量建卡只刷新一次列表、只弹一次提示（逐条调用既有 create_flashcard 命令）。
+  // v1.2 单词本：批量建卡只刷新一次列表、只弹一次提示。
+  // 优先走 Rust 单事务批量接口（每批 1000 条分块），旧后端没有该命令时逐条兜底。
   const handleCreateFlashcards = async (
     inputs: CreateFlashcardInput[],
+    onProgress?: (done: number, total: number) => void,
   ): Promise<{ created: number; failed: number }> => {
+    const total = inputs.length;
     let created = 0;
     let failed = 0;
-    for (const input of inputs) {
+    onProgress?.(0, total);
+    const createOne = async (input: CreateFlashcardInput) => {
       try {
         await api.createFlashcard(input);
         created += 1;
       } catch {
         failed += 1;
+      }
+    };
+    if (typeof api.createFlashcardsBatch === "function") {
+      const BATCH_SIZE = 1000;
+      for (let start = 0; start < total; start += BATCH_SIZE) {
+        const chunk = inputs.slice(start, start + BATCH_SIZE);
+        try {
+          const cards = await api.createFlashcardsBatch(chunk);
+          const okCount = Array.isArray(cards) ? cards.length : chunk.length;
+          created += okCount;
+          failed += Math.max(0, chunk.length - okCount);
+        } catch {
+          // 单个坏数据或旧后端未注册命令：本批退回逐条，尽量保住有效词卡。
+          for (const input of chunk) await createOne(input);
+        }
+        onProgress?.(Math.min(start + chunk.length, total), total);
+      }
+    } else {
+      for (let index = 0; index < total; index += 1) {
+        await createOne(inputs[index]);
+        if ((index + 1) % 100 === 0 || index + 1 === total) {
+          onProgress?.(index + 1, total);
+        }
       }
     }
     if (created > 0) {
@@ -1867,14 +1502,9 @@ export default function App() {
     }
   }, [showToast]);
 
-  // 首页「开始背单词」：确保独立课程「单词本」存在，并让闪卡面板挂载时直接落在
-  // 「单词本」轨道（FlashcardPanel 首次挂载读取 localStorage 的 track 键）。
+  // 首页「开始背单词」：确保独立课程「单词本」存在，并让闪卡面板以
+  // forceVocabTrack 挂载在独立「单词本」模式（课程工作区不再切到单词本）。
   const handleStartHomeVocab = useCallback(async () => {
-    try {
-      window.localStorage.setItem("noteforge:flashcard-track", "vocab");
-    } catch {
-      // localStorage 不可用时退化为默认轨道
-    }
     setViewMode("vocab");
     setVocabSection("practice");
     setSplitMode(false);
@@ -1988,6 +1618,28 @@ export default function App() {
     [showToast, tauriRuntime, webCourses, webTargetCourseId],
   );
 
+  // v2.0 Batch 2：免费网页 AI 通道打开官方页面（零风控：只打开页面，绝不自动填表 / 代理 / 注入）。
+  // 标了 openExternal 的（Gemini / ChatGPT）走系统浏览器 openExternalUrl，其余走学习 Web 窗口。
+  const handleOpenAiWebUrl = useCallback(
+    async (rawUrl: string, title: string, openExternal?: boolean) => {
+      if (openExternal) {
+        const url = normalizeWebUrl(rawUrl);
+        if (!url) {
+          showToast("error", "网页 AI 地址无效");
+          return;
+        }
+        try {
+          await api.openExternalUrl(url);
+          return;
+        } catch {
+          // 系统浏览器打开失败 → 回退到学习 Web 窗口
+        }
+      }
+      await handleOpenStudyWeb(rawUrl, title);
+    },
+    [handleOpenStudyWeb, showToast],
+  );
+
   const handleSendClippedToReading = useCallback(
     (title: string, content: string, sourceUrl: string) => {
       const trimmed = content.trim();
@@ -2014,6 +1666,48 @@ export default function App() {
         window.localStorage.setItem("noteforge:reading_current:v1", article.id);
       } catch {
         showToast("error", "写入精读文章失败");
+        return;
+      }
+      setViewMode("vocab");
+      setVocabSection("reading");
+      setSplitMode(false);
+      setSidebarOpen(false);
+      showToast("success", `已把「${article.title}」送入英文精读`);
+    },
+    [showToast],
+  );
+
+  // v2.0 Batch 3：PDF 阅读器「本页精读」→ 带原文锚点送入英文精读
+  const handleSendPdfPageToReading = useCallback(
+    (payload: { documentId: string; title: string; content: string; pageNumber: number }) => {
+      const trimmed = payload.content.trim();
+      if (!trimmed) {
+        showToast("error", "本页没有可提取的文字");
+        return;
+      }
+      const docTitle = payload.title.replace(/\.pdf$/i, "") || "PDF 讲义";
+      const pageNumber = Math.max(1, Math.floor(payload.pageNumber));
+      const article = {
+        id: `pdf-${Date.now().toString(36)}`,
+        title: `${docTitle} · P.${pageNumber}`,
+        content: trimmed,
+        source: `PDF 精读：${docTitle} · 原文 P.${pageNumber}`,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        sourceDocId: payload.documentId,
+        sourcePage: pageNumber,
+      };
+      try {
+        const raw = window.localStorage.getItem("noteforge:reading_articles:v1");
+        const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+        const list = Array.isArray(parsed)
+          ? parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          : [];
+        const next = [article, ...list].slice(0, 100);
+        window.localStorage.setItem("noteforge:reading_articles:v1", JSON.stringify(next));
+        window.localStorage.setItem("noteforge:reading_current:v1", article.id);
+      } catch {
+        showToast("error", "写入英文精读文章失败");
         return;
       }
       setViewMode("vocab");
@@ -2985,6 +2679,7 @@ export default function App() {
                 onCreateAndBindCourse={handleCreateAndBindTimetableCourse}
                 onOpenCourse={handleOpenHomeCourse}
                 onCreateCourse={handleCreateHomeCourse}
+                onApplyStarterProfile={handleApplyStarterProfile}
                 onStartVocab={() => void handleStartHomeVocab()}
                 onStartReview={handleStartHomeReview}
                 onOpenDeadlines={handleOpenHomeDeadlines}
@@ -3121,6 +2816,7 @@ export default function App() {
                     onCreateExcerpt={handleCreateExcerpt}
                     onOcrImage={handleOcrImage}
                     onExcerptToNote={handleExcerptToNote}
+                    onSendPageToReading={handleSendPdfPageToReading}
                     onLoadExcerpts={handleLoadExcerpts}
                     onDeleteExcerpt={handleDeleteExcerpt}
                     onCreateFlashcard={handleCreateFlashcard}
@@ -3192,6 +2888,8 @@ export default function App() {
                       onReviewFlashcard={handleReviewFlashcard}
                       onNoteRestored={handleNoteRestored}
                       flashcards={allFlashcards}
+                      documents={documents}
+                      onStartFeynman={handleStartFeynman}
                       onOpenExtraHit={handleOpenExtraHit}
                       onOpenDocPage={handleOpenDocPage}
                       onToast={showToast}
@@ -3202,22 +2900,30 @@ export default function App() {
                       selectedCourseId={selectedCourseId}
                       platform={info?.platform}
                       refreshKey={aiRefreshKey}
+                      feynmanSeed={feynmanSeed}
+                      notes={notes}
+                      flashcards={allFlashcards}
+                      documents={documents}
+                      onOpenWebUrl={(url, title, openExternal) => void handleOpenAiWebUrl(url, title, openExternal)}
+                      onToast={showToast}
                       onSaveAsNote={async (courseId, title, contentMd) => {
                         const ok = await handleCreateNote({
                           courseId,
                           title,
                           contentMd,
                           noteType: "summary",
+                          tags: ["费曼复盘"],
                         });
                         if (ok) setSplitRightTab("notes");
                         return ok;
                       }}
-                      onSaveAsFlashcard={async (courseId, frontMd, backMd) => {
+                      onSaveAsFlashcard={async (courseId, frontMd, backMd, options) => {
                         const ok = await handleCreateFlashcard({
                           courseId,
                           frontMd,
                           backMd,
                           sourceType: "qa",
+                          ...(options?.noteId ? { noteId: options.noteId } : {}),
                         });
                         return ok;
                       }}
@@ -3245,6 +2951,8 @@ export default function App() {
                 onReviewFlashcard={handleReviewFlashcard}
                 onNoteRestored={handleNoteRestored}
                 flashcards={allFlashcards}
+                documents={documents}
+                onStartFeynman={handleStartFeynman}
                 onOpenExtraHit={handleOpenExtraHit}
                 onOpenDocPage={handleOpenDocPage}
                 onToast={showToast}
@@ -3291,6 +2999,7 @@ export default function App() {
                 onCreateExcerpt={handleCreateExcerpt}
                 onOcrImage={handleOcrImage}
                 onExcerptToNote={handleExcerptToNote}
+                onSendPageToReading={handleSendPdfPageToReading}
                 onLoadExcerpts={handleLoadExcerpts}
                 onDeleteExcerpt={handleDeleteExcerpt}
                 onCreateFlashcard={handleCreateFlashcard}
@@ -3320,22 +3029,30 @@ export default function App() {
                 selectedCourseId={selectedCourseId}
                 platform={info?.platform}
                 refreshKey={aiRefreshKey}
+                feynmanSeed={feynmanSeed}
+                notes={notes}
+                flashcards={allFlashcards}
+                documents={documents}
+                onOpenWebUrl={(url, title, openExternal) => void handleOpenAiWebUrl(url, title, openExternal)}
+                onToast={showToast}
                 onSaveAsNote={async (courseId, title, contentMd) => {
                   const ok = await handleCreateNote({
                     courseId,
                     title,
                     contentMd,
                     noteType: "summary",
+                    tags: ["费曼复盘"],
                   });
                   if (ok) setActiveTab("notes");
                   return ok;
                 }}
-                onSaveAsFlashcard={async (courseId, frontMd, backMd) => {
+                onSaveAsFlashcard={async (courseId, frontMd, backMd, options) => {
                   const ok = await handleCreateFlashcard({
                     courseId,
                     frontMd,
                     backMd,
                     sourceType: "qa",
+                    ...(options?.noteId ? { noteId: options.noteId } : {}),
                   });
                   return ok;
                 }}
@@ -3428,7 +3145,13 @@ export default function App() {
         />
       )}
 
-      {onboardingOpen && <OnboardingModal onClose={handleCloseOnboarding} />}
+      {onboardingOpen && (
+        <OnboardingModal
+          onClose={handleCloseOnboarding}
+          showStarterProfiles={webCourses.length === 0}
+          onApplyStarterProfile={handleApplyStarterProfile}
+        />
+      )}
 
       {/* 专注计时浮窗：切到课程 / 单词本 / 学习 Web 时番茄钟继续走，可暂停/继续或回首页 */}
       <FocusTimerDock hidden={viewMode === "home"} onOpenHome={handleExitToHome} />

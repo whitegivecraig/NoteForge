@@ -167,6 +167,13 @@ interface DocumentPanelProps {
   }) => Promise<boolean>;
   onReviewFlashcard?: (input: ReviewFlashcardInput) => Promise<boolean>;
   onOpenHarness?: () => void;
+  /** v2.0 Batch 3：PDF 阅读器「本页精读」→ 带 原文 P.N 回跳进入英文精读。 */
+  onSendPageToReading?: (payload: {
+    documentId: string;
+    title: string;
+    content: string;
+    pageNumber: number;
+  }) => void;
 }
 
 export function DocumentPanel({
@@ -202,10 +209,11 @@ export function DocumentPanel({
   onSendToHarness,
   onReviewFlashcard,
   onOpenHarness,
+  onSendPageToReading,
 }: DocumentPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingOpenScratchRef = useRef(false);
-  const [fabOpen, setFabOpen] = useState(false);
+  const isMobilePlatform = platform === "android" || platform === "ios";
   const [importingFile, setImportingFile] = useState(false);
   const [activeReaderDoc, setActiveReaderDoc] = useState<DocumentItem | null>(null);
   const activeReaderDocRef = useRef<DocumentItem | null>(null);
@@ -300,8 +308,6 @@ export function DocumentPanel({
 
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [scratchOpen, setScratchOpen] = useState(false);
-  const [scratchTitle, setScratchTitle] = useState("");
   const [creatingScratch, setCreatingScratch] = useState(false);
   const [excerptDoc, setExcerptDoc] = useState<DocumentItem | null>(null);
   const [excerptItems, setExcerptItems] = useState<ExcerptItem[]>([]);
@@ -603,14 +609,6 @@ export function DocumentPanel({
         setExcerptDoc(null);
         return true;
       }
-      if (scratchOpen) {
-        if (!creatingScratch) setScratchOpen(false);
-        return true;
-      }
-      if (fabOpen) {
-        setFabOpen(false);
-        return true;
-      }
       if (confirmingId) {
         setConfirmingId(null);
         return true;
@@ -628,9 +626,6 @@ export function DocumentPanel({
   }, [
     flashcardExcerpt,
     excerptDoc,
-    scratchOpen,
-    creatingScratch,
-    fabOpen,
     confirmingId,
     setConfirmingId,
     docView,
@@ -650,16 +645,9 @@ export function DocumentPanel({
 
   const defaultScratchpadTitle = () => {
     const now = new Date();
-    const date = now.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
-    const time = now.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-    return `手写演算本 ${date} ${time}`;
-  };
-
-  const openScratchpadDialog = () => {
-    if (!onCreateScratchpad || !courseId) return;
-    setScratchTitle(defaultScratchpadTitle());
-    setFabOpen(false);
-    setScratchOpen(true);
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    return `${courseName(courseId)} · ${month}-${day} 手写本`;
   };
 
   const handleNewScratchpad = async () => {
@@ -667,12 +655,8 @@ export function DocumentPanel({
     setCreatingScratch(true);
     try {
       pendingOpenScratchRef.current = true;
-      const ok = await onCreateScratchpad(
-        courseId,
-        scratchTitle.trim() || defaultScratchpadTitle(),
-      );
-      if (ok) setScratchOpen(false);
-      else pendingOpenScratchRef.current = false;
+      const ok = await onCreateScratchpad(courseId, defaultScratchpadTitle());
+      if (!ok) pendingOpenScratchRef.current = false;
     } finally {
       setCreatingScratch(false);
     }
@@ -740,6 +724,7 @@ export function DocumentPanel({
           onSendToHarness={onSendToHarness}
           onReviewFlashcard={onReviewFlashcard}
           onOpenHarness={onOpenHarness}
+          onSendPageToReading={onSendPageToReading}
         />
       </Suspense>
     );
@@ -801,7 +786,7 @@ export function DocumentPanel({
                   setImportMenuOpen(false);
                   void triggerImportPicker();
                 }}
-                className="btn-primary shrink-0 !min-h-[36px] !rounded-r-none !px-3 !py-1.5 text-xs"
+                className={`btn-primary shrink-0 !min-h-[36px] !px-3 !py-1.5 text-xs ${isMobilePlatform ? "!rounded-xl" : "!rounded-r-none"}`}
               >
                 {importingFile ? (
                   <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
@@ -810,47 +795,47 @@ export function DocumentPanel({
                 )}
                 导入
               </button>
-              <button
-                type="button"
-                data-testid="docs-import-more"
-                aria-label="更多导入方式"
-                aria-expanded={importMenuOpen}
-                disabled={courses.length === 0}
-                onClick={() => setImportMenuOpen((open) => !open)}
-                className="inline-flex h-9 shrink-0 items-center justify-center rounded-r-xl border-l border-paper-50/25 bg-ink-800 px-1.5 text-paper-50 transition hover:bg-ink-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <ChevronDownIcon className="h-3.5 w-3.5" />
-              </button>
-              {importMenuOpen && (
-                <div className="absolute right-0 top-[calc(100%+6px)] z-40 w-48 rounded-2xl border border-ink-900/12 bg-paper-50 p-1.5 shadow-lift">
-                  {platform !== "android" && platform !== "ios" ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setImportMenuOpen(false);
-                        setFormOpen(true);
-                      }}
-                      className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.06]"
-                    >
-                      输入本地路径
-                    </button>
-                  ) : (
-                    <p className="px-2.5 py-2 text-meta text-ink-400">
-                      移动端请直接点「导入」选择文件
-                    </p>
+              {!isMobilePlatform && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="docs-import-more"
+                    aria-label="更多导入方式"
+                    aria-expanded={importMenuOpen}
+                    disabled={courses.length === 0}
+                    onClick={() => setImportMenuOpen((open) => !open)}
+                    className="inline-flex h-9 shrink-0 items-center justify-center rounded-r-xl border-l border-paper-50/25 bg-ink-800 px-1.5 text-paper-50 transition hover:bg-ink-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <ChevronDownIcon className="h-3.5 w-3.5" />
+                  </button>
+                  {importMenuOpen && (
+                    <div className="absolute right-0 top-[calc(100%+6px)] z-40 w-48 rounded-2xl border border-ink-900/12 bg-paper-50 p-1.5 shadow-lift">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImportMenuOpen(false);
+                          setFormOpen(true);
+                        }}
+                        className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.06]"
+                      >
+                        输入本地路径
+                      </button>
+                    </div>
                   )}
-                </div>
+                </>
               )}
             </div>
           )}
           {onCreateScratchpad && (
             <button
               type="button"
+              data-testid="docs-new-scratchpad"
               disabled={courses.length === 0 || importingFile || creatingScratch}
-              onClick={openScratchpadDialog}
+              onClick={() => void handleNewScratchpad()}
+              title="一键按「课程名 · MM-DD 手写本」创建并直接打开画布，可在书架重命名"
               className="rounded-xl border border-amber-500/35 bg-amber-400/15 px-3 py-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-400/25 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              新建手写本
+              {creatingScratch ? "创建中…" : "新建手写本"}
             </button>
           )}
         </div>
@@ -1382,55 +1367,6 @@ export function DocumentPanel({
       </div>
       )}
 
-      {/* TouchNotes-style bottom-right floating action button (hidden in splitMode so it never floats over notes) */}
-      {!splitMode && (
-      <div className="fixed bottom-6 right-5 z-30 flex flex-col items-end gap-2">
-        {fabOpen && (
-          <div className="flex flex-col gap-2 rounded-2xl border border-ink-900/10 bg-paper-50 p-2 shadow-lift">
-            {onCreateScratchpad && (
-              <button
-                type="button"
-                disabled={courses.length === 0 || importingFile || creatingScratch}
-                onClick={openScratchpadDialog}
-                className="flex items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-xs font-semibold text-ink-800 hover:bg-amber-400/15 disabled:opacity-40"
-              >
-                <BookOpenIcon className="h-4 w-4 text-amber-600" />
-                新建手写本
-              </button>
-            )}
-            {onImportFile && (
-              <button
-                type="button"
-                disabled={courses.length === 0 || importingFile}
-                onClick={() => {
-                  setFabOpen(false);
-                  void triggerImportPicker();
-                }}
-                className="flex items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-xs font-semibold text-ink-800 hover:bg-ink-900/[0.05] disabled:opacity-40"
-              >
-                <PlusIcon className="h-4 w-4 text-ocean-600" />
-                导入 PDF / 文档
-              </button>
-            )}
-          </div>
-        )}
-        <button
-          type="button"
-          aria-label="新建手写本或导入文档"
-          onClick={() => setFabOpen((v) => !v)}
-          className="grid h-14 w-14 place-items-center rounded-full bg-ink-900 text-paper-50 shadow-lift transition hover:bg-ink-800 active:scale-95"
-        >
-          <span
-            className={`text-2xl font-light leading-none transition-transform ${
-              fabOpen ? "rotate-45" : ""
-            }`}
-          >
-            +
-          </span>
-        </button>
-      </div>
-      )}
-
       {excerptDoc && (
         <div
           role="dialog"
@@ -1688,62 +1624,7 @@ export function DocumentPanel({
         );
       })()}
 
-      {scratchOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="新建手写本"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-4 backdrop-blur-sm"
-          onClick={() => {
-            if (!creatingScratch) setScratchOpen(false);
-          }}
-        >
-          <form
-            className="w-full max-w-sm rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleNewScratchpad();
-            }}
-          >
-            <h3 className="font-display text-base font-bold text-ink-900">新建手写本</h3>
-            <p className="mt-1 text-meta leading-relaxed text-ink-400">
-              归属课程：{courseName(courseId)}
-            </p>
-            <label className="mb-1 mt-3 block text-meta font-semibold text-ink-500" htmlFor="nf-scratch-title">
-              手写本名称
-            </label>
-            <input
-              id="nf-scratch-title"
-              type="text"
-              autoFocus
-              value={scratchTitle}
-              onChange={(e) => setScratchTitle(e.target.value)}
-              placeholder="例如：线代第 4 章演算"
-              className="field w-full text-xs"
-            />
-            <div className="mt-3 flex justify-end gap-2">
-              <button
-                type="button"
-                disabled={creatingScratch}
-                onClick={() => setScratchOpen(false)}
-                className="btn-ghost !px-3 !py-1.5 text-xs"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={creatingScratch || !scratchTitle.trim()}
-                className="btn-primary !px-3.5 !py-1.5 text-xs"
-              >
-                {creatingScratch && <LoaderIcon className="h-3.5 w-3.5 animate-spin" />}
-                {creatingScratch ? "创建中…" : "创建并打开"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-    </section>
+      </section>
   );
 }
 

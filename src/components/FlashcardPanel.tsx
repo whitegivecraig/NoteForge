@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import type {
-  Course,
-  CreateFlashcardInput,
+import {
+  api,
+  type Course,
+  type CreateFlashcardInput,
   Flashcard,
   FlashcardSourceType,
   ReviewFlashcardInput,
@@ -34,6 +35,7 @@ import {
   computeVocabToday,
   filterVocabCards,
   isVocabCourse,
+  isVocabTag,
   parseVocabCard,
   readVocabDailyGoal,
   saveVocabDailyGoal,
@@ -65,9 +67,10 @@ interface FlashcardPanelProps {
   dueOnly: boolean;
   onToggleDueOnly: (dueOnly: boolean) => void;
   onCreateFlashcard: (input: CreateFlashcardInput) => Promise<boolean>;
-  /** v1.2 单词本批量导入：一次落库多张单词卡，只弹一次提示、只刷新一次列表。 */
+  /** v1.2 单词本批量导入：一次落库多张单词卡，只弹一次提示、只刷新一次列表；onProgress 用于显示分块进度。 */
   onCreateFlashcards?: (
     inputs: CreateFlashcardInput[],
+    onProgress?: (done: number, total: number) => void,
   ) => Promise<{ created: number; failed: number }>;
   onUpdateFlashcard?: (input: UpdateFlashcardInput) => Promise<boolean>;
   onReviewFlashcard: (input: ReviewFlashcardInput) => Promise<boolean>;
@@ -120,23 +123,11 @@ const STATE_META: Record<number, { label: string; pill: string }> = {
 /** v1.2 双轨模式：学科闪卡 = 全部卡片，单词本 = 带「单词」标签的卡片。 */
 type FlashcardTrack = "cards" | "vocab";
 
-const TRACK_STORAGE_KEY = "noteforge:flashcard-track";
-
-function readTrack(): FlashcardTrack {
-  try {
-    return localStorage.getItem(TRACK_STORAGE_KEY) === "vocab" ? "vocab" : "cards";
-  } catch {
-    return "cards";
-  }
-}
-
-function saveTrack(track: FlashcardTrack) {
-  try {
-    localStorage.setItem(TRACK_STORAGE_KEY, track);
-  } catch {
-    // ignore quota / privacy-mode errors
-  }
-}
+/** 万词词库防卡顿：列表默认每页 50 条；导入预览默认只渲染前 15 条样本。 */
+const VOCAB_PAGE_SIZE = 50;
+const IMPORT_PREVIEW_SAMPLE = 15;
+const IMPORT_PREVIEW_STEP = 50;
+const IMPORT_PREVIEW_MAX = 200;
 
 const VOCAB_STATUS_META: Record<VocabRowStatus, { label: string; className: string }> = {
   new: { label: "新增", className: "border-emerald-600/30 bg-emerald-600/10 text-emerald-700" },
@@ -144,157 +135,14 @@ const VOCAB_STATUS_META: Record<VocabRowStatus, { label: string; className: stri
   invalid: { label: "无效", className: "border-vermilion-500/35 bg-vermilion-500/10 text-vermilion-700" },
 };
 
-interface RatingMeta {
-  rating: ReviewFlashcardInput["rating"];
-  label: string;
-  className: string;
-}
-
-const RATINGS: RatingMeta[] = [
-  {
-    rating: 1,
-    label: "重来",
-    className:
-      "border-vermilion-500/30 bg-vermilion-500/[0.08] text-vermilion-600 hover:bg-vermilion-500/[0.16]",
-  },
-  {
-    rating: 2,
-    label: "困难",
-    className:
-      "border-amber-500/30 bg-amber-400/[0.12] text-amber-600 hover:bg-amber-400/[0.22]",
-  },
-  {
-    rating: 3,
-    label: "良好",
-    className:
-      "border-sky-600/20 bg-sky-500/[0.08] text-sky-700 hover:bg-sky-500/[0.16]",
-  },
-  {
-    rating: 4,
-    label: "简单",
-    className:
-      "border-emerald-600/20 bg-emerald-500/[0.08] text-emerald-700 hover:bg-emerald-500/[0.16]",
-  },
-];
-
-function CardSkeleton() {
-  return (
-    <div className="animate-pulse rounded-2xl border border-ink-900/[0.07] bg-paper-50/50 p-4">
-      <div className="h-3 w-24 rounded-full bg-ink-900/10" />
-      <div className="mt-3 h-4 w-2/3 rounded-full bg-ink-900/10" />
-      <div className="mt-3 h-3 w-full rounded-full bg-ink-900/[0.06]" />
-    </div>
-  );
-}
-
-function previewText(markdown: string, maxChars = 240): string {
-  const compact = markdown.replace(/\s+/g, " ").trim();
-  return compact.length > maxChars ? `${compact.slice(0, maxChars)}…` : compact;
-}
-
-function isDue(card: Flashcard): boolean {
-  if (!card.due) return true;
-  const time = new Date(card.due).getTime();
-  return Number.isNaN(time) || time <= Date.now();
-}
-
-/**
- * Due-state badge for the card header: overdue / today = vermilion, within 3 days
- * = amber, later = neutral. Replaces the old "待复习" chip that repeated on every
- * due card and told the student nothing about how soon it was due.
- */
-function dueBadge(card: Flashcard): { label: string; pill: string; title: string } {
-  const dayMs = 24 * 60 * 60 * 1000;
-  const now = Date.now();
-  const neutral = "border-ink-900/10 bg-paper-50/70 text-ink-500";
-  if (!card.due) {
-    return {
-      label: "待首次复习",
-      pill: neutral,
-      title: "还没有复习记录，翻面评分后由 FSRS 安排下次到期时间",
-    };
-  }
-  const dueMs = new Date(card.due).getTime();
-  if (Number.isNaN(dueMs)) {
-    return { label: "待首次复习", pill: neutral, title: "到期时间无法解析，按今天到期处理" };
-  }
-  const dueText = new Date(dueMs).toLocaleString("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  if (dueMs <= now) {
-    const overdueDays = Math.floor((now - dueMs) / dayMs);
-    return {
-      label: overdueDays >= 1 ? `已逾期 ${overdueDays} 天` : "今天到期",
-      pill: "border-vermilion-500/30 bg-vermilion-500/[0.1] text-vermilion-600",
-      title: `到期时间 ${dueText}`,
-    };
-  }
-  const days = Math.ceil((dueMs - now) / dayMs);
-  return {
-    label: `${days} 天后到期`,
-    pill:
-      days <= 3
-        ? "border-amber-500/30 bg-amber-400/[0.16] text-amber-600"
-        : neutral,
-    title: `到期时间 ${dueText}`,
-  };
-}
-
-const FSRS_W = [
-  0.4, 0.6, 2.4, 5.8, 4.93, 0.94, 0.86, 0.01, 1.49, 0.14, 0.94, 2.18, 0.05, 0.34, 1.26, 0.29,
-  2.61,
-];
-const FSRS_FACTOR = 19.0 / 81.0;
-const FSRS_DECAY = -0.5;
-const FSRS_REQUEST_RETENTION = 0.9;
-const FSRS_MAX_INTERVAL = 36500.0;
-
-function fsrsNextInterval(stability: number): number {
-  const interval =
-    (Math.max(0.1, stability) / FSRS_FACTOR) *
-    (Math.pow(FSRS_REQUEST_RETENTION, 1.0 / FSRS_DECAY) - 1.0);
-  return Math.min(FSRS_MAX_INTERVAL, Math.max(1, Math.round(interval)));
-}
-
-function previewFsrsInterval(card: Flashcard, rating: 1 | 2 | 3 | 4): string {
-  if (rating === 1) return "10 分钟";
-  let days = 1;
-  if (card.reps === 0 || card.state === 0 || card.stability <= 0) {
-    const s0 = Math.max(0.1, FSRS_W[rating - 1]);
-    days = fsrsNextInterval(s0);
-  } else {
-    const s = Math.max(0.1, card.stability);
-    const d = Math.min(10, Math.max(1, card.difficulty));
-    const lastTs = card.lastReview ? new Date(card.lastReview).getTime() : NaN;
-    const elapsedDays = Number.isNaN(lastTs)
-      ? 0
-      : Math.max(0, (Date.now() - lastTs) / 86_400_000);
-    const retrievability = Math.pow(1.0 + (FSRS_FACTOR * elapsedDays) / s, FSRS_DECAY);
-    const dInit3 = Math.min(10, Math.max(1, FSRS_W[4]));
-    const dPrime = d - FSRS_W[6] * (rating - 3);
-    const nextD = Math.min(10, Math.max(1, FSRS_W[7] * dInit3 + (1 - FSRS_W[7]) * dPrime));
-    const hardPenalty = rating === 2 ? FSRS_W[15] : 1.0;
-    const easyBonus = rating === 4 ? FSRS_W[16] : 1.0;
-    const nextS = Math.max(
-      0.1,
-      s *
-        (1.0 +
-          Math.exp(FSRS_W[8]) *
-            (11.0 - nextD) *
-            Math.pow(s, -FSRS_W[9]) *
-            (Math.exp((1.0 - retrievability) * FSRS_W[10]) - 1.0) *
-            hardPenalty *
-            easyBonus),
-    );
-    days = fsrsNextInterval(nextS);
-  }
-  if (days < 30) return `${days} 天`;
-  if (days < 365) return `${Math.round(days / 30)} 个月`;
-  return `${(days / 365).toFixed(1)} 年`;
-}
+import {
+  CardSkeleton,
+  RATINGS,
+  dueBadge,
+  isDue,
+  previewFsrsInterval,
+  previewText,
+} from "./flashcards/flashcardHelpers";
 
 export function FlashcardPanel({
   courses,
@@ -339,21 +187,27 @@ export function FlashcardPanel({
   const [editBack, setEditBack] = useState("");
   const [editSaving, setEditSaving] = useState(false);
 
-  // v1.2 单词本：双轨模式 + 开源词表导入（预览 → 去重 → 批量写库）+ 列表搜索
-  const [trackState, setTrackState] = useState<FlashcardTrack>(() =>
-    forceVocabTrack ? "vocab" : readTrack(),
-  );
-  const track: FlashcardTrack = forceVocabTrack ? "vocab" : trackState;
+  // v1.2 单词本：课程工作区固定为学科闪卡轨道；独立单词本由 forceVocabTrack 强制。
+  // 不再读取旧 localStorage「noteforge:flashcard-track」残留值。
+  const track: FlashcardTrack = forceVocabTrack ? "vocab" : "cards";
+  const isVocabTrack = track === "vocab";
   const [vocabQuery, setVocabQuery] = useState("");
+  const [vocabBookTag, setVocabBookTag] = useState("");
+  const [vocabBookFilter, setVocabBookFilter] = useState("");
+  const [vocabVisibleCount, setVocabVisibleCount] = useState(VOCAB_PAGE_SIZE);
   const [importOpen, setImportOpen] = useState(false);
-  const [importMode, setImportMode] = useState<"file" | "paste" | "article">("file");
+  const [importMode, setImportMode] = useState<"file" | "paste" | "article" | "url">("file");
   const [importBusy, setImportBusy] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [importFileName, setImportFileName] = useState("");
   const [importPreview, setImportPreview] = useState<VocabPreview | null>(null);
-  const [showAllImportRows, setShowAllImportRows] = useState(false);
+  const [importVisibleCount, setImportVisibleCount] = useState(IMPORT_PREVIEW_SAMPLE);
+  const [importBookTag, setImportBookTag] = useState("");
   const [pasteText, setPasteText] = useState("");
+  // v2.0 Batch 3：开源词表 URL 直链导入（仅 http/https，复用后端安全抓取）
+  const [importUrl, setImportUrl] = useState("");
   const [articleText, setArticleText] = useState("");
   const [articleTag, setArticleTag] = useState("文章生词");
   const [articleResult, setArticleResult] = useState<ArticleVocabExtraction | null>(null);
@@ -367,36 +221,16 @@ export function FlashcardPanel({
     setVocabGoal(saveVocabDailyGoal(vocabGoal + delta));
   };
 
-  const applyTrack = (next: FlashcardTrack) => {
-    setTrackState(next);
-    saveTrack(next);
-  };
-
-  const switchTrack = (next: FlashcardTrack) => {
-    if (forceVocabTrack || next === track) return;
-    // 两条轨道各有一套列表 / 队列，切换时先退出沉浸复习，避免队列里的卡片不在新轨道。
-    setStudyMode(false);
-    setImportOpen(false);
-    setImportPreview(null);
-    setImportNotice(null);
-    setImportError(null);
-    setVocabQuery("");
-    applyTrack(next);
-    // 单词本默认看全部单词：否则「仅看到期」会让刚导入的新词看起来像没导进去。
-    if (next === "vocab" && dueOnly) onToggleDueOnly(false);
-  };
-
-  // 冷启动恢复上次的「单词本」轨道时也套用同一规则（只在首次挂载时执行一次，
-  // 之后用户手动开「仅看到期」不会被强行关掉）。否则当天已背完的单词都被排到未来，
-  // 列表只拉到 0 张到期卡，空态会误报「单词本还是空的」。
+  // 冷启动进入独立单词本时默认看全部单词：否则「仅看到期」会让刚导入的新词看起来像没导进去
+  // （只在首次挂载时执行一次，之后用户手动开「仅看到期」不会被强行关掉）。
   const restoredTrackRef = useRef(false);
   useEffect(() => {
     if (restoredTrackRef.current) return;
     restoredTrackRef.current = true;
-    if (track === "vocab" && dueOnly) onToggleDueOnly(false);
-  }, [track, dueOnly, onToggleDueOnly]);
+    if (isVocabTrack && dueOnly) onToggleDueOnly(false);
+  }, [isVocabTrack, dueOnly, onToggleDueOnly]);
 
-  const studyStorageKey = `noteforge:study:${track === "vocab" ? "vocab" : selectedCourseId ?? "all"}`;
+  const studyStorageKey = `noteforge:study:${isVocabTrack ? "vocab" : selectedCourseId ?? "all"}`;
   const [studyMode, setStudyMode] = useState(false);
   const [studyQueueIds, setStudyQueueIds] = useState<string[]>([]);
   const [studyIndex, setStudyIndex] = useState(0);
@@ -423,19 +257,26 @@ export function FlashcardPanel({
     handledFocusNonceRef.current = req.nonce;
     setStudyMode(false);
     const target = lookup.find((card) => card.id === req.cardId);
-    if (target) applyTrack(hasVocabTag(target.tags) ? "vocab" : "cards");
-    setHighlightCardId(req.cardId);
-    const scrollTimer = window.setTimeout(() => {
-      document
-        .querySelector(`[data-card-id="${req.cardId}"]`)
-        ?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 100);
-    const clearTimer = window.setTimeout(() => setHighlightCardId(null), 3200);
-    return () => {
-      window.clearTimeout(scrollTimer);
-      window.clearTimeout(clearTimer);
-    };
-  }, [focusCardRequest, flashcards, allCards, dueOnly, onToggleDueOnly]);
+    // 轨道已去耦合：课程工作区只展示学科闪卡，独立单词本只展示单词卡，不再互相切换。
+    const visibleInTrack = target
+      ? isVocabTrack
+        ? hasVocabTag(target.tags)
+        : !hasVocabTag(target.tags)
+      : false;
+    if (visibleInTrack) {
+      setHighlightCardId(req.cardId);
+      const scrollTimer = window.setTimeout(() => {
+        document
+          .querySelector(`[data-card-id="${req.cardId}"]`)
+          ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 100);
+      const clearTimer = window.setTimeout(() => setHighlightCardId(null), 3200);
+      return () => {
+        window.clearTimeout(scrollTimer);
+        window.clearTimeout(clearTimer);
+      };
+    }
+  }, [focusCardRequest, flashcards, allCards, dueOnly, isVocabTrack, onToggleDueOnly]);
 
   // Restore persisted study session when entering or switching course scope.
   useEffect(() => {
@@ -514,16 +355,61 @@ export function FlashcardPanel({
     }
     return map;
   }, [vocabAll]);
+  // 已有词书 / 标签（排除「单词 / 生词 / vocab」等单词本标记本身），按词数降序给筛选与快捷标签用。
+  const vocabBookOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const card of vocabAll) {
+      for (const rawTag of card.tags ?? []) {
+        const tag = rawTag.trim();
+        if (!tag || isVocabTag(tag)) continue;
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag, count]) => ({ tag, count }));
+  }, [vocabAll]);
+  const vocabBookTags = useMemo(
+    () => vocabBookOptions.map((item) => item.tag),
+    [vocabBookOptions],
+  );
   // 两条轨道互不掺杂：学科闪卡不再出现单词卡，单词本也只认带单词标记的卡片。
   const deckCards = useMemo(
     () => flashcards.filter((card) => !hasVocabTag(card.tags)),
     [flashcards],
   );
-  const cards = track === "vocab" ? vocabCards : deckCards;
-  const visibleCards = useMemo(
-    () => (track === "vocab" && vocabQuery.trim() ? filterVocabCards(cards, vocabQuery) : cards),
-    [track, vocabQuery, cards],
+  const cards = isVocabTrack ? vocabCards : deckCards;
+  // 顶部搜索框与词书筛选始终对全量词库生效，分页只影响下方实际渲染的 DOM 数量。
+  const vocabMatchedByBook = useMemo(
+    () =>
+      isVocabTrack && vocabBookFilter
+        ? cards.filter((card) =>
+            (card.tags ?? []).some((tag) => tag.trim() === vocabBookFilter),
+          )
+        : cards,
+    [isVocabTrack, vocabBookFilter, cards],
   );
+  const visibleCards = useMemo(
+    () =>
+      isVocabTrack && vocabQuery.trim()
+        ? filterVocabCards(vocabMatchedByBook, vocabQuery)
+        : vocabMatchedByBook,
+    [isVocabTrack, vocabQuery, vocabMatchedByBook],
+  );
+  const renderedCards = useMemo(
+    () => (isVocabTrack ? visibleCards.slice(0, vocabVisibleCount) : visibleCards),
+    [isVocabTrack, visibleCards, vocabVisibleCount],
+  );
+  // 搜索 / 词书筛选变化时回到第一页，避免在旧页码上出现大片空白。
+  useEffect(() => {
+    setVocabVisibleCount(VOCAB_PAGE_SIZE);
+  }, [isVocabTrack, vocabQuery, vocabBookFilter]);
+  // 当前选中的词书被删空时回退到「全部词书」。
+  useEffect(() => {
+    if (vocabBookFilter && !vocabBookTags.includes(vocabBookFilter)) {
+      setVocabBookFilter("");
+    }
+  }, [vocabBookFilter, vocabBookTags]);
   const jumpToDocWikilink = (target: string) => {
     const docLink = parseDocWikilink(target);
     if (docLink && onOpenDocPage) {
@@ -543,7 +429,7 @@ export function FlashcardPanel({
   // truly empty scope apart from "has cards, none due today".
   // 学科闪卡的口径要减掉单词卡；「仅看到期」时不要减，否则会把「今天没有到期卡片」误报成空词库。
   const totalInScope =
-    track === "vocab"
+    isVocabTrack
       ? vocabAll.length
       : Math.max(
           // 学科闪卡口径：全部卡片减去单词卡；「仅看到期」时只按到期列表算。
@@ -552,7 +438,6 @@ export function FlashcardPanel({
             (dueOnly ? 0 : flashcards.filter((card) => hasVocabTag(card.tags)).length),
         );
   const scopeIsEmpty = totalInScope === 0;
-  const isVocabTrack = track === "vocab";
 
   const courseName = (id: string) =>
     courses.find((course) => course.id === id)?.name ?? "未知课程";
@@ -624,14 +509,22 @@ export function FlashcardPanel({
         courseId: targetCourseId,
         frontMd: frontMd.trim(),
         backMd: backMd.trim(),
-        sourceType,
-        // 单词本里手动新建的卡片自动带上「单词」标签，才会出现在单词本轨道。
-        tags: isVocabTrack ? [VOCAB_TAG] : undefined,
+        // 单词本隐藏「来源类型」技术字段：静默按手动记录。
+        sourceType: isVocabTrack ? "manual" : sourceType,
+        // 单词本里手动新建的卡片自动带上「单词」标签，再附加可选的词书 / 标签。
+        tags: isVocabTrack
+          ? Array.from(
+              new Set(
+                [VOCAB_TAG, vocabBookTag.trim()].filter(Boolean),
+              ),
+            )
+          : undefined,
       });
       if (ok) {
         setFrontMd("");
         setBackMd("");
         setSourceType("manual");
+        setVocabBookTag("");
         setFormOpen(false);
       } else {
         setFormError("创建失败，请稍后重试");
@@ -653,7 +546,7 @@ export function FlashcardPanel({
     setImportNotice(null);
     setImportError(null);
     setImportFileName("");
-    setShowAllImportRows(false);
+    setImportVisibleCount(IMPORT_PREVIEW_SAMPLE);
     setArticleResult(null);
     setSelectedArticleWords(new Set());
   };
@@ -662,7 +555,7 @@ export function FlashcardPanel({
     if (importBusy) return;
     setImportError(null);
     setImportNotice(null);
-    setShowAllImportRows(false);
+    setImportVisibleCount(IMPORT_PREVIEW_SAMPLE);
     const preview = buildPastedVocabPreview(pasteText, existingVocabKeys);
     if (preview.total === 0) {
       setImportPreview(null);
@@ -732,18 +625,23 @@ export function FlashcardPanel({
       );
       let created = 0;
       let failed = 0;
+      setImportProgress({ done: 0, total: inputs.length });
       if (onCreateFlashcards) {
-        const result = await onCreateFlashcards(inputs);
+        const result = await onCreateFlashcards(inputs, (done, total) =>
+          setImportProgress({ done, total }),
+        );
         created = result.created;
         failed = result.failed;
       } else {
-        for (const input of inputs) {
+        for (let index = 0; index < inputs.length; index += 1) {
+          const input = inputs[index];
           try {
             if (await onCreateFlashcard(input)) created += 1;
             else failed += 1;
           } catch {
             failed += 1;
           }
+          setImportProgress({ done: index + 1, total: inputs.length });
         }
       }
       setArticleResult(null);
@@ -761,6 +659,7 @@ export function FlashcardPanel({
       setImportError(`导入失败：${errorMessage(error)}`);
     } finally {
       setImportBusy(false);
+      setImportProgress(null);
     }
   };
 
@@ -770,11 +669,11 @@ export function FlashcardPanel({
     setImportPreview(null);
     setImportNotice(null);
     setImportError(null);
-    setShowAllImportRows(false);
+    setImportVisibleCount(IMPORT_PREVIEW_SAMPLE);
     setImportFileName(file.name);
     try {
       if (file.size > 8 * 1024 * 1024) {
-        setImportError("词表超过 8 MB，建议拆成多个不超过 500 词的文件再导入");
+        setImportError(`词表超过 8 MB，建议拆分成多个文件再导入（单次最多 ${VOCAB_IMPORT_LIMIT} 词）`);
         return;
       }
       const content = await file.text();
@@ -799,6 +698,62 @@ export function FlashcardPanel({
     }
   };
 
+  // v2.0 Batch 3：开源词表 URL 直链导入 → 安全抓取 → 既有预览去重与批量建卡
+  const handleVocabUrlFetch = async () => {
+    if (importBusy) return;
+    setImportError(null);
+    setImportNotice(null);
+    setImportPreview(null);
+    setImportVisibleCount(IMPORT_PREVIEW_SAMPLE);
+    const raw = importUrl.trim();
+    if (!/^https?:\/\//i.test(raw)) {
+      setImportError("请输入 http:// 或 https:// 开头的开源词表直链");
+      return;
+    }
+    let normalizedUrl = "";
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("unsupported protocol");
+      }
+      normalizedUrl = parsed.toString();
+    } catch {
+      setImportError("请输入有效的 http / https 词表直链");
+      return;
+    }
+    setImportBusy(true);
+    setImportFileName("");
+    try {
+      const content = await api.fetchTimetableUrl(normalizedUrl);
+      if (!content || !content.trim()) {
+        setImportError("直链返回内容为空，请确认地址指向可公开访问的词表文件");
+        return;
+      }
+      let fileName = "url-vocab";
+      try {
+        const rawName = normalizedUrl.split("/").pop()?.split("?")[0] ?? "";
+        fileName = rawName ? decodeURIComponent(rawName) : fileName;
+      } catch {
+        fileName = "url-vocab";
+      }
+      setImportFileName(fileName);
+      const preview = buildVocabPreview({
+        content,
+        fileName,
+        existingWords: existingVocabKeys,
+      });
+      if (preview.total === 0) {
+        setImportError("没有解析出可用单词，请确认直链是 JSON / CSV / TSV / Anki 文本词表");
+        return;
+      }
+      setImportPreview(preview);
+    } catch (error) {
+      setImportError(`拉取词表失败：${errorMessage(error)}`);
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const handleConfirmVocabImport = async () => {
     if (!importPreview || importBusy) return;
     const accepted = importPreview.accepted;
@@ -816,22 +771,29 @@ export function FlashcardPanel({
         setImportError(`无法创建或找到独立课程「${VOCAB_COURSE_NAME}」，请稍后重试`);
         return;
       }
-      const inputs: CreateFlashcardInput[] = accepted.map((entry) => vocabDraft(entry, targetCourseId));
+      const inputs: CreateFlashcardInput[] = accepted.map((entry) =>
+        vocabDraft(entry, targetCourseId, importBookTag),
+      );
       let created = 0;
       let failed = 0;
+      setImportProgress({ done: 0, total: inputs.length });
       if (onCreateFlashcards) {
-        const result = await onCreateFlashcards(inputs);
+        const result = await onCreateFlashcards(inputs, (done, total) =>
+          setImportProgress({ done, total }),
+        );
         created = result.created;
         failed = result.failed;
       } else {
         // 没有批量入口时退回逐条调用既有创建 API。
-        for (const input of inputs) {
+        for (let index = 0; index < inputs.length; index += 1) {
+          const input = inputs[index];
           try {
             if (await onCreateFlashcard(input)) created += 1;
             else failed += 1;
           } catch {
             failed += 1;
           }
+          setImportProgress({ done: index + 1, total: inputs.length });
         }
       }
       const skippedText = [
@@ -843,6 +805,7 @@ export function FlashcardPanel({
       setImportPreview(null);
       setImportOpen(false);
       setImportFileName("");
+      setImportBookTag("");
       setImportNotice({
         ok: failed === 0,
         text:
@@ -854,6 +817,7 @@ export function FlashcardPanel({
       setImportError(`导入失败：${errorMessage(error)}`);
     } finally {
       setImportBusy(false);
+      setImportProgress(null);
     }
   };
 
@@ -955,7 +919,6 @@ export function FlashcardPanel({
     if (courses.length === 0) return;
     handledCreateRequestRef.current = createRequest;
     setStudyMode(false);
-    applyTrack("cards");
     setFormOpen(true);
     onSubmitCreateRequestHandled?.();
     const timer = window.setTimeout(() => {
@@ -1151,6 +1114,7 @@ export function FlashcardPanel({
           )}
           <button
             type="button"
+            data-testid="flashcard-form-toggle"
             onClick={() => setFormOpen((open) => !open)}
             disabled={!isVocabTrack && courses.length === 0}
             title={!isVocabTrack && courses.length === 0 ? "请先创建课程" : undefined}
@@ -1182,58 +1146,96 @@ export function FlashcardPanel({
               <strong className="ml-1">{courseName(courseId)}</strong>
             </p>
           )}
-          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_11rem]">
+          <div
+            className={
+              isVocabTrack || selectedCourseId
+                ? "grid gap-3"
+                : "grid gap-3 sm:grid-cols-[minmax(0,1fr)_11rem]"
+            }
+          >
             {isVocabTrack ? (
               <div className="block">
-                <span className="mb-1.5 block text-xs font-semibold text-ink-500">归属课程</span>
-                <div
-                  className="field flex items-center justify-between gap-2"
-                  title="单词表是独立课程，不再挂到线性代数等学科课程下"
-                >
-                  <span className="truncate font-medium text-ink-800">{VOCAB_COURSE_NAME}</span>
-                  <span className="chip shrink-0 border-ink-900/10 bg-ink-900/[0.04] text-ink-400">
-                    独立课程
+                <label className="block">
+                  <span className="mb-1.5 block text-xs font-semibold text-ink-500">
+                    所属词书 / 标签（可选）
                   </span>
-                </div>
+                  <input
+                    type="text"
+                    data-testid="vocab-book-input"
+                    value={vocabBookTag}
+                    onChange={(event) => setVocabBookTag(event.target.value)}
+                    placeholder="可选，如：考研核心、CET-6"
+                    maxLength={32}
+                    className="field"
+                  />
+                </label>
+                {vocabBookTags.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span className="text-meta text-ink-400">已有词书</span>
+                    {vocabBookTags.slice(0, 12).map((tag) => {
+                      const active = vocabBookTag.trim() === tag;
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          data-testid={`vocab-book-chip-${tag}`}
+                          aria-pressed={active}
+                          onClick={() => setVocabBookTag(active ? "" : tag)}
+                          className={`rounded-full border px-2 py-0.5 text-meta font-medium transition ${
+                            active
+                              ? "border-ocean-500/40 bg-ocean-500/15 text-ocean-700"
+                              : "border-ink-900/10 bg-paper-50 text-ink-500 hover:border-ocean-500/30 hover:text-ocean-700"
+                          }`}
+                        >
+                          #{tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             ) : (
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-semibold text-ink-500">归属课程</span>
-                <span className="relative block">
-                  <select
-                    value={courseId}
-                    onChange={(event) => setCourseId(event.target.value)}
-                    className="field appearance-none pr-9"
-                  >
-                    {courses.map((course) => (
-                      <option key={course.id} value={course.id}>
-                        {course.name}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDownIcon className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
-                </span>
-              </label>
+              <>
+                {!selectedCourseId && (
+                  <label className="block">
+                    <span className="mb-1.5 block text-xs font-semibold text-ink-500">归属课程</span>
+                    <span className="relative block">
+                      <select
+                        value={courseId}
+                        onChange={(event) => setCourseId(event.target.value)}
+                        className="field appearance-none pr-9"
+                      >
+                        {courses.map((course) => (
+                          <option key={course.id} value={course.id}>
+                            {course.name}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDownIcon className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
+                    </span>
+                  </label>
+                )}
+                <label className="block">
+                  <span className="mb-1.5 block text-xs font-semibold text-ink-500">来源类型</span>
+                  <span className="relative block">
+                    <select
+                      value={sourceType}
+                      onChange={(event) =>
+                        setSourceType(event.target.value as FlashcardSourceType)
+                      }
+                      className="field appearance-none pr-9"
+                    >
+                      {(Object.keys(SOURCE_TYPE_META) as FlashcardSourceType[]).map((type) => (
+                        <option key={type} value={type}>
+                          {SOURCE_TYPE_META[type].label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDownIcon className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
+                  </span>
+                </label>
+              </>
             )}
-            <label className="block">
-              <span className="mb-1.5 block text-xs font-semibold text-ink-500">来源类型</span>
-              <span className="relative block">
-                <select
-                  value={sourceType}
-                  onChange={(event) =>
-                    setSourceType(event.target.value as FlashcardSourceType)
-                  }
-                  className="field appearance-none pr-9"
-                >
-                  {(Object.keys(SOURCE_TYPE_META) as FlashcardSourceType[]).map((type) => (
-                    <option key={type} value={type}>
-                      {SOURCE_TYPE_META[type].label}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDownIcon className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
-              </span>
-            </label>
           </div>
 
           <label className="mt-3 block">
@@ -1296,46 +1298,9 @@ export function FlashcardPanel({
         </form>
       )}
 
-      {/* v1.2：学科闪卡 / 单词本双轨切换；单词本轨道才出现词表导入入口 */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-        {!forceVocabTrack && (
-          <div
-            role="tablist"
-            aria-label="闪卡轨道"
-            data-testid="flashcard-track"
-            className="flex gap-0.5 rounded-xl bg-ink-900/[0.05] p-0.5"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={!isVocabTrack}
-              data-testid="flashcard-track-cards"
-              onClick={() => switchTrack("cards")}
-              className={
-                isVocabTrack
-                  ? "rounded-lg px-3 py-1.5 text-xs font-semibold text-ink-500 transition hover:text-ink-700"
-                  : "rounded-lg bg-paper-50 px-3 py-1.5 text-xs font-semibold text-ink-800 shadow-sm transition"
-              }
-            >
-              学科闪卡
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={isVocabTrack}
-              data-testid="flashcard-track-vocab"
-              onClick={() => switchTrack("vocab")}
-              className={
-                isVocabTrack
-                  ? "rounded-lg bg-paper-50 px-3 py-1.5 text-xs font-semibold text-ink-800 shadow-sm transition"
-                  : "rounded-lg px-3 py-1.5 text-xs font-semibold text-ink-500 transition hover:text-ink-700"
-              }
-            >
-              单词本{vocabCards.length > 0 ? ` · ${vocabCards.length}` : ""}
-            </button>
-          </div>
-        )}
-        {isVocabTrack && (
+      {/* 课程工作区不再有「学科闪卡 / 单词本」轨道切换；只有独立单词本模式才出现词表导入入口 */}
+      {isVocabTrack && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
             data-testid="vocab-import-open"
@@ -1348,32 +1313,32 @@ export function FlashcardPanel({
           >
             {importOpen ? "收起导入" : "导入词表 / 文章"}
           </button>
-        )}
-        <input
-          ref={importInputRef}
-          type="file"
-          accept=".json,.jsonl,.csv,.tsv,.txt,application/json,text/csv,text/plain"
-          className="hidden"
-          data-testid="vocab-import-input"
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            void handleVocabFilePicked(file);
-            event.target.value = "";
-          }}
-        />
-        <input
-          ref={articleFileInputRef}
-          type="file"
-          accept=".txt,.md,.markdown,text/plain,text/markdown"
-          className="hidden"
-          data-testid="vocab-article-file-input"
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            void handleArticleFilePicked(file);
-            event.target.value = "";
-          }}
-        />
-      </div>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,.jsonl,.csv,.tsv,.txt,application/json,text/csv,text/plain"
+            className="hidden"
+            data-testid="vocab-import-input"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              void handleVocabFilePicked(file);
+              event.target.value = "";
+            }}
+          />
+          <input
+            ref={articleFileInputRef}
+            type="file"
+            accept=".txt,.md,.markdown,text/plain,text/markdown"
+            className="hidden"
+            data-testid="vocab-article-file-input"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              void handleArticleFilePicked(file);
+              event.target.value = "";
+            }}
+          />
+        </div>
+      )}
 
       {isVocabTrack && importOpen && (
         <div className="mt-3 animate-fade-up rounded-2xl border border-ink-900/10 bg-paper-50/65 p-3.5 sm:p-4">
@@ -1389,6 +1354,7 @@ export function FlashcardPanel({
                   { id: "file", label: "词表文件" },
                   { id: "paste", label: "粘贴单词" },
                   { id: "article", label: "文章提词" },
+                  { id: "url", label: "URL 直链" },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1444,8 +1410,82 @@ export function FlashcardPanel({
               ? "支持 JSON / CSV / TSV / Anki 文本；本应用不内置任何版权词库，请使用自己提供的开源词表。"
               : importMode === "paste"
                 ? "直接粘贴单词清单：每行一个词，或写「word - 释义」「word /音标/ 释义」、CSV / JSON；裸单词会自动标「待补充释义」，后续可交给 Harness 补全并生成近义词对比。"
-                : "粘贴任意英文文章或上传 .txt/.md，自动抓取生词并保留原文语境例句，勾选后一键入词卡。"}
+                : importMode === "url"
+                  ? "从开源词表直链（仅 http/https）拉取并在本地解析：支持 JSON / CSV / TSV / Anki 文本；预览去重后一键批量建卡，本应用不内置任何版权词库。"
+                  : "粘贴任意英文文章或上传 .txt/.md，自动抓取生词并保留原文语境例句，勾选后一键入词卡。"}
           </p>
+
+          {importMode !== "article" && (
+            <div className="mt-2.5 rounded-xl border border-ink-900/10 bg-paper-50/70 px-3 py-2">
+              <label className="flex flex-wrap items-center gap-2 text-meta text-ink-500">
+                <span className="shrink-0 font-semibold text-ink-600">词书 / 标签</span>
+                <input
+                  type="text"
+                  data-testid="vocab-import-book-tag"
+                  value={importBookTag}
+                  onChange={(event) => setImportBookTag(event.target.value)}
+                  placeholder="可选，如：考研核心、CET-6（本批全部单词自动打上）"
+                  maxLength={32}
+                  className="min-h-[30px] min-w-0 flex-1 rounded-lg border border-ink-900/15 bg-paper-50 px-2 text-meta text-ink-800"
+                />
+              </label>
+              {vocabBookTags.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <span className="text-meta text-ink-400">已有词书</span>
+                  {vocabBookTags.slice(0, 8).map((tag) => {
+                    const active = importBookTag.trim() === tag;
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        data-testid={`vocab-import-book-chip-${tag}`}
+                        aria-pressed={active}
+                        onClick={() => setImportBookTag(active ? "" : tag)}
+                        className={`rounded-full border px-2 py-0.5 text-meta font-medium transition ${
+                          active
+                            ? "border-ocean-500/40 bg-ocean-500/15 text-ocean-700"
+                            : "border-ink-900/10 bg-paper-50 text-ink-500 hover:border-ocean-500/30 hover:text-ocean-700"
+                        }`}
+                      >
+                        #{tag}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {importMode === "url" && (
+            <div className="mt-2.5 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="url"
+                  data-testid="vocab-url-input"
+                  value={importUrl}
+                  onChange={(event) => {
+                    setImportUrl(event.target.value);
+                    if (importError) setImportError(null);
+                  }}
+                  placeholder="https://example.com/open-words.csv"
+                  aria-label="开源词表直链 URL"
+                  className="field min-w-[220px] flex-1 !py-2 text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="vocab-url-fetch"
+                  disabled={importBusy || !importUrl.trim()}
+                  onClick={() => void handleVocabUrlFetch()}
+                  className="btn-secondary !px-3 !py-2 text-xs"
+                >
+                  {importBusy ? "拉取解析中…" : "拉取词表"}
+                </button>
+              </div>
+              <p className="text-meta leading-relaxed text-ink-400">
+                格式指引：JSON 支持字符串数组或对象数组；CSV / TSV 每行一条（word, phonetic, meaning 或 word, meaning，也兼容 ECDICT 表头）；也支持 Anki 导出文本。仅支持 http/https 直链，请确保你有权使用该词表。
+              </p>
+            </div>
+          )}
 
           {importMode === "paste" && (
             <div className="mt-2.5 space-y-2">
@@ -1599,9 +1639,14 @@ export function FlashcardPanel({
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-900/10 bg-paper-50/70 px-3 py-2 text-meta text-ink-500">
             <span className="flex flex-wrap items-center gap-1.5">
-              归属课程：
-              <strong className="text-ink-800">{VOCAB_COURSE_NAME}</strong>
-              <span className="chip border-ink-900/10 bg-ink-900/[0.04] text-ink-400">独立课程</span>
+              {importBookTag.trim() ? (
+                <>
+                  本批词书标签：
+                  <strong className="text-ink-800">#{importBookTag.trim()}</strong>
+                </>
+              ) : (
+                "词表导入 · 可选词书标签方便之后按词书筛选"
+              )}
             </span>
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1 leading-relaxed text-ink-400">
               <span>单次上限 {VOCAB_IMPORT_LIMIT} 词</span>
@@ -1616,6 +1661,17 @@ export function FlashcardPanel({
           {importError && (
             <p className="mt-2 rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-meta font-medium text-vermilion-600">
               {importError}
+            </p>
+          )}
+
+          {importBusy && importProgress && (
+            <p
+              data-testid="vocab-import-progress"
+              className="mt-2 flex items-center gap-1.5 text-meta font-medium text-ocean-700"
+            >
+              <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+              正在导入 {importProgress.done} / {importProgress.total}{" "}
+              {importMode === "article" ? "个生词" : "词"}…
             </p>
           )}
 
@@ -1678,8 +1734,7 @@ export function FlashcardPanel({
               )}
 
               <ul className="mt-2 max-h-56 space-y-1 overflow-y-auto pr-1">
-                {(showAllImportRows ? importPreview.rows : importPreview.rows.slice(0, 8)).map(
-                  (row, index) => {
+                {importPreview.rows.slice(0, importVisibleCount).map((row, index) => {
                     const meta = VOCAB_STATUS_META[row.status] ?? VOCAB_STATUS_META.new;
                     return (
                       <li
@@ -1703,20 +1758,41 @@ export function FlashcardPanel({
                         </span>
                       </li>
                     );
-                  },
-                )}
+                  })}
               </ul>
 
-              {importPreview.rows.length > 8 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllImportRows((value) => !value)}
-                  className="mt-1.5 text-meta font-semibold text-ocean-700 hover:underline"
-                >
-                  {showAllImportRows
-                    ? "收起明细"
-                    : `展开全部 ${importPreview.rows.length} 条明细`}
-                </button>
+              {importPreview.rows.length > IMPORT_PREVIEW_SAMPLE && (
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-meta text-ink-400">
+                    已展示 {Math.min(importVisibleCount, importPreview.rows.length)} /{" "}
+                    {importPreview.rows.length} 条样本
+                    {importPreview.rows.length > IMPORT_PREVIEW_MAX
+                      ? `（最多展示前 ${IMPORT_PREVIEW_MAX} 条，导入仍按全部 ${importPreview.rows.length} 条执行）`
+                      : ""}
+                  </span>
+                  {importVisibleCount < Math.min(importPreview.rows.length, IMPORT_PREVIEW_MAX) && (
+                    <button
+                      type="button"
+                      data-testid="vocab-import-more"
+                      onClick={() =>
+                        setImportVisibleCount((count) =>
+                          Math.min(
+                            Math.min(importPreview.rows.length, IMPORT_PREVIEW_MAX),
+                            count + IMPORT_PREVIEW_STEP,
+                          ),
+                        )
+                      }
+                      className="text-meta font-semibold text-ocean-700 hover:underline"
+                    >
+                      显示更多（+
+                      {Math.min(
+                        IMPORT_PREVIEW_STEP,
+                        Math.min(importPreview.rows.length, IMPORT_PREVIEW_MAX) - importVisibleCount,
+                      )}
+                      ）
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -2097,7 +2173,7 @@ export function FlashcardPanel({
                   ? isVocabTrack
                     ? `导入自己准备的开源词表（JSON / CSV / Anki 文本），或手动新建第一个单词。单词表是独立课程「${VOCAB_COURSE_NAME}」，不会混进线性代数等学科课程。`
                     : vocabAll.length > 0
-                      ? `学科闪卡还是空的；已有 ${vocabAll.length} 个单词在独立课程「${VOCAB_COURSE_NAME}」里，切到上方「单词本」标签就能背词。`
+                      ? `学科闪卡还是空的；已有 ${vocabAll.length} 个单词在独立「${VOCAB_COURSE_NAME}」里，从首页「开始背单词」进入即可背词。`
                       : formOpen
                         ? "在上方表单里填好正面（问题）和背面（答案），保存后第一张闪卡就会出现在这里。"
                         : "正面写问题、背面写答案，保存后翻面自测，系统会按记忆曲线安排复习。"
@@ -2164,31 +2240,53 @@ export function FlashcardPanel({
                     </button>
                   )}
                 </div>
-                {vocabQuery.trim() && (
+                {vocabBookOptions.length > 0 && (
+                  <select
+                    data-testid="vocab-book-filter"
+                    aria-label="按词书筛选"
+                    value={vocabBookFilter}
+                    onChange={(event) => setVocabBookFilter(event.target.value)}
+                    className="field !w-auto max-w-[11rem] !py-2 text-xs"
+                  >
+                    <option value="">全部词书（{cards.length}）</option>
+                    {vocabBookOptions.map(({ tag, count }) => (
+                      <option key={tag} value={tag}>
+                        {tag}（{count}）
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {(vocabQuery.trim() || vocabBookFilter) && (
                   <span
                     className="text-meta text-ink-500"
                     data-testid="vocab-search-count"
                   >
-                    命中 {visibleCards.length} / {cards.length} 词
+                    {vocabBookFilter ? `${vocabBookFilter} · ` : ""}命中 {visibleCards.length} /{" "}
+                    {cards.length} 词
                   </span>
                 )}
               </div>
             )}
-            {isVocabTrack && vocabQuery.trim() && visibleCards.length === 0 ? (
+            {isVocabTrack && (vocabQuery.trim() || vocabBookFilter) && visibleCards.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-ink-900/15 bg-paper-50/45 px-4 py-8 text-center">
                 <p className="text-body font-medium text-ink-600">
-                  没有匹配「{vocabQuery.trim()}」的单词
+                  {vocabBookFilter && !vocabQuery.trim()
+                    ? `词书「${vocabBookFilter}」下没有可显示的单词`
+                    : `没有匹配「${vocabQuery.trim()}」的单词`}
                 </p>
                 <button
                   type="button"
-                  onClick={() => setVocabQuery("")}
+                  onClick={() => {
+                    setVocabQuery("");
+                    setVocabBookFilter("");
+                  }}
                   className="btn-secondary mt-3 !px-3.5 !py-1.5 text-xs"
                 >
-                  清空搜索
+                  清空筛选
                 </button>
               </div>
             ) : null}
-            {visibleCards.map((card) => {
+            {renderedCards.map((card) => {
               const flipped = flippedIds.has(card.id);
               const reviewing = reviewingId === card.id;
               const confirming = confirmingId === card.id;
@@ -2456,6 +2554,21 @@ export function FlashcardPanel({
                 </article>
               );
             })}
+            {isVocabTrack && visibleCards.length > renderedCards.length && (
+              <div className="flex flex-col items-center gap-1 pt-1" data-testid="vocab-load-more-wrap">
+                <button
+                  type="button"
+                  data-testid="vocab-load-more"
+                  onClick={() => setVocabVisibleCount((count) => count + VOCAB_PAGE_SIZE)}
+                  className="btn-secondary !px-4 !py-2 text-xs"
+                >
+                  加载更多（剩余 {visibleCards.length - renderedCards.length} 词）
+                </button>
+                <span className="text-meta text-ink-400">
+                  已显示 {renderedCards.length} / {visibleCards.length} 词
+                </span>
+              </div>
+            )}
           </div>
         )}
       </div>

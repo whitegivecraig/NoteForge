@@ -6,7 +6,24 @@ import type {
   DocumentItem,
   Flashcard,
   Note,
+  OfflineDictStats,
 } from "../lib/api";
+import {
+  PDF_READING_MAX_PAGES,
+  extractPdfPagesForReading,
+  parsePageRange,
+} from "../lib/pdfReading";
+import {
+  appendCustomRssFeed,
+  formatRssFetchError,
+  loadRssFeeds,
+  mergeRssFeedItems,
+  parseRssOrAtomXml,
+  resetRssFeeds,
+  saveRssFeeds,
+  type RssArticleItem,
+  type RssFeedSource,
+} from "../lib/rssReader";
 import {
   isVocabCard,
   isVocabCourse,
@@ -35,7 +52,10 @@ import {
 } from "../lib/wordLookup";
 import { cleanTextForSpeech, speakText, stopSpeaking } from "../lib/tts";
 import { diffSpellingLetters } from "../lib/spellDiff";
-import { extractReadableMarkdownFromHtml } from "../lib/webClipper";
+import {
+  cleanMarkdownForIntensiveReading,
+  extractReadableMarkdownFromHtml,
+} from "../lib/webClipper";
 import { loadWebBookmarks, normalizeWebUrl } from "../lib/webHub";
 import {
   BookOpenIcon,
@@ -49,18 +69,21 @@ import {
 import { MarkdownBody } from "./NotePanel";
 import { SpeakButton } from "./SpeakButton";
 
-const ARTICLES_KEY = "noteforge:reading_articles:v1";
-const CURRENT_ARTICLE_KEY = "noteforge:reading_current:v1";
-const TRANSLATIONS_KEY = "noteforge:reading_translations:v1";
-
-interface SavedArticle {
-  id: string;
-  title: string;
-  content: string;
-  source: string;
-  createdAt: number;
-  updatedAt: number;
-}
+import {
+  ARTICLES_KEY,
+  CURRENT_ARTICLE_KEY,
+  SAMPLE_ARTICLE,
+  TRANSLATIONS_KEY,
+  copyTextToClipboard,
+  formatBytesCompact,
+  formatRssDate,
+  loadArticles,
+  loadTranslations,
+  titleFromText,
+  translationKey,
+  type AddArticleTab,
+  type SavedArticle,
+} from "./reading/articleStorage";
 
 interface ArticleReaderPanelProps {
   cards: Flashcard[];
@@ -71,114 +94,6 @@ interface ArticleReaderPanelProps {
   onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
-const SAMPLE_ARTICLE: SavedArticle = {
-  id: "sample-deliberate-practice",
-  title: "The Art of Deliberate Practice",
-  source: "内置示例",
-  createdAt: 0,
-  updatedAt: 0,
-  content: [
-    "Learning a language is not merely a matter of accumulating vocabulary. It requires deliberate practice, which means focusing on specific weaknesses instead of repeating what you already know.",
-    "When you encounter an unfamiliar word in context, resist the urge to memorize a single translation. Notice how the word behaves in the sentence, what tone it carries, and which other words naturally accompany it.",
-    "Curiosity is the engine of durable memory. A reader who pauses to ask why an author chose a particular expression will retain far more than one who rushes through the page.",
-    "Over time, these small moments of attention compound into genuine fluency. The goal is not to finish the article quickly, but to leave it with a few phrases that have become truly yours.",
-  ].join("\n\n"),
-};
-
-function loadArticles(): SavedArticle[] {
-  try {
-    const raw = localStorage.getItem(ARTICLES_KEY);
-    if (!raw) return [SAMPLE_ARTICLE];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [SAMPLE_ARTICLE];
-    const list = parsed
-      .filter((item): item is SavedArticle => {
-        if (!item || typeof item !== "object") return false;
-        const obj = item as Partial<SavedArticle>;
-        return (
-          typeof obj.id === "string" &&
-          typeof obj.title === "string" &&
-          typeof obj.content === "string" &&
-          obj.content.trim().length > 0
-        );
-      })
-      .map((item) => ({
-        id: item.id,
-        title: item.title.trim() || "未命名文章",
-        content: item.content,
-        source: typeof item.source === "string" ? item.source : "导入",
-        createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
-        updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now(),
-      }));
-    return list.length > 0 ? list : [SAMPLE_ARTICLE];
-  } catch {
-    return [SAMPLE_ARTICLE];
-  }
-}
-
-function loadTranslations(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(TRANSLATIONS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === "string" && value.trim()) out[key] = value;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function hashText(text: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(36);
-}
-
-function translationKey(articleId: string, paragraphIndex: number, text: string): string {
-  return `${articleId}:${paragraphIndex}:${hashText(text)}`;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // WebView 剪贴板权限缺失时回退 execCommand
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-function titleFromText(text: string, fallback: string): string {
-  const firstLine = text
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .find(Boolean);
-  if (!firstLine) return fallback;
-  const clean = firstLine.replace(/^#+\s*/, "").slice(0, 42);
-  return clean || fallback;
-}
 
 export function ArticleReaderPanel({
   cards,
@@ -198,13 +113,43 @@ export function ArticleReaderPanel({
       return SAMPLE_ARTICLE.id;
     }
   });
-  const [importOpen, setImportOpen] = useState(false);
+  // v2.0 Batch 3：统一「+ 添加文章」弹窗（粘贴 / PDF / 每日外刊 RSS / URL 剪藏 四 Tab）
+  const [addOpen, setAddOpen] = useState(false);
+  const [addTab, setAddTab] = useState<AddArticleTab>("paste");
   const [importTitle, setImportTitle] = useState("");
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerNotes, setPickerNotes] = useState<Note[]>([]);
   const [pickerLoading, setPickerLoading] = useState(false);
+  // v2.0 Batch 3：PDF 精读
+  const [pdfPickDocId, setPdfPickDocId] = useState<string | null>(null);
+  const [pdfLocalFile, setPdfLocalFile] = useState<{ name: string; bytes: Uint8Array } | null>(null);
+  const [pdfRange, setPdfRange] = useState("1-3");
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfProgress, setPdfProgress] = useState<{ done: number; total: number; page: number } | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+  const pdfFileInputRef = useRef<HTMLInputElement | null>(null);
+  // v2.0 Batch 3：每日外刊 RSS
+  const [rssFeeds, setRssFeeds] = useState<RssFeedSource[]>(() => loadRssFeeds());
+  const [rssArticles, setRssArticles] = useState<RssArticleItem[]>([]);
+  const [rssLoading, setRssLoading] = useState(false);
+  const [rssErrors, setRssErrors] = useState<string[]>([]);
+  const [rssMessage, setRssMessage] = useState<string | null>(null);
+  const [rssClipBusy, setRssClipBusy] = useState<string | null>(null);
+  const [rssCustomName, setRssCustomName] = useState("");
+  const [rssCustomUrl, setRssCustomUrl] = useState("");
+  const [rssSourceError, setRssSourceError] = useState<string | null>(null);
+  // v2.0 Batch 3：本地离线词典状态与管理弹窗
+  const [dictStats, setDictStats] = useState<OfflineDictStats | null>(null);
+  const [dictOpen, setDictOpen] = useState(false);
+  const [dictBusy, setDictBusy] = useState(false);
+  const [dictError, setDictError] = useState<string | null>(null);
+  const [dictNotice, setDictNotice] = useState<string | null>(null);
+  const [dictCsvText, setDictCsvText] = useState("");
+  const [dictPath, setDictPath] = useState("");
+  const dictFileInputRef = useRef<HTMLInputElement | null>(null);
   const [bilingual, setBilingual] = useState(false);
   const [translations, setTranslations] = useState<Record<string, string>>(() => loadTranslations());
   const [revealedTranslations, setRevealedTranslations] = useState<Set<string>>(() => new Set());
@@ -260,7 +205,6 @@ export function ArticleReaderPanel({
     return first?.id ?? "";
   });
 
-  const [clipOpen, setClipOpen] = useState(false);
   const [clipUrl, setClipUrl] = useState("");
   const [clipBusy, setClipBusy] = useState(false);
   const [clipError, setClipError] = useState<string | null>(null);
@@ -274,12 +218,45 @@ export function ArticleReaderPanel({
   const providers = useMemo<LookupProviders>(
     () => ({
       lookupOnline: (word) => api.lookupWordOnline(word),
+      lookupOfflineDict: (word) => api.lookupOfflineDictionary(word),
       listAiProviders: () => api.listAiProviders(),
       aiChat: (providerId, messages, temperature) =>
         api.aiChatCompletion(providerId, messages, temperature),
     }),
     [],
   );
+
+  const refreshDictStats = useCallback(async () => {
+    try {
+      const stats = await api.offlineDictionaryStats();
+      if (stats && typeof stats.count === "number") {
+        setDictStats({ count: stats.count, bytes: typeof stats.bytes === "number" ? stats.bytes : 0 });
+      } else {
+        setDictStats({ count: 0, bytes: 0 });
+      }
+    } catch {
+      setDictStats({ count: 0, bytes: 0 });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshDictStats();
+  }, [refreshDictStats]);
+
+  useEffect(() => {
+    saveRssFeeds(rssFeeds);
+  }, [rssFeeds]);
+
+  useEffect(() => {
+    if (!addOpen && !dictOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (dictOpen && !dictBusy) setDictOpen(false);
+      if (addOpen && !pdfBusy) setAddOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [addOpen, dictOpen, dictBusy, pdfBusy]);
 
   const article = useMemo(
     () => articles.find((item) => item.id === currentId) ?? articles[0] ?? SAMPLE_ARTICLE,
@@ -406,8 +383,32 @@ export function ArticleReaderPanel({
     };
   }, [selectedWord]);
 
+  const openAddModal = (tab: AddArticleTab) => {
+    setAddTab(tab);
+    setAddOpen(true);
+    setPickerOpen(false);
+    setSelectedWord(null);
+    setImportError(null);
+    setPdfError(null);
+    setPdfNotice(null);
+    setRssSourceError(null);
+    if (tab === "rss") void refreshDictStats();
+  };
+
+  const closeAddModal = () => {
+    if (pdfBusy) return;
+    setAddOpen(false);
+    setImportError(null);
+    setPdfError(null);
+  };
+
   const saveNewArticle = useCallback(
-    (title: string, content: string, source: string) => {
+    (
+      title: string,
+      content: string,
+      source: string,
+      extra?: { sourceDocId?: string; sourcePage?: number },
+    ) => {
       const trimmed = content.trim();
       if (!trimmed) {
         setImportError("请先粘贴英文文章内容，或导入 .txt / .md 文件");
@@ -421,10 +422,17 @@ export function ArticleReaderPanel({
         source,
         createdAt: now,
         updatedAt: now,
+        ...(extra?.sourceDocId?.trim()
+          ? { sourceDocId: extra.sourceDocId.trim() }
+          : {}),
+        ...(extra?.sourcePage && extra.sourcePage > 0
+          ? { sourcePage: Math.floor(extra.sourcePage) }
+          : {}),
       };
       setArticles((prev) => [item, ...prev]);
       setCurrentId(item.id);
-      setImportOpen(false);
+      setAddOpen(false);
+      setAddTab("paste");
       setImportTitle("");
       setImportText("");
       setImportError(null);
@@ -445,6 +453,7 @@ export function ArticleReaderPanel({
   };
 
   const openCoursePicker = async () => {
+    setAddOpen(false);
     setPickerOpen((open) => !open);
     if (pickerOpen) return;
     setPickerLoading(true);
@@ -574,7 +583,9 @@ export function ArticleReaderPanel({
           example: selectedWord.sentence.trim(),
           exampleTranslation: result?.notice?.replace(/^语境翻译：/, "") ?? "",
           roots: "",
-          source: null,
+          source: article.sourceDocId
+            ? { docId: article.sourceDocId, page: article.sourcePage ?? null }
+            : null,
         },
         [VOCAB_TAG, "英文精读"],
       );
@@ -874,7 +885,7 @@ export function ArticleReaderPanel({
       const extracted = extractReadableMarkdownFromHtml(html, normalized);
       setClipResult({ ...extracted, sourceUrl: normalized });
     } catch (err) {
-      setClipError(err instanceof Error ? err.message : String(err));
+      setClipError(formatRssFetchError(err, "clip"));
     } finally {
       setClipBusy(false);
     }
@@ -902,12 +913,307 @@ export function ArticleReaderPanel({
 
   const handleClipSendReading = () => {
     if (!clipResult) return;
-    saveNewArticle(clipResult.title, clipResult.markdown, `网页剪藏：${clipResult.sourceUrl}`);
-    setClipOpen(false);
+    const readingText = cleanMarkdownForIntensiveReading(clipResult.markdown) || clipResult.markdown;
+    saveNewArticle(clipResult.title, readingText, `网页剪藏：${clipResult.sourceUrl}`);
     setClipResult(null);
     setClipUrl("");
     setStudyMode("reading");
     setBilingual(false);
+  };
+
+  // v2.0 Batch 3：PDF 精读（课程书架 / 本地 PDF + 页码范围 + 文字层/扫描 OCR 自动识别）
+  const pdfDocs = useMemo(
+    () =>
+      documents.filter((doc) => {
+        const type = (doc.fileType || "").toLowerCase();
+        const path = (doc.filePath || "").toLowerCase();
+        return type.includes("pdf") || /\.pdf$/.test(path);
+      }),
+    [documents],
+  );
+
+  const handlePdfFilePicked = async (file: File | undefined | null) => {
+    if (!file || pdfBusy) return;
+    setPdfError(null);
+    setPdfNotice(null);
+    if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
+      setPdfError("请选择 .pdf 文件");
+      return;
+    }
+    if (file.size > 80 * 1024 * 1024) {
+      setPdfError("PDF 超过 80 MB，建议先拆分文档或只导入需要的页面");
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      setPdfLocalFile({ name: file.name.replace(/\.pdf$/i, ""), bytes });
+      setPdfPickDocId(null);
+    } catch (err) {
+      setPdfError(`读取 PDF 失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handlePdfExtract = async () => {
+    if (pdfBusy) return;
+    const selectedDoc = pdfPickDocId
+      ? pdfDocs.find((doc) => doc.id === pdfPickDocId) ?? null
+      : null;
+    if (!selectedDoc && !pdfLocalFile) {
+      setPdfError("请先选择课程书架里的 PDF，或从本地选择 .pdf 文件");
+      return;
+    }
+    const rangeInput = pdfRange.trim() || "1-3";
+    const pages = parsePageRange(rangeInput, 100000, PDF_READING_MAX_PAGES);
+    if (pages.length === 0) {
+      setPdfError("请输入有效页码范围，例如 1-3 或 1,3,5-7（单次最多 20 页）");
+      return;
+    }
+    setPdfBusy(true);
+    setPdfError(null);
+    setPdfNotice(null);
+    setPdfProgress(null);
+    try {
+      let bytes: Uint8Array;
+      if (selectedDoc) {
+        const raw = await api.readDocumentBytes(selectedDoc.id);
+        bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      } else {
+        bytes = pdfLocalFile!.bytes;
+      }
+      const result = await extractPdfPagesForReading({
+        docId: selectedDoc?.id ?? `local-pdf-${Date.now()}`,
+        bytes,
+        pages,
+        onProgress: (progress) =>
+          setPdfProgress({ done: progress.done, total: progress.total, page: progress.page }),
+      });
+      if (!result.text.trim() || result.totalExtractedPages === 0) {
+        setPdfError(
+          "这本 PDF 未能提取到文字（可能是纯图片扫描件且本机离线 OCR 不可用，或页码超出总页数）",
+        );
+        return;
+      }
+      const docTitle = selectedDoc
+        ? selectedDoc.title.replace(/\.pdf$/i, "")
+        : pdfLocalFile!.name;
+      const pagesLabel =
+        pages.length === 1 ? `${pages[0]}` : `${pages[0]}-${pages[pages.length - 1]}`;
+      const ocrNote =
+        result.usedOcrPages.length > 0 ? `（其中 ${result.usedOcrPages.length} 页走离线 OCR）` : "";
+      const firstPage = pages[0];
+      const notice = `已提取 ${result.totalExtractedPages} 页${ocrNote}，已送入英文精读`;
+      saveNewArticle(
+        `${docTitle} · P.${pagesLabel}`,
+        result.text,
+        `PDF 精读：${docTitle} · 原文 P.${firstPage}`,
+        selectedDoc ? { sourceDocId: selectedDoc.id, sourcePage: firstPage } : undefined,
+      );
+      setPdfNotice(notice);
+      setStudyMode("reading");
+      setBilingual(false);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPdfBusy(false);
+      setPdfProgress(null);
+    }
+  };
+
+  // v2.0 Batch 3：每日外刊 RSS（复用后端安全抓取 + webClipper 清洗）
+  const updateRssFeed = (id: string, patch: Partial<RssFeedSource>) => {
+    setRssFeeds((prev) => prev.map((feed) => (feed.id === id ? { ...feed, ...patch } : feed)));
+  };
+
+  const handleRssRefresh = async () => {
+    if (rssLoading) return;
+    const enabled = rssFeeds.filter((feed) => feed.enabled);
+    if (enabled.length === 0) {
+      setRssErrors(["请先勾选至少一个订阅源"]);
+      setRssMessage(null);
+      return;
+    }
+    setRssLoading(true);
+    setRssErrors([]);
+    setRssMessage(null);
+    const failures: string[] = [];
+    const collected: Array<{ items: RssArticleItem[] }> = [];
+    await Promise.all(
+      enabled.map(async (feed) => {
+        try {
+          const xml = await api.fetchTimetableUrl(feed.url);
+          const items = parseRssOrAtomXml(xml, feed.name);
+          if (items.length === 0) {
+            failures.push(`${feed.name}：未解析到文章`);
+          }
+          collected.push({ items });
+        } catch (err) {
+          failures.push(`${feed.name}：${formatRssFetchError(err, "feed")}`);
+        }
+      }),
+    );
+    const merged = mergeRssFeedItems(collected);
+    setRssArticles(merged);
+    setRssErrors(failures);
+    setRssMessage(
+      merged.length > 0
+        ? `已刷新 ${enabled.length} 个订阅源，共 ${merged.length} 篇最新文章`
+        : "没有获取到最新文章，请检查网络或稍后重试",
+    );
+    setRssLoading(false);
+  };
+
+  const handleRssAddCustom = () => {
+    setRssSourceError(null);
+    const result = appendCustomRssFeed(rssFeeds, rssCustomName, rssCustomUrl);
+    if (result.error || !result.source) {
+      setRssSourceError(result.error ?? "无法添加订阅源");
+      return;
+    }
+    setRssFeeds(result.feeds);
+    setRssCustomName("");
+    setRssCustomUrl("");
+  };
+
+  const handleRssReset = () => {
+    setRssFeeds(resetRssFeeds());
+    setRssArticles([]);
+    setRssErrors([]);
+    setRssMessage("已恢复默认订阅源");
+    setRssSourceError(null);
+  };
+
+  const handleRssOpenArticle = async (item: RssArticleItem) => {
+    if (rssClipBusy) return;
+    setRssClipBusy(item.link);
+    setRssErrors([]);
+    setRssMessage(null);
+    try {
+      const html = await api.fetchTimetableUrl(item.link);
+      const extracted = extractReadableMarkdownFromHtml(html, item.link);
+      const cleaned = cleanMarkdownForIntensiveReading(extracted.markdown) || item.summary.trim();
+      if (!cleaned) throw new Error("正文清洗结果为空");
+      saveNewArticle(
+        extracted.title || item.title,
+        cleaned,
+        `每日外刊：${item.feedName} · ${item.link}`,
+      );
+      setStudyMode("reading");
+      setBilingual(false);
+    } catch (err) {
+      setRssErrors([`打开文章失败：${formatRssFetchError(err, "article")}`]);
+    } finally {
+      setRssClipBusy(null);
+    }
+  };
+
+  // v2.0 Batch 3：离线词典管理（导入 / 清空 / 状态刷新）
+  const applyDictStats = async () => {
+    await refreshDictStats();
+  };
+
+  const handleDictFilePicked = async (file: File | undefined | null) => {
+    if (!file || dictBusy) return;
+    setDictBusy(true);
+    setDictError(null);
+    setDictNotice(null);
+    try {
+      if (file.size > 150 * 1024 * 1024) {
+        setDictError("词表文件过大（超过 150 MB），建议拆分后导入");
+        return;
+      }
+      const content = await file.text();
+      if (!content.trim()) {
+        setDictError("词表文件是空的");
+        return;
+      }
+      const report = await api.importOfflineDictionaryText(content);
+      await applyDictStats();
+      const imported = report && typeof report.imported === "number" ? report.imported : 0;
+      const skipped = report && typeof report.skipped === "number" ? report.skipped : 0;
+      setDictNotice(
+        `已从「${file.name}」导入 ${imported} 条${skipped > 0 ? `（跳过 ${skipped} 条）` : ""}，离线查词即刻生效`,
+      );
+      onToast?.("success", `离线词典已导入 ${imported} 条`);
+    } catch (err) {
+      setDictError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDictBusy(false);
+    }
+  };
+
+  const handleDictImportText = async () => {
+    if (dictBusy) return;
+    const content = dictCsvText.trim();
+    if (!content) {
+      setDictError("请粘贴 CSV / TSV 词表内容，或选择文件导入");
+      return;
+    }
+    setDictBusy(true);
+    setDictError(null);
+    setDictNotice(null);
+    try {
+      const report = await api.importOfflineDictionaryText(content);
+      await applyDictStats();
+      const imported = report && typeof report.imported === "number" ? report.imported : 0;
+      const skipped = report && typeof report.skipped === "number" ? report.skipped : 0;
+      setDictNotice(
+        `已导入 ${imported} 条${skipped > 0 ? `（跳过 ${skipped} 条）` : ""}，离线查词即刻生效`,
+      );
+      setDictCsvText("");
+      onToast?.("success", `离线词典已导入 ${imported} 条`);
+    } catch (err) {
+      setDictError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDictBusy(false);
+    }
+  };
+
+  const handleDictImportPath = async () => {
+    if (dictBusy) return;
+    const path = dictPath.trim();
+    if (!path) {
+      setDictError("请输入本机词表文件路径");
+      return;
+    }
+    setDictBusy(true);
+    setDictError(null);
+    setDictNotice(null);
+    try {
+      const report = await api.importOfflineDictionaryPath(path);
+      await applyDictStats();
+      const imported = report && typeof report.imported === "number" ? report.imported : 0;
+      const skipped = report && typeof report.skipped === "number" ? report.skipped : 0;
+      setDictNotice(
+        `已按路径导入 ${imported} 条${skipped > 0 ? `（跳过 ${skipped} 条）` : ""}，离线查词即刻生效`,
+      );
+      setDictPath("");
+      onToast?.("success", `离线词典已导入 ${imported} 条`);
+    } catch (err) {
+      setDictError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDictBusy(false);
+    }
+  };
+
+  const handleDictClear = async () => {
+    if (dictBusy) return;
+    setDictBusy(true);
+    setDictError(null);
+    setDictNotice(null);
+    try {
+      const stats = await api.clearOfflineDictionary();
+      if (stats && typeof stats.count === "number") {
+        setDictStats({ count: stats.count, bytes: typeof stats.bytes === "number" ? stats.bytes : 0 });
+      } else {
+        await applyDictStats();
+      }
+      setDictNotice("已清空离线词典");
+      onToast?.("success", "已清空离线词典");
+    } catch (err) {
+      setDictError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDictBusy(false);
+    }
   };
 
   const translateParagraph = useCallback(
@@ -1010,14 +1316,32 @@ export function ArticleReaderPanel({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            data-testid="article-import-toggle"
+            data-testid="article-offline-dict-toggle"
             onClick={() => {
-              setImportOpen((open) => !open);
-              setPickerOpen(false);
+              setDictOpen(true);
+              setDictError(null);
+              setDictNotice(null);
+              void refreshDictStats();
             }}
-            className={importOpen ? "btn-ghost !min-h-[34px] !px-3 !py-1.5 text-xs" : "btn-secondary !min-h-[34px] !px-3 !py-1.5 text-xs"}
+            title="离线词典：本地离线英汉查词（不内置版权词库，支持导入开源或自备 CSV/TSV）"
+            className="btn-secondary !min-h-[34px] !px-2.5 !py-1.5 text-xs"
           >
-            {importOpen ? "收起导入" : "导入文章"}
+            {dictStats && dictStats.count > 0
+              ? `离线词典 · ${dictStats.count} 词`
+              : "离线词典 · 未导入"}
+          </button>
+          <button
+            type="button"
+            data-testid="article-add-toggle"
+            aria-expanded={addOpen}
+            onClick={() => {
+              if (addOpen) closeAddModal();
+              else openAddModal("paste");
+            }}
+            className={addOpen ? "btn-ghost !min-h-[34px] !px-3 !py-1.5 text-xs" : "btn-primary !min-h-[34px] !px-3 !py-1.5 text-xs"}
+          >
+            <PlusIcon className="h-3.5 w-3.5" />
+            {addOpen ? "收起" : "添加文章"}
           </button>
           <button
             type="button"
@@ -1085,18 +1409,6 @@ export function ArticleReaderPanel({
           >
             高频生词{highFreqList.length > 0 ? ` (${highFreqList.length})` : ""}
           </button>
-          <button
-            type="button"
-            data-testid="article-clip-toggle"
-            aria-pressed={clipOpen}
-            onClick={() => {
-              setClipOpen((open) => !open);
-              setClipError(null);
-            }}
-            className="btn-secondary !min-h-[32px] !px-2.5 !py-1 text-meta"
-          >
-            URL 一键剪藏
-          </button>
         </div>
       </div>
 
@@ -1147,138 +1459,6 @@ export function ArticleReaderPanel({
               ))}
             </div>
           )}
-        </div>
-      )}
-
-      {clipOpen && (
-        <div
-          data-testid="article-clip-panel"
-          className="border-b border-ink-900/[0.07] bg-paper-50/70 px-4 py-3"
-        >
-          <p className="text-xs font-semibold text-ink-700">URL 一键剪藏 · 抓取网页并清洗为 Markdown</p>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <input
-              data-testid="article-clip-url-input"
-              value={clipUrl}
-              onChange={(event) => setClipUrl(event.target.value)}
-              placeholder="粘贴文章 URL，例如 https://example.com/article"
-              className="field min-w-[220px] flex-1 !py-2 text-sm"
-            />
-            <button
-              type="button"
-              data-testid="article-clip-fetch"
-              disabled={clipBusy}
-              onClick={() => void handleFetchClip()}
-              className="btn-primary !min-h-[34px] !px-3.5 !py-1.5 text-xs"
-            >
-              {clipBusy ? "抓取清洗中…" : "抓取并清洗"}
-            </button>
-          </div>
-          {clipError && (
-            <p data-testid="article-clip-error" className="mt-1.5 text-meta text-vermilion-600">
-              {clipError}
-            </p>
-          )}
-          {clipResult && (
-            <div
-              data-testid="article-clip-preview"
-              className="mt-2 rounded-xl border border-ink-900/10 bg-paper-50 p-3"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="truncate text-xs font-semibold text-ink-800">{clipResult.title}</p>
-                <span className="rounded bg-ocean-500/10 px-1.5 py-0.5 text-meta font-semibold text-ocean-700">
-                  {clipResult.isMostlyEnglish ? "英文为主 · 可送入精读" : "非英文为主"}
-                </span>
-              </div>
-              <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-paper-100/60 px-2.5 py-2 text-meta leading-relaxed text-ink-600">
-                {clipResult.markdown.slice(0, 1200)}
-              </pre>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="article-clip-save-note"
-                  onClick={() => void handleClipSaveNote()}
-                  className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta"
-                >
-                  存为课程笔记
-                </button>
-                <button
-                  type="button"
-                  data-testid="article-clip-send-reading"
-                  onClick={handleClipSendReading}
-                  className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta"
-                >
-                  送入英文精读
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {importOpen && (
-        <div className="border-b border-ink-900/[0.07] bg-paper-50/70 px-4 py-3" data-testid="article-import-panel">
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              value={importTitle}
-              onChange={(event) => setImportTitle(event.target.value)}
-              placeholder="文章标题（可留空自动取首行）"
-              aria-label="文章标题"
-              className="field min-w-[200px] flex-1 !py-2 text-sm"
-            />
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".txt,.md,.markdown,text/plain,text/markdown"
-              className="hidden"
-              data-testid="article-file-input"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                void handleFilePicked(file);
-                event.target.value = "";
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="btn-secondary !min-h-[36px] !px-3 !py-1.5 text-xs"
-            >
-              导入 .txt / .md
-            </button>
-          </div>
-          <textarea
-            data-testid="article-import-textarea"
-            value={importText}
-            onChange={(event) => setImportText(event.target.value)}
-            rows={5}
-            placeholder="粘贴英文文章，段落之间用空行分隔…"
-            className="field mt-2 w-full !py-2 text-sm leading-relaxed"
-          />
-          {importError && (
-            <p className="mt-1.5 text-meta text-vermilion-600" data-testid="article-import-error">
-              {importError}
-            </p>
-          )}
-          <div className="mt-2 flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setImportOpen(false);
-                setImportError(null);
-              }}
-              className="btn-ghost !min-h-[34px] !px-3 !py-1.5 text-xs"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              data-testid="article-import-save"
-              onClick={() => saveNewArticle(importTitle, importText, "粘贴导入")}
-              className="btn-primary !min-h-[34px] !px-3.5 !py-1.5 text-xs"
-            >
-              保存并阅读
-            </button>
-          </div>
         </div>
       )}
 
@@ -1879,6 +2059,659 @@ export function ArticleReaderPanel({
         </div>
       )}
 
+      {addOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink-950/40 px-3 py-6 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeAddModal();
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="添加文章"
+            data-testid="article-add-modal"
+            className="w-full max-w-3xl rounded-2xl border border-ink-900/12 bg-paper-50 shadow-lift"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-ink-900/[0.07] px-4 py-3">
+              <div className="min-w-0">
+                <h4 className="font-display text-sm font-bold text-ink-900">添加文章</h4>
+                <p className="text-meta text-ink-400">
+                  每日外刊 RSS · PDF 精读 · URL 一键剪藏 · 粘贴 / 导入文本
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="article-add-close"
+                onClick={closeAddModal}
+                aria-label="关闭添加文章"
+                className="rounded-lg p-1.5 text-ink-400 transition hover:bg-ink-900/[0.06] hover:text-ink-700"
+              >
+                <XIcon className="h-4 w-4" />
+              </button>
+            </div>
+            <div
+              role="tablist"
+              aria-label="添加文章方式"
+              className="flex flex-wrap gap-1 border-b border-ink-900/[0.07] bg-paper-50/70 px-4 py-2"
+            >
+              {(
+                [
+                  { id: "paste", label: "粘贴 / 导入文本" },
+                  { id: "pdf", label: "导入 PDF" },
+                  { id: "rss", label: "每日外刊 RSS" },
+                  { id: "clip", label: "URL 一键剪藏" },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={addTab === tab.id}
+                  data-testid={`article-add-tab-${tab.id}`}
+                  onClick={() => {
+                    setAddTab(tab.id);
+                    setImportError(null);
+                    setPdfError(null);
+                    setClipError(null);
+                  }}
+                  className={
+                    addTab === tab.id
+                      ? "rounded-lg border border-ocean-500/40 bg-ocean-500/10 px-3 py-1.5 text-xs font-semibold text-ocean-800"
+                      : "rounded-lg border border-transparent px-3 py-1.5 text-xs font-medium text-ink-500 transition hover:bg-ink-900/[0.05] hover:text-ink-800"
+                  }
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div data-testid="article-add-body" className="max-h-[70vh] overflow-y-auto px-4 py-3">
+              {addTab === "paste" && (
+                <div data-testid="article-import-panel">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={importTitle}
+                      onChange={(event) => setImportTitle(event.target.value)}
+                      placeholder="文章标题（可留空自动取首行）"
+                      aria-label="文章标题"
+                      className="field min-w-[200px] flex-1 !py-2 text-sm"
+                    />
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".txt,.md,.markdown,text/plain,text/markdown"
+                      className="hidden"
+                      data-testid="article-file-input"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        void handleFilePicked(file);
+                        event.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="btn-secondary !min-h-[36px] !px-3 !py-1.5 text-xs"
+                    >
+                      导入 .txt / .md
+                    </button>
+                  </div>
+                  <textarea
+                    data-testid="article-import-textarea"
+                    value={importText}
+                    onChange={(event) => setImportText(event.target.value)}
+                    rows={7}
+                    placeholder="粘贴英文文章，段落之间用空行分隔…"
+                    className="field mt-2 w-full !py-2 text-sm leading-relaxed"
+                  />
+                  {importError && (
+                    <p className="mt-1.5 text-meta text-vermilion-600" data-testid="article-import-error">
+                      {importError}
+                    </p>
+                  )}
+                  <div className="mt-2 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={closeAddModal}
+                      className="btn-ghost !min-h-[34px] !px-3 !py-1.5 text-xs"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="article-import-save"
+                      onClick={() => saveNewArticle(importTitle, importText, "粘贴导入")}
+                      className="btn-primary !min-h-[34px] !px-3.5 !py-1.5 text-xs"
+                    >
+                      保存并阅读
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {addTab === "clip" && (
+                <div data-testid="article-clip-panel">
+                  <p className="text-xs font-semibold text-ink-700">URL 一键剪藏 · 抓取网页并清洗为 Markdown</p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <input
+                      data-testid="article-clip-url-input"
+                      value={clipUrl}
+                      onChange={(event) => setClipUrl(event.target.value)}
+                      placeholder="粘贴文章 URL，例如 https://example.com/article"
+                      className="field min-w-[220px] flex-1 !py-2 text-sm"
+                    />
+                    <button
+                      type="button"
+                      data-testid="article-clip-fetch"
+                      disabled={clipBusy}
+                      onClick={() => void handleFetchClip()}
+                      className="btn-primary !min-h-[34px] !px-3.5 !py-1.5 text-xs"
+                    >
+                      {clipBusy ? "抓取清洗中…" : "抓取并清洗"}
+                    </button>
+                  </div>
+                  {clipError && (
+                    <p data-testid="article-clip-error" className="mt-1.5 text-meta text-vermilion-600">
+                      {clipError}
+                    </p>
+                  )}
+                  {clipResult && (
+                    <div
+                      data-testid="article-clip-preview"
+                      className="mt-2 rounded-xl border border-ink-900/10 bg-paper-50 p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="truncate text-xs font-semibold text-ink-800">{clipResult.title}</p>
+                        <span className="rounded bg-ocean-500/10 px-1.5 py-0.5 text-meta font-semibold text-ocean-700">
+                          {clipResult.isMostlyEnglish ? "英文为主 · 可送入精读" : "非英文为主"}
+                        </span>
+                      </div>
+                      <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-paper-100/60 px-2.5 py-2 text-meta leading-relaxed text-ink-600">
+                        {clipResult.markdown.slice(0, 1200)}
+                      </pre>
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="article-clip-save-note"
+                          onClick={() => void handleClipSaveNote()}
+                          className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta"
+                        >
+                          存为课程笔记
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="article-clip-send-reading"
+                          onClick={handleClipSendReading}
+                          className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta"
+                        >
+                          送入英文精读
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <p className="mt-2 text-meta leading-relaxed text-ink-400">
+                    仅抓取公开 http/https 网页并离线清洗正文，不登录、不注入脚本、不绕过任何访问限制。
+                  </p>
+                </div>
+              )}
+
+              {addTab === "pdf" && (
+                <div data-testid="article-pdf-panel" className="space-y-3">
+                  <div>
+                    <p className="text-xs font-semibold text-ink-700">从课程书架选择 PDF</p>
+                    {pdfDocs.length === 0 ? (
+                      <p className="mt-1.5 text-meta text-ink-400">
+                        课程空间里还没有 PDF 文档，可在下方从本地选择 .pdf 文件。
+                      </p>
+                    ) : (
+                      <div className="mt-2 grid max-h-44 gap-2 overflow-y-auto sm:grid-cols-2">
+                        {pdfDocs.map((doc) => {
+                          const active = pdfPickDocId === doc.id && !pdfLocalFile;
+                          return (
+                            <button
+                              key={doc.id}
+                              type="button"
+                              data-testid={`article-pick-pdf-${doc.id}`}
+                              aria-pressed={active}
+                              onClick={() => {
+                                setPdfPickDocId(doc.id);
+                                setPdfLocalFile(null);
+                                setPdfError(null);
+                                setPdfNotice(null);
+                              }}
+                              className={
+                                active
+                                  ? "flex min-w-0 flex-col items-start gap-0.5 rounded-xl border border-ocean-500/50 bg-ocean-500/10 px-3 py-2 text-left"
+                                  : "flex min-w-0 flex-col items-start gap-0.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2 text-left transition hover:border-ocean-500/35 hover:bg-ocean-500/[0.05]"
+                              }
+                            >
+                              <span className="max-w-full truncate text-xs font-semibold text-ink-800">
+                                {doc.title.replace(/\.pdf$/i, "")}
+                              </span>
+                              <span className="max-w-full truncate text-meta text-ink-400">
+                                PDF · {courseNameById.get(doc.courseId) ?? "未知课程"}
+                                {doc.pageCount ? ` · ${doc.pageCount} 页` : ""}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ink-900/10 bg-paper-50/70 px-3 py-2">
+                    <input
+                      ref={pdfFileInputRef}
+                      type="file"
+                      accept=".pdf,application/pdf"
+                      className="hidden"
+                      data-testid="article-pdf-file-input"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        void handlePdfFilePicked(file);
+                        event.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="article-pdf-file-pick"
+                      disabled={pdfBusy}
+                      onClick={() => pdfFileInputRef.current?.click()}
+                      className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta disabled:opacity-50"
+                    >
+                      选择本地 PDF
+                    </button>
+                    <span className="min-w-0 flex-1 truncate text-meta text-ink-500">
+                      {pdfLocalFile
+                        ? `本地文件：${pdfLocalFile.name}.pdf`
+                        : pdfPickDocId
+                          ? `已选书架 PDF：${pdfDocs.find((doc) => doc.id === pdfPickDocId)?.title.replace(/\.pdf$/i, "") ?? ""}`
+                          : "文字版自动合段清洗，扫描版自动离线 OCR"}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-meta text-ink-500">
+                      <span className="font-semibold text-ink-600">页码范围</span>
+                      <input
+                        type="text"
+                        data-testid="article-pdf-range-input"
+                        value={pdfRange}
+                        onChange={(event) => setPdfRange(event.target.value)}
+                        placeholder="如 1-3 或 1,3,5-7"
+                        className="field w-40 !py-1.5 text-xs"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      data-testid="article-pdf-extract"
+                      disabled={pdfBusy || (!pdfPickDocId && !pdfLocalFile)}
+                      onClick={() => void handlePdfExtract()}
+                      className="btn-primary !min-h-[34px] !px-3.5 !py-1.5 text-xs disabled:opacity-50"
+                    >
+                      {pdfBusy ? "提取中…" : "提取所选页并开始精读"}
+                    </button>
+                    <span className="text-meta text-ink-400">
+                      单次最多 {PDF_READING_MAX_PAGES} 页；支持 3、1-5、1,3,5-7
+                    </span>
+                  </div>
+
+                  {pdfProgress && (
+                    <div
+                      data-testid="article-pdf-progress"
+                      className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-2"
+                    >
+                      <div className="flex items-center justify-between text-meta text-ocean-800">
+                        <span className="flex items-center gap-1.5">
+                          <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                          正在提取第 {pdfProgress.page} 页（{pdfProgress.done} / {pdfProgress.total}）…
+                        </span>
+                        <span>{Math.round((pdfProgress.done / Math.max(1, pdfProgress.total)) * 100)}%</span>
+                      </div>
+                      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-ink-900/[0.07]">
+                        <div
+                          className="h-full rounded-full bg-ocean-600 transition-all"
+                          style={{
+                            width: `${Math.round((pdfProgress.done / Math.max(1, pdfProgress.total)) * 100)}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  {pdfError && (
+                    <p
+                      data-testid="article-pdf-error"
+                      className="rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-meta text-vermilion-700"
+                    >
+                      {pdfError}
+                    </p>
+                  )}
+                  {pdfNotice && (
+                    <p
+                      data-testid="article-pdf-notice"
+                      className="rounded-xl border border-emerald-600/25 bg-emerald-600/[0.06] px-3 py-2 text-meta text-emerald-800"
+                    >
+                      {pdfNotice}
+                    </p>
+                  )}
+                  <p className="text-meta leading-relaxed text-ink-400">
+                    提示：从课程书架导入的 PDF 会保留原文页码锚点，加入生词本时自动写入回跳链接（原文 P.N）；本地 PDF 仅用于本次精读。扫描版页面自动走本机离线 OCR（若本机未配置 OCR，则保留文字层结果）。
+                  </p>
+                </div>
+              )}
+
+              {addTab === "rss" && (
+                <div data-testid="article-rss-panel" className="space-y-3">
+                  <div className="rounded-xl border border-ink-900/10 bg-paper-50/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-ink-700">每日外刊 · RSS 订阅源</p>
+                      <button
+                        type="button"
+                        data-testid="rss-reset-sources"
+                        onClick={handleRssReset}
+                        className="text-meta font-semibold text-ocean-700 hover:underline"
+                      >
+                        恢复默认
+                      </button>
+                    </div>
+                    <div className="mt-2 grid gap-1.5 sm:grid-cols-2" data-testid="rss-source-list">
+                      {rssFeeds.map((feed) => (
+                        <label
+                          key={feed.id}
+                          data-testid={`rss-source-${feed.id}`}
+                          className="flex items-start gap-2 rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5 text-meta"
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`rss-source-toggle-${feed.id}`}
+                            checked={feed.enabled}
+                            onChange={(event) => updateRssFeed(feed.id, { enabled: event.target.checked })}
+                            className="mt-0.5 h-3.5 w-3.5 accent-ocean-600"
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-1 font-semibold text-ink-800">
+                              <span className="truncate">{feed.name}</span>
+                              {feed.directInCn && (
+                                <span className="rounded bg-emerald-600/10 px-1 py-0.5 text-meta font-semibold text-emerald-800">
+                                  国内可直连
+                                </span>
+                              )}
+                              <span className="rounded bg-ink-900/[0.06] px-1 py-0.5 text-meta font-normal text-ink-500">
+                                {feed.category === "learning" ? "学习" : feed.category === "tech" ? "科技" : "新闻"}
+                              </span>
+                            </span>
+                            <span className="mt-0.5 block truncate text-ink-400">{feed.url}</span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <input
+                        data-testid="rss-custom-name"
+                        value={rssCustomName}
+                        onChange={(event) => setRssCustomName(event.target.value)}
+                        placeholder="自定义源名称（可选）"
+                        aria-label="自定义 RSS 源名称"
+                        className="field w-36 !py-1.5 text-xs"
+                      />
+                      <input
+                        data-testid="rss-custom-url"
+                        value={rssCustomUrl}
+                        onChange={(event) => setRssCustomUrl(event.target.value)}
+                        placeholder="自定义 RSS / Atom 地址（仅 http/https）"
+                        aria-label="自定义 RSS 地址"
+                        className="field min-w-[200px] flex-1 !py-1.5 text-xs"
+                      />
+                      <button
+                        type="button"
+                        data-testid="rss-add-source"
+                        onClick={handleRssAddCustom}
+                        className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta"
+                      >
+                        添加订阅源
+                      </button>
+                    </div>
+                    {rssSourceError && (
+                      <p data-testid="rss-source-error" className="mt-1.5 text-meta text-vermilion-600">
+                        {rssSourceError}
+                      </p>
+                    )}
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <p className="max-w-md text-meta leading-relaxed text-ink-400">
+                        预置官方免费公开、无付费墙 RSS；仓库不内置任何外刊原文，点击文章时才按需抓取公开网页并清洗。
+                      </p>
+                      <button
+                        type="button"
+                        data-testid="rss-refresh"
+                        disabled={rssLoading}
+                        onClick={() => void handleRssRefresh()}
+                        className="btn-primary !min-h-[34px] !px-3.5 !py-1.5 text-xs disabled:opacity-50"
+                      >
+                        {rssLoading ? "刷新中…" : "刷新最新文章"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {rssMessage && (
+                    <p data-testid="rss-message" className="text-meta text-ink-500">
+                      {rssMessage}
+                    </p>
+                  )}
+                  {rssErrors.length > 0 && (
+                    <ul
+                      data-testid="rss-error"
+                      className="space-y-1 rounded-xl border border-amber-500/35 bg-amber-400/15 px-3 py-2 text-meta text-amber-900"
+                    >
+                      {rssErrors.map((message, index) => (
+                        <li key={index}>{message}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {rssArticles.length > 0 && (
+                    <ul data-testid="rss-article-list" className="space-y-1.5">
+                      {rssArticles.map((item) => (
+                        <li key={item.link}>
+                          <button
+                            type="button"
+                            data-testid="rss-article-item"
+                            disabled={rssClipBusy !== null}
+                            onClick={() => void handleRssOpenArticle(item)}
+                            className="flex w-full flex-col gap-0.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2 text-left transition hover:border-ocean-500/40 hover:bg-ocean-500/[0.05] disabled:opacity-60"
+                          >
+                            <span className="flex flex-wrap items-center gap-1.5 text-meta text-ink-400">
+                              <span className="rounded bg-ocean-500/10 px-1.5 py-0.5 font-semibold text-ocean-700">
+                                {item.feedName}
+                              </span>
+                              {item.publishedAt && <span>{formatRssDate(item.publishedAt)}</span>}
+                              {rssClipBusy === item.link && (
+                                <span className="text-ocean-700">正在抓取并清洗正文…</span>
+                              )}
+                            </span>
+                            <span className="text-xs font-semibold leading-snug text-ink-800">
+                              {item.title}
+                            </span>
+                            {item.summary && (
+                              <span className="line-clamp-2 text-meta leading-relaxed text-ink-500">
+                                {item.summary}
+                              </span>
+                            )}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {!rssLoading && rssArticles.length === 0 && (
+                    <p className="text-meta leading-relaxed text-ink-400">
+                      点击「刷新最新文章」拉取已启用订阅源的最新文章；点任意文章会自动抓取清洗正文并直接打开英文精读。
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {dictOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink-950/40 px-3 py-6 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !dictBusy) setDictOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="离线词典管理"
+            data-testid="offline-dict-modal"
+            className="w-full max-w-2xl rounded-2xl border border-ink-900/12 bg-paper-50 shadow-lift"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-ink-900/[0.07] px-4 py-3">
+              <div className="min-w-0">
+                <h4 className="font-display text-sm font-bold text-ink-900">离线词典 · 本地离线英汉</h4>
+                <p className="text-meta text-ink-400">
+                  独立本地词库文件 offline_dict.db · 查词 0 联网 0 API 费
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="offline-dict-close"
+                disabled={dictBusy}
+                onClick={() => setDictOpen(false)}
+                aria-label="关闭离线词典管理"
+                className="rounded-lg p-1.5 text-ink-400 transition hover:bg-ink-900/[0.06] hover:text-ink-700 disabled:opacity-50"
+              >
+                <XIcon className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="max-h-[74vh] space-y-3 overflow-y-auto px-4 py-3">
+              <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-2.5 text-meta leading-relaxed text-ink-600">
+                <p>
+                  <strong className="text-ink-800">当前状态：</strong>
+                  {dictStats && dictStats.count > 0
+                    ? `已导入 ${dictStats.count} 条词条（${formatBytesCompact(dictStats.bytes)}）`
+                    : "未导入"}
+                </p>
+                <p className="mt-1">
+                  不内置版权词库，支持一键导入开源 MIT 词典（如 ECDICT CSV）或自备 CSV/TSV 词典；词库独立存放在本机应用数据目录，不进入云端同步与备份包。
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={dictFileInputRef}
+                  type="file"
+                  accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+                  className="hidden"
+                  data-testid="offline-dict-file-input"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    void handleDictFilePicked(file);
+                    event.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="offline-dict-file-pick"
+                  disabled={dictBusy}
+                  onClick={() => dictFileInputRef.current?.click()}
+                  className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta disabled:opacity-50"
+                >
+                  选择 CSV / TSV 文件导入
+                </button>
+                {dictBusy && (
+                  <span className="flex items-center gap-1.5 text-meta text-ocean-700">
+                    <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                    导入中…
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-ink-700">
+                  或直接粘贴词表文本导入（兼容 ECDICT 标准表头与通用 2~4 列 CSV / TSV）
+                </p>
+                <textarea
+                  data-testid="offline-dict-textarea"
+                  rows={3}
+                  value={dictCsvText}
+                  onChange={(event) => setDictCsvText(event.target.value)}
+                  placeholder={"word,translation\nserendipity,意外发现珍奇事物的能力\nresilient,有韧性的"}
+                  className="field mt-1.5 w-full resize-y font-mono text-xs leading-relaxed"
+                />
+                <div className="mt-1.5 flex justify-end">
+                  <button
+                    type="button"
+                    data-testid="offline-dict-import-text"
+                    disabled={dictBusy || !dictCsvText.trim()}
+                    onClick={() => void handleDictImportText()}
+                    className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta disabled:opacity-50"
+                  >
+                    导入粘贴词表
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-ink-700">
+                  或按本机文件路径导入（桌面端大文件流式入库，零 IPC 内存拷贝）
+                </p>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <input
+                    data-testid="offline-dict-path-input"
+                    value={dictPath}
+                    onChange={(event) => setDictPath(event.target.value)}
+                    placeholder="例如 C:\词表\ecdict.csv"
+                    aria-label="本机词表文件路径"
+                    className="field min-w-[220px] flex-1 !py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    data-testid="offline-dict-path-import"
+                    disabled={dictBusy || !dictPath.trim()}
+                    onClick={() => void handleDictImportPath()}
+                    className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta disabled:opacity-50"
+                  >
+                    按路径导入
+                  </button>
+                </div>
+              </div>
+
+              {dictError && (
+                <p
+                  data-testid="offline-dict-error"
+                  className="rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-meta text-vermilion-700"
+                >
+                  {dictError}
+                </p>
+              )}
+              {dictNotice && (
+                <p
+                  data-testid="offline-dict-status"
+                  className="rounded-xl border border-emerald-600/25 bg-emerald-600/[0.06] px-3 py-2 text-meta text-emerald-800"
+                >
+                  {dictNotice}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-900/[0.07] pt-3">
+                <button
+                  type="button"
+                  data-testid="offline-dict-clear"
+                  disabled={dictBusy || !(dictStats && dictStats.count > 0)}
+                  onClick={() => void handleDictClear()}
+                  className="btn-ghost !min-h-[32px] !px-3 !py-1 text-meta text-vermilion-600 disabled:opacity-50"
+                >
+                  清空词典
+                </button>
+                <span className="text-meta text-ink-400">查词自动支持词形回退（复数 / 过去式 / 进行时 / 副词）</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {selectedWord && (
         <div
           ref={popoverRef}
@@ -1918,13 +2751,15 @@ export function ArticleReaderPanel({
                 <span className="mt-0.5 inline-block text-meta text-ink-400">
                   {selectedWord.result.source === "local"
                     ? "来自生词本"
-                    : selectedWord.result.source === "cache"
-                      ? "本地词典缓存"
-                      : selectedWord.result.source === "online"
-                        ? selectedWord.result.aiEnhanced
-                          ? "在线词典 + AI 语境"
-                          : "在线词典"
-                        : "AI 语境释义"}
+                    : selectedWord.result.source === "offline"
+                      ? "离线词典 · 本地秒查"
+                      : selectedWord.result.source === "cache"
+                        ? "本地词典缓存"
+                        : selectedWord.result.source === "online"
+                          ? selectedWord.result.aiEnhanced
+                            ? "在线词典 + AI 语境"
+                            : "在线词典"
+                          : "AI 语境释义"}
                 </span>
               )}
             </div>

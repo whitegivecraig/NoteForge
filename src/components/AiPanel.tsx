@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import {
   api,
   type AiConversation,
   type AiMessage,
   type AiProvider,
   type AiProviderType,
-  type AiStreamEvent,
   type Course,
+  type DocumentItem,
+  type Flashcard,
+  type Note,
 } from "../lib/api";
+import type { FeynmanSeed } from "../lib/knowledgeMap";
+import { FeynmanExaminerPanel } from "./FeynmanExaminerPanel";
 import {
   aiAnswerNoteTitle,
   distillAiFlashcardAnswer,
@@ -35,7 +37,12 @@ interface AiPanelProps {
   selectedCourseId: string | null;
   platform?: string;
   onSaveAsNote: (courseId: string, title: string, contentMd: string) => Promise<boolean>;
-  onSaveAsFlashcard?: (courseId: string, frontMd: string, backMd: string) => Promise<boolean>;
+  onSaveAsFlashcard?: (
+    courseId: string,
+    frontMd: string,
+    backMd: string,
+    options?: { noteId?: string | null },
+  ) => Promise<boolean>;
   /** Queue the student's question for an external MCP harness (WorkBuddy / Claude Code / …). */
   onSendToHarness?: (payload: {
     courseId: string | null;
@@ -47,435 +54,39 @@ interface AiPanelProps {
   refreshKey?: number;
   /** 阅读器划词 / 当前页「问 AI」带入的提问草稿；nonce 变化时写入输入框。 */
   promptSeed?: { text: string; nonce: number } | null;
+  /** v2.0 Batch 2：知识地图「发起费曼抽查」带入的主题 / 模式 / 上下文；nonce 变化时切到费曼考官页签。 */
+  feynmanSeed?: FeynmanSeed | null;
+  /** 费曼考官自动挑薄弱点 / 解析上下文所需的本课数据。 */
+  notes?: Note[];
+  flashcards?: Flashcard[];
+  documents?: DocumentItem[];
+  /** 免费网页 AI 通道打开官方页面（遵循 openExternal）；不传则回退到内置 openStudyWebWindow / openExternalUrl。 */
+  onOpenWebUrl?: (url: string, title: string, openExternal?: boolean) => void;
+  /** 轻提示（写入补漏闪卡 / 复盘笔记成功等）。 */
+  onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
-const HARNESS_PROVIDER_ID = "__harness__";
-const HARNESS_WORKERS: Array<{ value: string; label: string }> = [
-  { value: "", label: "任意 Harness" },
-  { value: "workbuddy", label: "workbuddy" },
-  { value: "claude-code", label: "claude-code" },
-  { value: "gemini-cli", label: "gemini-cli" },
-  { value: "codex", label: "codex" },
-  { value: "cursor", label: "cursor" },
-];
-type ModelPresetId = "deepseek" | "openrouter" | "bailian" | "siliconflow";
-const MODEL_PRESETS: Array<{
-  id: ModelPresetId;
-  label: string;
-  name: string;
-  baseUrl: string;
-  model: string;
-}> = [
-  {
-    id: "deepseek",
-    label: "DeepSeek",
-    name: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
-  },
-  {
-    id: "openrouter",
-    label: "OpenRouter",
-    name: "OpenRouter",
-    baseUrl: "https://openrouter.ai/api/v1",
-    model: "",
-  },
-  {
-    id: "bailian",
-    label: "阿里百炼",
-    name: "阿里百炼",
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    model: "qwen-plus",
-  },
-  {
-    id: "siliconflow",
-    label: "硅基流动",
-    name: "硅基流动",
-    baseUrl: "https://api.siliconflow.cn/v1",
-    model: "",
-  },
-];
+type AiPanelMode = "chat" | "feynman";
 
-type AiTeachingMode = "guided" | "socratic" | "direct" | "summary" | "lecture";
-
-const TEACHING_MODES: Array<{
-  id: AiTeachingMode;
-  label: string;
-  desc: string;
-  prompt: string;
-}> = [
-  {
-    id: "guided",
-    label: "分步解题",
-    desc: "先讲题目信号与动机，每步标依据，禁止空降“注意到”",
-    prompt: [
-      "讲解风格：【分步解题】（严格贴合人类学习曲线）",
-      "1. 禁止空降“注意到…”“易得…”“不妨构造…”，凡是用到变形、换元、构造或冷门定理，必须先交代动机：题干里的什么信号让你想到它。",
-      "2. 按以下 5 步组织解答（概念题可适当合并，但保留“直觉→推导→迁移”）：",
-      "   - **看题抓信号**：指出题目里最关键的 1~2 个结构特征；",
-      "   - **直觉与试错**：先说普通人最容易试的办法，卡在哪里；",
-      "   - **关键破局**：说明为什么要换这一步思路；",
-      "   - **严谨推导**：写出清晰、可复现的中间步骤；每个关键等号 `=`、变形、极限号 `→` 或关键推理节点必须用简短标签标明依据（数学标定理/变换如【洛必达】【等价替换】【泰勒2阶】；理工科标定律与前提如【KCL】【换路定则】【边界条件】；医农科标机制/规律/原则如【病理生理】【元素移动性】【临床指南】；文科标原理/史料/文本依据如【马原原理】【概念界定】【排除法】），不许只写结果不交代来源；",
-      "   - **迁移与易错点**：浓缩成一句“看到 X → 想到 Y”，并点出 1 个常见坑。",
-    ].join("\n"),
-  },
-  {
-    id: "socratic",
-    label: "苏格拉底追问",
-    desc: "不直接剧透答案，一步一提示等你思考",
-    prompt: [
-      "讲解风格：【苏格拉底追问】（优先保护思考过程）",
-      "1. 不要一次性给出完整解法和最终答案，除非学生明确要求“直接看答案/给完整解答”。",
-      "2. 每轮只做三件事：肯定学生已经走对的部分（如果有）→ 点出当前唯一卡点 → 给 1 个很小的引导问题或微提示，让学生自己迈出下一步。",
-      "3. 禁止使用“注意到…”“显然…”等跳过思考链条的表述。",
-      "4. 当学生卡住两次或主动要求答案时，再按“信号 → 动机 → 推导（每步标明依据） → 复盘”给出完整解答。",
-    ].join("\n"),
-  },
-  {
-    id: "summary",
-    label: "闪卡总结",
-    desc: "把零散闪卡织成知识网，修补烂卡并出辨析自检",
-    prompt: [
-      "讲解风格：【闪卡总结】（目标：把零散记忆织成网，禁止逐条复读重写）",
-      "1. **盘点主线与缺口**：先用 2~3 句话点出这组知识点围绕的核心问题，并明确指出缺少了哪个前置概念或易断环节。",
-      "2. **织成知识网**：按前置依赖、因果链或对比表串联各条内容，并在连线上标明关系依据（如【推导】【前提】【易混对比】）。",
-      "3. **修补死记硬背卡**：指出只给结论没给触发条件/由来的条目，补成“看到什么信号 → 依据什么 → 得到什么”。",
-      "4. **最小辨析自检**：针对最容易混淆的 1~2 个边界，给出 2 道短辨析/判断小问题检验是否真懂。",
-    ].join("\n"),
-  },
-  {
-    id: "lecture",
-    label: "专题讲课",
-    desc: "从痛点与直觉切入，逐步建立新概念手感",
-    prompt: [
-      "讲解风格：【专题讲课】（目标：从零建立新概念手感，禁止一上来甩教科书定义）",
-      "1. **痛点引入**：先用一个“用旧工具搞不定”的具体小场景说明为什么要引入这个概念。",
-      "2. **最小直觉 / 类比**：用极简例子（如 2 维/2 个数字或生活画面）建立手感，并主动点出该类比在什么条件下失效。",
-      "3. **正式定义与拆件**：再给出严谨定义/公式，逐个解释每个条件和符号为什么必须存在（删掉它会出什么反例）。",
-      "4. **易混对比 + 反例**：与最易混淆的旧概念做对比，并给 1 个“长得像其实不是”的反例。",
-      "5. **微练习与钩子**：出 1 道入门微练习，最后留一句衔接下一节的钩子问题。",
-    ].join("\n"),
-  },
-  {
-    id: "direct",
-    label: "直接解答",
-    desc: "完整严谨推导，适合对答案与快刷",
-    prompt:
-      "讲解风格：【直接解答】直接给出完整、严谨、结构清晰的解答与结论；关键等号 `=` / 变形须简短标明所用方法或定理（如【洛必达】【泰勒2阶】），并交代关键技巧的触发条件，避免毫无来源地跳步。",
-  },
-];
-
-function buildTeachingSystemPrompt(mode: AiTeachingMode, ragContext: string): string {
-  const modePrompt = TEACHING_MODES.find((m) => m.id === mode)?.prompt ?? TEACHING_MODES[0].prompt;
-  const base = ragContext
-    ? `你是 NoteForge 知枢的学习助教。以下是本机 FTS5 零 Token 召回的相关笔记片段，请优先基于这些笔记回答，若笔记未覆盖再补充通用知识：\n\n${modePrompt}\n\n【相关笔记片段】\n${ragContext}`
-    : `你是 NoteForge 知枢的学习助教，请用清晰、结构化的 Markdown 回答学生的学习问题。\n\n${modePrompt}`;
-  return base;
-}
-
-const QUICK_PROMPTS = [
-  { label: "出 3 道自测题", text: "请结合本课程笔记出 3 道自测题（含答案与简要解析）。" },
-  {
-    label: "提炼挖空要点",
-    text: "请将本课程核心概念整理成便于背诵的挖空要点：优先用 ==答案== 标记需要挖空的关键词（不要使用 __①__ 这类编号下划线），方便我一键「存为笔记」后在背诵模式点击揭晓。",
-  },
-  { label: "总结易错点", text: "请梳理本课程最容易混淆和出错的知识点，并给出对比。" },
-];
-
-/** Shown before a model is configured: concrete example exchanges instead of a setup manual. */
-const AI_EXAMPLES = [
-  {
-    tag: "概念答疑",
-    q: "泰勒展开为什么离展开点越远误差越大？",
-    a: "会先检索你笔记里的「泰勒公式」片段，再用余项 R_n(x) 解释展开点、阶数与精度的关系。",
-  },
-  {
-    tag: "自测出题",
-    q: "根据「高等数学」笔记出 3 道极限题",
-    a: "按笔记知识点出题并附答案解析，可一键「转为闪卡」，直接进入今日复习。",
-  },
-  {
-    tag: "易错对比",
-    q: "等价无穷小替换什么时候会算错？",
-    a: "把 sin x − x 这类加减法替换失效的情形整理成对比表，并标出笔记里的易错点。",
-  },
-];
-
-/** Pull the host (IP) out of a saved LAN sync URL such as http://192.168.1.20:19428. */
-function extractLanHost(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  try {
-    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-    const host = new URL(withScheme).hostname.replace(/^\[|\]$/g, "");
-    return host || null;
-  } catch {
-    const match = trimmed.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/);
-    return match ? match[0] : null;
-  }
-}
-
-/** Normalise the many `/models` response shapes into a deduplicated list of model ids. */
-function parseModelNames(raw: unknown): string[] {
-  if (!raw) return [];
-  const items: unknown[] = Array.isArray(raw)
-    ? raw
-    : typeof raw === "object" && raw !== null
-      ? (() => {
-          const obj = raw as Record<string, unknown>;
-          if (Array.isArray(obj.data)) return obj.data;
-          if (Array.isArray(obj.models)) return obj.models;
-          if (Array.isArray(obj.modelNames)) return obj.modelNames;
-          return [];
-        })()
-      : [];
-  const names = items
-    .map((item) => {
-      if (typeof item === "string") return item.trim();
-      if (typeof item === "object" && item !== null) {
-        const obj = item as Record<string, unknown>;
-        const id = obj.id ?? obj.name ?? obj.model ?? obj.model_id;
-        return typeof id === "string" ? id.trim() : "";
-      }
-      return "";
-    })
-    .filter(Boolean);
-  return Array.from(new Set(names));
-}
-
-/** Direct browser/WebView fallback when no native `list_ai_provider_models` command is registered. */
-async function fetchModelsDirect(baseUrl: string, apiKey?: string): Promise<string[]> {
-  const root = baseUrl.trim().replace(/\/+$/, "");
-  if (!root) return [];
-  const headers: Record<string, string> = {};
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-  const candidates = [
-    root.endsWith("/v1") ? `${root}/models` : `${root}/v1/models`,
-    `${root}/models`,
-    `${root.replace(/\/v1$/, "")}/api/tags`,
-  ];
-  let lastError: unknown = null;
-  for (const endpoint of Array.from(new Set(candidates))) {
-    try {
-      const res = await fetch(endpoint, { headers });
-      if (!res.ok) {
-        lastError = new Error(`HTTP ${res.status}`);
-        continue;
-      }
-      const json: unknown = await res.json();
-      const names = parseModelNames(json);
-      if (names.length > 0) return names;
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  if (lastError) throw lastError;
-  return [];
-}
-
-/** Calls `api.listAiProviderModels` when available, with Tauri/fetch fallbacks. */
-async function listProviderModels(
-  baseUrl: string,
-  apiKey?: string,
-  providerId?: string,
-): Promise<string[]> {
-  const modelsApi = api as typeof api & {
-    listAiProviderModels?: (
-      baseUrl: string,
-      apiKey?: string,
-      providerId?: string,
-    ) => Promise<unknown>;
-  };
-  if (typeof modelsApi.listAiProviderModels === "function") {
-    const raw = await modelsApi.listAiProviderModels(
-      baseUrl,
-      apiKey || undefined,
-      providerId || undefined,
-    );
-    const names = parseModelNames(raw);
-    if (names.length > 0) return names;
-  } else {
-    const raw = await invoke<unknown>("list_ai_provider_models", {
-      baseUrl,
-      apiKey: apiKey || null,
-      providerId: providerId || null,
-    }).catch(() => null);
-    const names = parseModelNames(raw);
-    if (names.length > 0) return names;
-  }
-  return fetchModelsDirect(baseUrl, apiKey || undefined);
-}
-
-// ---------------------------------------------------------------------------
-// Module-level AI stream store
-// Lives outside the component so switching tabs (unmounting AiPanel) never loses
-// an in-flight generation, its streamed text, or the message written afterwards.
-// ---------------------------------------------------------------------------
-
-interface AiStreamSnapshot {
-  convId: string | null;
-  streamId: string;
-  streamingText: string;
-  thinkingText: string;
-  startedAt: number;
-}
-
-type AiPanelStoreEvent =
-  | { type: "stream"; stream: AiStreamSnapshot | null }
-  | { type: "error"; message: string }
-  | { type: "message"; convId: string; message: AiMessage };
-
-type AiPanelStoreSubscriber = (event: AiPanelStoreEvent) => void;
-
-let activeAiStream: AiStreamSnapshot | null = null;
-let pendingStreamError: string | null = null;
-let streamBridgeAttempted = false;
-const panelStoreSubscribers = new Set<AiPanelStoreSubscriber>();
-
-function getActiveAiStreamSnapshot(): AiStreamSnapshot | null {
-  return activeAiStream ? { ...activeAiStream } : null;
-}
-
-function consumePendingStreamError(): string | null {
-  const err = pendingStreamError;
-  pendingStreamError = null;
-  return err;
-}
-
-function subscribeAiPanelStore(subscriber: AiPanelStoreSubscriber): () => void {
-  panelStoreSubscribers.add(subscriber);
-  return () => {
-    panelStoreSubscribers.delete(subscriber);
-  };
-}
-
-function emitPanelStoreEvent(event: AiPanelStoreEvent) {
-  panelStoreSubscribers.forEach((subscriber) => {
-    try {
-      subscriber(event);
-    } catch {
-      // A broken subscriber must never abort the in-flight request.
-    }
-  });
-}
-
-function emitStreamState() {
-  emitPanelStoreEvent({ type: "stream", stream: getActiveAiStreamSnapshot() });
-}
-
-function publishAiMessage(convId: string, message: AiMessage) {
-  emitPanelStoreEvent({ type: "message", convId, message });
-}
-
-function publishStreamError(message: string) {
-  if (panelStoreSubscribers.size === 0) {
-    // No AiPanel is mounted right now (user switched tabs): deliver on next mount.
-    pendingStreamError = message;
-    return;
-  }
-  emitPanelStoreEvent({ type: "error", message });
-}
-
-/** Registers the single app-wide `ai-stream` listener; safe to call on every mount. */
-function ensureStreamBridge() {
-  if (streamBridgeAttempted) return;
-  streamBridgeAttempted = true;
-  void listen<AiStreamEvent>("ai-stream", (event) => {
-    const payload = event.payload;
-    if (!payload || !activeAiStream || payload.streamId !== activeAiStream.streamId) return;
-    let next = activeAiStream;
-    if (payload.reasoningDelta) {
-      next = { ...next, thinkingText: next.thinkingText + payload.reasoningDelta };
-    }
-    if (payload.delta) {
-      next = { ...next, streamingText: next.streamingText + payload.delta };
-    }
-    if (next !== activeAiStream) {
-      activeAiStream = next;
-      emitStreamState();
-    }
-  }).catch(() => {
-    // listen is unavailable outside the Tauri runtime; sending will surface any real error.
-  });
-}
-
-interface StartAiStreamParams {
-  providerId: string;
-  courseId: string | null;
-  convId: string | null;
-  history: Array<{ role: string; content: string }>;
-  userText: string;
-  useRag: boolean;
-  teachingMode: AiTeachingMode;
-  onConversationCreated?: (conv: AiConversation) => void;
-  onRagTitles?: (titles: string[]) => void;
-}
-
-async function startAiStream(params: StartAiStreamParams): Promise<void> {
-  if (activeAiStream) return;
-  ensureStreamBridge();
-  const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  activeAiStream = {
-    convId: params.convId,
-    streamId,
-    streamingText: "",
-    thinkingText: "",
-    startedAt: Date.now(),
-  };
-  pendingStreamError = null;
-  emitStreamState();
-
-  try {
-    let convId = params.convId;
-    if (!convId) {
-      const conv = await api.createAiConversation(
-        params.courseId,
-        params.providerId,
-        params.userText.slice(0, 24),
-      );
-      convId = conv.id;
-      if (activeAiStream && activeAiStream.streamId === streamId) {
-        activeAiStream = { ...activeAiStream, convId };
-        emitStreamState();
-      }
-      params.onConversationCreated?.(conv);
-    }
-
-    const userMsg = await api.appendAiMessage(convId, "user", params.userText);
-    publishAiMessage(convId, userMsg);
-
-    let ragContext = "";
-    if (params.useRag) {
-      const rag = await api.buildAiRagContext(params.userText, params.courseId, 5);
-      params.onRagTitles?.(rag.matchedTitles);
-      ragContext = rag.contextText;
-    } else {
-      params.onRagTitles?.([]);
-    }
-
-    const systemPrompt = buildTeachingSystemPrompt(params.teachingMode, ragContext);
-    const history = [...params.history, { role: "user", content: params.userText }];
-
-    const reply = await api.aiChatCompletionStream(
-      streamId,
-      params.providerId,
-      [{ role: "system", content: systemPrompt }, ...history],
-      0.4,
-    );
-
-    // Persist first, then notify mounted panels so the finished answer shows up
-    // immediately even if the user switched away and came back mid-stream.
-    const assistantMsg = await api.appendAiMessage(convId, "assistant", reply);
-    publishAiMessage(convId, assistantMsg);
-  } catch (err) {
-    publishStreamError(errorDetail(err));
-  } finally {
-    if (activeAiStream && activeAiStream.streamId === streamId) {
-      activeAiStream = null;
-    }
-    emitStreamState();
-  }
-}
+import {
+  AI_EXAMPLES,
+  HARNESS_PROVIDER_ID,
+  HARNESS_WORKERS,
+  MODEL_PRESETS,
+  QUICK_PROMPTS,
+  TEACHING_MODES,
+  consumePendingStreamError,
+  ensureStreamBridge,
+  extractLanHost,
+  getActiveAiStreamSnapshot,
+  listProviderModels,
+  parseModelNames,
+  startAiStream,
+  subscribeAiPanelStore,
+  type AiStreamSnapshot,
+  type AiTeachingMode,
+  type ModelPresetId,
+} from "./ai/aiStreamStore";
 
 export function AiPanel({
   courses,
@@ -486,13 +97,27 @@ export function AiPanel({
   onSendToHarness,
   refreshKey = 0,
   promptSeed = null,
+  feynmanSeed = null,
+  notes = [],
+  flashcards = [],
+  documents = [],
+  onOpenWebUrl,
+  onToast,
 }: AiPanelProps) {
   const isMobilePlatform = platform === "android" || platform === "ios";
+  const [aiMode, setAiMode] = useState<AiPanelMode>(() => (feynmanSeed ? "feynman" : "chat"));
+  const handledFeynmanSeedRef = useRef(feynmanSeed?.nonce ?? 0);
   const [providers, setProviders] = useState<AiProvider[]>([]);
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [activeProviderId, setActiveProviderId] = useState<string>("");
   const [providerFormOpen, setProviderFormOpen] = useState(false);
   const [setupHint, setSetupHint] = useState<string | null>(null);
+  const [ollamaProbe, setOllamaProbe] = useState<{
+    status: "idle" | "probing" | "ok" | "empty" | "error";
+    origin?: string;
+    models: string[];
+    message?: string;
+  }>({ status: "idle", models: [] });
 
   const [pName, setPName] = useState("");
   const [pType, setPType] = useState<AiProviderType>("openai_compatible");
@@ -587,10 +212,18 @@ export function AiPanel({
     if (!promptSeed || promptSeed.nonce === handledPromptSeedRef.current) return;
     handledPromptSeedRef.current = promptSeed.nonce;
     if (!promptSeed.text.trim()) return;
+    setAiMode("chat");
     setPrompt((prev) => (prev.trim() ? `${promptSeed.text}\n\n${prev}` : promptSeed.text));
     const timer = window.setTimeout(() => promptInputRef.current?.focus(), 60);
     return () => window.clearTimeout(timer);
   }, [promptSeed]);
+
+  // v2.0 Batch 2：知识地图「发起费曼抽查」带来的 feynmanSeed（nonce 变化）→ 切到费曼考官页签。
+  useEffect(() => {
+    if (!feynmanSeed || feynmanSeed.nonce === handledFeynmanSeedRef.current) return;
+    handledFeynmanSeedRef.current = feynmanSeed.nonce;
+    setAiMode("feynman");
+  }, [feynmanSeed]);
 
   // Re-read providers after a sync/import brought configs from another device.
   const providersRefreshKeyRef = useRef(refreshKey);
@@ -693,11 +326,166 @@ export function AiPanel({
     }
   };
 
-  const openPresetForm = (kind: "ollama" | "gateway") => {
+  const openPresetForm = (kind: "ollama" | "gateway" | ModelPresetId) => {
     lanPresetSeqRef.current += 1;
     setTestResult(null);
+    setErrorMsg(null);
     applyPreset(kind);
     setProviderFormOpen(true);
+  };
+
+  const handleProbeOllama = async () => {
+    if (ollamaProbe.status === "probing") return;
+    setErrorMsg(null);
+    setOllamaProbe({ status: "probing", models: [] });
+    const origins: string[] = [];
+    if (isMobilePlatform) {
+      try {
+        const lan = await api.getLanClientConfig();
+        const host = extractLanHost(lan?.url ?? "");
+        if (host) origins.push(`http://${host}:11434`);
+      } catch {
+        // 未保存局域网同步配置，继续尝试默认地址
+      }
+    }
+    if (!origins.includes("http://127.0.0.1:11434")) origins.push("http://127.0.0.1:11434");
+
+    let connectedOrigin: string | null = null;
+    let models: string[] = [];
+    for (const origin of origins) {
+      try {
+        const raw = await api.fetchTimetableUrl(`${origin}/api/tags`);
+        const parsed = JSON.parse(raw) as unknown;
+        connectedOrigin = origin;
+        models = parseModelNames(parsed);
+        break;
+      } catch {
+        // 继续尝试下一个候选地址
+      }
+    }
+    if (!connectedOrigin) {
+      setOllamaProbe({
+        status: "error",
+        models: [],
+        message:
+          "未检测到可用的 Ollama（默认端口 11434）。请先安装并启动 Ollama：桌面端在终端运行 ollama serve；若 Ollama 装在另一台电脑，请设置 OLLAMA_HOST=0.0.0.0 并确认电脑局域网 IP 可访问。",
+      });
+      onToast?.("info", "未检测到 Ollama，请查看本机安装 / 启动指引");
+      return;
+    }
+    setEditingProviderId(null);
+    setPName(isMobilePlatform ? "电脑上的 Ollama" : "本地 Ollama");
+    setPType("ollama");
+    setPBaseUrl(`${connectedOrigin}/v1`);
+    setPApiKey("ollama");
+    setPIsDefault(true);
+    setTestResult(null);
+    setProviderFormOpen(true);
+    if (models.length === 0) {
+      setPulledModels([]);
+      setOllamaProbe({
+        status: "empty",
+        origin: connectedOrigin,
+        models: [],
+        message: `已连接 Ollama（${connectedOrigin}），但还没有安装模型。请在终端运行 ollama pull qwen2.5:7b 后再点一次「一键探测 Ollama」。`,
+      });
+      setSetupHint("Ollama 服务已启动，但模型列表为空；请先拉取一个模型。");
+      return;
+    }
+    setPModel(models[0]);
+    setPulledModels(models);
+    setOllamaProbe({
+      status: "ok",
+      origin: connectedOrigin,
+      models,
+      message: `已检测到 Ollama（${connectedOrigin}），发现 ${models.length} 个模型，已填入 ${models[0]}`,
+    });
+    setSetupHint(
+      `已从 ${connectedOrigin} 探测到 ${models.length} 个模型，已填入 ${models[0]}；可直接点「保存并设为默认」或继续微调。`,
+    );
+    onToast?.("success", `发现 ${models.length} 个 Ollama 模型，已填入 ${models[0]}`);
+  };
+
+  const handleQuickSaveOllamaDefault = async () => {
+    if (ollamaProbe.status !== "ok" || !ollamaProbe.origin || savingProvider) return;
+    const model = pModel.trim() || ollamaProbe.models[0];
+    if (!model) return;
+    setErrorMsg(null);
+    setSavingProvider(true);
+    try {
+      const saved = await api.saveAiProvider({
+        name: isMobilePlatform ? "电脑上的 Ollama" : "本地 Ollama",
+        providerType: "ollama",
+        baseUrl: `${ollamaProbe.origin}/v1`,
+        model,
+        apiKey: "ollama",
+        isDefault: true,
+      });
+      await refreshProviders();
+      setActiveProviderId(saved.id);
+      closeProviderForm();
+      setPName("");
+      setPBaseUrl("");
+      setPModel("");
+      setPApiKey("");
+      setPIsDefault(true);
+      setOllamaProbe({
+        status: "ok",
+        origin: ollamaProbe.origin,
+        models: ollamaProbe.models,
+        message: `已保存为默认模型：${saved.name} · ${model}`,
+      });
+      onToast?.("success", `已保存并设为默认：${saved.name} · ${model}`);
+    } catch (err) {
+      setErrorMsg(`保存 Ollama 配置失败：${errorDetail(err)}`);
+    } finally {
+      setSavingProvider(false);
+    }
+  };
+
+  const handleTestAndSaveDefault = async () => {
+    if (savingProvider) return;
+    if (!pName.trim() || !pBaseUrl.trim() || !pModel.trim()) {
+      setErrorMsg("请先选择厂商预设并填写配置名称、Base URL 与模型名，再点「测通并设为默认」");
+      return;
+    }
+    setErrorMsg(null);
+    setSavingProvider(true);
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const saved = await api.saveAiProvider({
+        ...(editingProviderId ? { id: editingProviderId } : {}),
+        name: pName,
+        providerType: pType,
+        baseUrl: pBaseUrl,
+        model: pModel,
+        apiKey: pApiKey,
+        isDefault: true,
+      });
+      await refreshProviders();
+      setActiveProviderId(saved.id);
+      closeProviderForm();
+      try {
+        await api.aiChatCompletion(saved.id, [{ role: "user", content: "ping" }], 0);
+        setTestResult({
+          ok: true,
+          message: `测通成功并已设为默认：${saved.name} · ${saved.model} 已正常响应`,
+        });
+        onToast?.("success", "API 连通测试成功，已设为默认模型");
+      } catch (err) {
+        setTestResult({
+          ok: false,
+          message: `已保存并设为默认，但连通失败：${errorDetail(err)}`,
+        });
+        onToast?.("error", "已保存配置，但连通测试失败，请检查 API Key / Base URL / 模型名");
+      }
+    } catch (err) {
+      setErrorMsg(errorDetail(err));
+    } finally {
+      setSavingProvider(false);
+      setTesting(false);
+    }
   };
 
   const closeProviderForm = () => {
@@ -1032,29 +820,33 @@ export function AiPanel({
               AI 学习助教（自动关联本课笔记）
             </h2>
             <p className="mt-0.5 text-xs text-ink-400">
-              支持接入本地 Ollama（0 费用）或任意 OpenAI 兼容订阅网关，先检索相关笔记片段再提问
+              {aiMode === "feynman"
+                ? "费曼考官：费曼复述 / 错题变式 / 5 题闯关三种抽查模式，支持自带 AI 流式考官与 0 API 费免费网页 AI 双轨，考后一键补漏回流知识地图"
+                : "自由问答：支持接入本地 Ollama（0 费用）或任意 OpenAI 兼容订阅网关，先检索相关笔记片段再提问"}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="ai-toggle-harness"
-            onClick={() => {
-              if (harnessMode) {
-                setActiveProviderId(providers[0]?.id ?? "");
-                setTestResult(null);
-              } else {
-                setActiveProviderId(HARNESS_PROVIDER_ID);
-                setProviderFormOpen(false);
-                setSetupHint(null);
-              }
-            }}
-            className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/25 bg-emerald-500/[0.07] px-2.5 py-1.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/[0.14]"
-          >
-            <ArrowUpRightIcon className="h-3.5 w-3.5" />
-            {harnessMode ? "切回模型问答" : "切到 Harness 引擎"}
-          </button>
+          {aiMode === "chat" && (
+            <button
+              type="button"
+              data-testid="ai-toggle-harness"
+              onClick={() => {
+                if (harnessMode) {
+                  setActiveProviderId(providers[0]?.id ?? "");
+                  setTestResult(null);
+                } else {
+                  setActiveProviderId(HARNESS_PROVIDER_ID);
+                  setProviderFormOpen(false);
+                  setSetupHint(null);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/25 bg-emerald-500/[0.07] px-2.5 py-1.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/[0.14]"
+            >
+              <ArrowUpRightIcon className="h-3.5 w-3.5" />
+              {harnessMode ? "切回模型问答" : "切到 Harness 引擎"}
+            </button>
+          )}
           {hasProvider && (
             <>
               <button
@@ -1071,18 +863,208 @@ export function AiPanel({
               >
                 {providerFormOpen ? "收起配置" : "配置模型 / 网关"}
               </button>
-              <button
-                type="button"
-                onClick={() => void handleNewConversation()}
-                className="btn-primary !px-3 !py-1.5 text-xs"
-              >
-                <PlusIcon className="h-3.5 w-3.5" />
-                新对话
-              </button>
+              {aiMode === "chat" && (
+                <button
+                  type="button"
+                  onClick={() => void handleNewConversation()}
+                  className="btn-primary !px-3 !py-1.5 text-xs"
+                >
+                  <PlusIcon className="h-3.5 w-3.5" />
+                  新对话
+                </button>
+              )}
             </>
           )}
         </div>
       </div>
+
+      {/* v2.0 Batch 2：AI 助教顶部分段切换 自由问答 | 费曼考官（不新增顶栏主 Tab） */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="AI 助教模式"
+          data-testid="ai-mode-switch"
+          className="inline-flex gap-0.5 rounded-xl border border-ink-900/10 bg-paper-50/80 p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={aiMode === "chat"}
+            data-testid="ai-mode-chat"
+            onClick={() => setAiMode("chat")}
+            className={`inline-flex min-h-[36px] items-center justify-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition [@media(pointer:coarse)]:min-h-[44px] ${
+              aiMode === "chat"
+                ? "bg-ink-900 text-paper-50 shadow-sm"
+                : "text-ink-600 hover:bg-ink-900/[0.05] hover:text-ink-900"
+            }`}
+          >
+            <SparkleIcon className="h-3.5 w-3.5" />
+            自由问答
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={aiMode === "feynman"}
+            data-testid="ai-mode-feynman"
+            onClick={() => setAiMode("feynman")}
+            className={`inline-flex min-h-[36px] items-center justify-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition [@media(pointer:coarse)]:min-h-[44px] ${
+              aiMode === "feynman"
+                ? "bg-violet-600 text-white shadow-sm"
+                : "text-ink-600 hover:bg-violet-600/[0.07] hover:text-violet-800"
+            }`}
+          >
+            🎓 费曼考官
+          </button>
+        </div>
+        <span className="text-meta text-ink-400">
+          {aiMode === "feynman"
+            ? "先选薄弱点或自定义主题 → 双通道开考 → 评分 + 补漏卡一键回流"
+            : "基于本课笔记 RAG 问答，可随时切到费曼考官做抽查"}
+        </span>
+      </div>
+
+      {aiMode === "chat" && (providerFormOpen || showUnconfigured) && (
+        <div
+          data-testid="ai-quickstart-cards"
+          className="mt-4 rounded-2xl border border-violet-500/20 bg-violet-600/[0.04] p-3"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-1">
+            <p className="text-xs font-bold text-ink-900">3 秒选择适合你的 AI 方案</p>
+            <span className="text-meta text-ink-400">三种方案任选其一，也可在下方手动填写</span>
+          </div>
+          <div className="mt-2.5 grid gap-2 md:grid-cols-3">
+            <div
+              data-testid="ai-quickstart-free"
+              className="flex flex-col justify-between rounded-xl border border-emerald-600/20 bg-paper-50/80 p-2.5"
+            >
+              <div>
+                <p className="text-xs font-bold text-emerald-800">① 0 费用免 API</p>
+                <p className="mt-1 text-meta leading-relaxed text-ink-500">
+                  免费网页 AI / 费曼考官免 API 模式，无需申请 Key，零费用可用
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="ai-quickstart-free-btn"
+                onClick={() => {
+                  setAiMode("feynman");
+                  onToast?.("info", "已切到费曼考官免 API 模式：无需申请 Key，零费用可用");
+                }}
+                className="mt-2 inline-flex w-full items-center justify-center rounded-lg border border-emerald-600/30 bg-emerald-600/10 px-2.5 py-1.5 text-meta font-semibold text-emerald-800 transition hover:bg-emerald-600/20"
+              >
+                切到费曼考官免 API 模式
+              </button>
+            </div>
+
+            <div
+              data-testid="ai-quickstart-ollama"
+              className="flex flex-col rounded-xl border border-violet-500/20 bg-paper-50/80 p-2.5"
+            >
+              <p className="text-xs font-bold text-violet-800">② 本机 / 局域网免费离线</p>
+              <p className="mt-1 text-meta leading-relaxed text-ink-500">
+                Ollama 一键探测，0 费用，笔记不出本机 / 局域网
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="ai-ollama-probe"
+                  disabled={ollamaProbe.status === "probing"}
+                  onClick={() => void handleProbeOllama()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-violet-500/30 bg-violet-600/10 px-2.5 py-1.5 text-meta font-semibold text-violet-800 transition hover:bg-violet-600/20 disabled:opacity-60"
+                >
+                  {ollamaProbe.status === "probing" ? (
+                    <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                  ) : null}
+                  {ollamaProbe.status === "probing" ? "探测中…" : "一键探测 Ollama"}
+                </button>
+                {ollamaProbe.status === "ok" && (
+                  <>
+                    <select
+                      data-testid="ai-ollama-models"
+                      value={pModel}
+                      onChange={(e) => setPModel(e.target.value)}
+                      aria-label="选择 Ollama 模型"
+                      className="field min-w-0 flex-1 !py-1 font-mono text-meta"
+                    >
+                      {ollamaProbe.models.map((model) => (
+                        <option key={model} value={model}>
+                          {model}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="ai-ollama-save-default"
+                      disabled={savingProvider}
+                      onClick={() => void handleQuickSaveOllamaDefault()}
+                      className="rounded-lg bg-violet-600 px-2.5 py-1.5 text-meta font-semibold text-white transition hover:bg-violet-700 disabled:opacity-60"
+                    >
+                      {savingProvider ? "保存中…" : "一键保存为默认"}
+                    </button>
+                  </>
+                )}
+              </div>
+              {ollamaProbe.message && (
+                <p
+                  data-testid="ai-ollama-probe-status"
+                  className={`mt-1.5 text-meta leading-relaxed ${
+                    ollamaProbe.status === "ok"
+                      ? "text-emerald-700"
+                      : ollamaProbe.status === "error" || ollamaProbe.status === "empty"
+                        ? "text-amber-800"
+                        : "text-ink-500"
+                  }`}
+                >
+                  {ollamaProbe.message}
+                </p>
+              )}
+              {ollamaProbe.status === "error" && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <span className="text-meta text-ink-400">
+                    安装后执行 ollama serve，并先 ollama pull qwen2.5:7b
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="ai-ollama-download"
+                    onClick={() => {
+                      if (onOpenWebUrl) onOpenWebUrl("https://ollama.com/download", "Ollama 下载与安装", true);
+                      else void api.openExternalUrl("https://ollama.com/download").catch(() => undefined);
+                    }}
+                    className="text-meta font-semibold text-violet-700 underline decoration-dotted underline-offset-2"
+                  >
+                    打开下载页
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div
+              data-testid="ai-quickstart-api"
+              className="flex flex-col justify-between rounded-xl border border-amber-500/25 bg-paper-50/80 p-2.5"
+            >
+              <div>
+                <p className="text-xs font-bold text-amber-800">③ API 密钥直连</p>
+                <p className="mt-1 text-meta leading-relaxed text-ink-500">
+                  已有 API Key：选一个厂商预设，表单旁会附上指引，可一键「测通并设为默认」
+                </p>
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {MODEL_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`ai-quickstart-preset-${preset.id}`}
+                      onClick={() => openPresetForm(preset.id)}
+                      className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-1 text-meta font-semibold text-amber-900 hover:bg-amber-500/20"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {providerFormOpen && (
         <form
@@ -1222,7 +1204,17 @@ export function AiPanel({
               />
               设为默认模型
             </label>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="ai-save-test-default"
+                disabled={savingProvider || testing}
+                onClick={() => void handleTestAndSaveDefault()}
+                title="保存当前配置并设为默认模型，随后发送一条 ping 测试连通性"
+                className="rounded-lg border border-ocean-500/35 bg-ocean-500/10 px-2.5 py-1.5 text-meta font-semibold text-ocean-800 transition hover:bg-ocean-500/20 disabled:opacity-60"
+              >
+                {testing ? "测通中…" : "测通并设为默认"}
+              </button>
               <button
                 type="button"
                 onClick={closeProviderForm}
@@ -1276,6 +1268,34 @@ export function AiPanel({
         </form>
       )}
 
+      {aiMode === "feynman" ? (
+        <FeynmanExaminerPanel
+          courses={courses}
+          selectedCourseId={selectedCourseId}
+          notes={notes}
+          flashcards={flashcards}
+          documents={documents}
+          seed={feynmanSeed}
+          providers={providers}
+          activeProviderId={activeProviderId}
+          onSelectProvider={(id) => {
+            setActiveProviderId(id);
+            setTestResult(null);
+          }}
+          onTestConnection={() => void handleTestConnection()}
+          testingConnection={testing}
+          testResult={testResult}
+          onOpenProviderForm={() => {
+            setSetupHint(null);
+            setProviderFormOpen(true);
+          }}
+          onSaveAsNote={onSaveAsNote}
+          onSaveAsFlashcard={onSaveAsFlashcard}
+          onOpenWebUrl={onOpenWebUrl}
+          onToast={onToast}
+        />
+      ) : (
+        <>
       {(hasProvider || harnessMode) && (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-900/10 bg-paper-50/55 px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
@@ -1700,6 +1720,8 @@ export function AiPanel({
               ? "当前使用本地 Ollama：检索到的笔记片段仅在本机处理，不会离开设备。"
               : "隐私提示：提问时会将检索到的相关笔记片段发送给当前所选的模型服务。"}
       </p>
+        </>
+      )}
 
       {flashcardDraft && (
         <div

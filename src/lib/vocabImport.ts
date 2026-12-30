@@ -6,13 +6,13 @@
 //   3. 只解析用户自己提供的开源词表文件，**不内置任何版权词库**（MIT 合规）。
 //
 // 数据流：文件文本 → parse* → buildVocabPreview（按单词去重）→ VocabEntry[]
-//        → vocabDraft(entry, courseId) → 逐条调用既有 createFlashcard。
+//        → vocabDraft(entry, courseId, bookTag?) → 分块调用 create_flashcards_batch。
 
 /** 单词本闪卡统一打的标签：单词本模式靠它把「单词」与「学科闪卡」分开。 */
 export const VOCAB_TAG = "单词";
 
-/** 单次导入上限，避免一次写崩 SQLite 或让预览列表爆炸。 */
-export const VOCAB_IMPORT_LIMIT = 500;
+/** 单次导入上限：整本 6,000～20,000 词词书一次导完（分块批量落库）。 */
+export const VOCAB_IMPORT_LIMIT = 20000;
 
 /** 超过这个长度的「单词」基本可以确定是列错位，按无效处理。 */
 export const VOCAB_MAX_WORD_CHARS = 64;
@@ -898,8 +898,17 @@ export function vocabBackMarkdown(entry: VocabEntry): string {
   return parts.join("\n\n");
 }
 
-export function vocabDraft(entry: VocabEntry, courseId: string): VocabFlashcardDraft {
-  const tags = [VOCAB_TAG, ...entry.tags.map((tag) => tag.trim()).filter(Boolean)];
+export function vocabDraft(
+  entry: VocabEntry,
+  courseId: string,
+  bookTag?: string | null,
+): VocabFlashcardDraft {
+  const extraTag = String(bookTag ?? "").trim();
+  const tags = [
+    VOCAB_TAG,
+    ...(extraTag ? [extraTag] : []),
+    ...entry.tags.map((tag) => tag.trim()).filter(Boolean),
+  ];
   return {
     courseId,
     frontMd: vocabFrontMarkdown(entry),

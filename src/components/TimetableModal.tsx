@@ -4,7 +4,9 @@ import { saveExportBlob } from "../lib/exportFile";
 import { errorMessage } from "../lib/format";
 import {
   DEFAULT_PERIODS,
+  PERIOD_PRESETS,
   WEEKDAY_LABELS,
+  applyPeriodPreset,
   exportTimetableToIcs,
   getCurrentSemesterWeek,
   hhmmToMinutes,
@@ -17,6 +19,7 @@ import {
   parseIcsTimetable,
   parseWakeUpOrCsvTimetable,
   pickSlotColor,
+  type PeriodPresetId,
   type PeriodTime,
   type TimetableConfig,
   type TimetableSlot,
@@ -402,6 +405,16 @@ export function TimetableModal({
     setNotice({ ok: true, text: `已按每节 ${dur} 分钟 + 课间 ${gap} 分钟顺延全部节次，点击「保存作息」后生效` });
   };
 
+  const handleApplyPeriodPreset = (presetId: PeriodPresetId) => {
+    const preset = PERIOD_PRESETS.find((item) => item.id === presetId);
+    if (!preset) return;
+    setPeriodDraft(applyPeriodPreset(presetId));
+    setNotice({
+      ok: true,
+      text: `已套用「${preset.label}」作息时间（${preset.periods.length} 节），可继续微调后点击「保存作息」`,
+    });
+  };
+
   const handleSavePeriods = async () => {
     if (busy) return;
     const badIndex = periodDraft.findIndex(
@@ -621,19 +634,7 @@ export function TimetableModal({
               }}
               className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
             >
-              导入 ICS / CSV
-            </button>
-            <button
-              type="button"
-              data-testid="timetable-ai-import-btn"
-              onClick={() => {
-                setNotice(null);
-                setMode("ai-image");
-              }}
-              className="inline-flex items-center gap-1 rounded-xl border border-ocean-500/35 bg-ocean-500/10 px-2.5 py-1.5 text-xs font-semibold text-ocean-800 hover:bg-ocean-500/20"
-            >
-              <SparkleIcon className="h-3.5 w-3.5" />
-              AI 截图识图
+              导入课表
             </button>
             <button
               type="button"
@@ -648,21 +649,11 @@ export function TimetableModal({
             </button>
             <button
               type="button"
-              data-testid="timetable-web-import-btn"
-              onClick={() => {
-                setNotice(null);
-                setMode("web-import");
-              }}
-              className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
-            >
-              网页导入
-            </button>
-            <button
-              type="button"
+              data-testid="timetable-export-btn"
               onClick={() => void handleExportIcs()}
               className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-600 hover:bg-ink-900/[0.04]"
             >
-              导出 .ics
+              导出
             </button>
             <button
               type="button"
@@ -1060,6 +1051,30 @@ export function TimetableModal({
                 </div>
               </div>
 
+              <div
+                data-testid="timetable-period-presets"
+                className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] p-2.5"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-1">
+                  <p className="text-meta font-semibold text-ocean-800">高校通用作息一键套用</p>
+                  <p className="text-meta text-ink-400">点击立即填入全部 12 节，可继续微调后保存</p>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {PERIOD_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`timetable-period-preset-${preset.id}`}
+                      title={preset.description}
+                      onClick={() => handleApplyPeriodPreset(preset.id)}
+                      className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:border-ocean-500/40 hover:bg-ocean-500/10 hover:text-ocean-800"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex flex-wrap items-end gap-2 rounded-xl border border-ink-900/10 bg-paper-100/60 p-2.5">
                 <button
                   type="button"
@@ -1168,6 +1183,42 @@ export function TimetableModal({
               <p className="text-meta text-ink-400">
                 提示：这里只调整上下课时间，不会改动已录入课程的周次/节次；保存时会自动校验格式、重排节次序号并消除时间重叠。
               </p>
+            </div>
+          )}
+
+          {(mode === "import" || mode === "web-import" || mode === "ai-image") && (
+            <div
+              data-testid="timetable-import-tabs"
+              className="mb-3 flex flex-wrap items-center gap-1.5 rounded-2xl border border-ink-900/10 bg-paper-100/60 p-1.5"
+            >
+              {(
+                [
+                  { id: "web-import", testId: "timetable-import-tab-web", label: "网页导入" },
+                  { id: "import", testId: "timetable-import-tab-file", label: "文件 · 文本" },
+                  { id: "ai-image", testId: "timetable-import-tab-ai", label: "AI 识图" },
+                ] as const
+              ).map((tab) => {
+                const active = mode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={tab.testId}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setNotice(null);
+                      setMode(tab.id);
+                    }}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                      active
+                        ? "bg-ink-900 text-paper-50 shadow-sm"
+                        : "text-ink-600 hover:bg-ink-900/[0.06]"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -1301,7 +1352,10 @@ export function TimetableModal({
           )}
 
           {mode === "import" && (
-            <div className="space-y-3 rounded-2xl border border-ink-900/10 bg-paper-50 p-4">
+            <div
+              data-testid="timetable-import-panel"
+              className="space-y-3 rounded-2xl border border-ink-900/10 bg-paper-50 p-4"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="font-display text-sm font-bold text-ink-900">
@@ -1406,7 +1460,10 @@ export function TimetableModal({
           )}
 
           {mode === "ai-image" && (
-            <div className="mx-auto max-w-xl space-y-3 rounded-2xl border border-ink-900/10 bg-paper-50 p-4">
+            <div
+              data-testid="timetable-ai-image-panel"
+              className="mx-auto max-w-xl space-y-3 rounded-2xl border border-ink-900/10 bg-paper-50 p-4"
+            >
               <div className="flex items-center justify-between">
                 <div>
                   <h3 className="font-display text-sm font-bold text-ink-900">AI 课表截图识图导入</h3>

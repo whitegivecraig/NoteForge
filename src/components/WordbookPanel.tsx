@@ -1,7 +1,7 @@
 // v1.2 单词本练习台：速刷 / 例句挖空 / 拼写默写三种模式共用一条 FSRS 队列。
 // 数据层全部复用 `src/lib/vocab.ts`（词条解析、挖空、判题）+ `src/lib/spellDiff.ts`（逐字差异），
 // 朗读走 `src/components/SpeakButton.tsx`（离线 TTS）。
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { Flashcard } from "../lib/api";
 import { diffSpellingLetters, type SpellingDiff } from "../lib/spellDiff";
 import {
@@ -149,17 +149,27 @@ export function WordbookPanel({
 
   // 卡片集合变化（导入 / 删除 / 评分后到期时间变了）时同步队列：保留已排好的顺序与进度，
   // 只移除消失的卡、追加新卡，避免刚评完一张就被重新排序跳回第一张。
-  const orderKey = cards.map((card) => card.id).join("|");
+  // 万词词库关键：orderKey 只在 cards 引用变化时重算；同步用 Set 做 O(n)，避免 20,000 词 O(n²) 卡死。
+  const orderKey = useMemo(() => cards.map((card) => card.id).join("|"), [cards]);
+  const syncedOrderKeyRef = useRef<string | null>(null);
   useEffect(() => {
+    // 首次渲染的 queue 已由 state 初始化按同一份 cards 构建，跳过重复排序。
+    if (syncedOrderKeyRef.current === null) {
+      syncedOrderKeyRef.current = orderKey;
+      return;
+    }
+    syncedOrderKeyRef.current = orderKey;
     const ordered = buildVocabQueue(cards, {
       limit: cards.length,
       includeFuture: true,
     }).map((card) => card.id);
+    const orderedSet = new Set(ordered);
     setQueue((prev) => {
       const kept = prev.filter(
-        (id) => ordered.includes(id) || reviewedIdsRef.current.has(id),
+        (id) => orderedSet.has(id) || reviewedIdsRef.current.has(id),
       );
-      const appended = ordered.filter((id) => !kept.includes(id));
+      const keptSet = new Set(kept);
+      const appended = ordered.filter((id) => !keptSet.has(id));
       const next = [...kept, ...appended];
       if (next.length === prev.length && next.every((id, i) => id === prev[i])) return prev;
       return next;
@@ -171,7 +181,7 @@ export function WordbookPanel({
   const currentCard = cards.find((card) => card.id === currentId) ?? null;
   const entry = currentCard ? parseVocabCard(currentCard) : null;
   const modeMeta = MODES.find((item) => item.id === mode) ?? MODES[0];
-  const dueCount = cards.filter((card) => isVocabDueNow(card)).length;
+  const dueCount = useMemo(() => cards.filter((card) => isVocabDueNow(card)).length, [cards]);
   const finished = queue.length > 0 && index >= queue.length;
 
   // 换词 / 换模式：清掉上一题的揭晓、输入与判定，避免答案串词。

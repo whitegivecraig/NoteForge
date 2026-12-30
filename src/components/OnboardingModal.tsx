@@ -5,6 +5,7 @@ import {
   markOnboardingDone,
   type OnboardingIconKey,
 } from "../lib/onboarding";
+import { STARTER_PROFILES, type StarterProfileId } from "../lib/starterProfiles";
 import {
   BookOpenIcon,
   CheckIcon,
@@ -18,6 +19,9 @@ import {
 interface OnboardingModalProps {
   /** Called after the guide is skipped or finished (the flag is written first). */
   onClose: () => void;
+  /** v2.0 Batch 4：当前没有任何真实学科课程时，在第 1 步展示一键开局卡片。 */
+  showStarterProfiles?: boolean;
+  onApplyStarterProfile?: (profileId: StarterProfileId) => Promise<void> | void;
 }
 
 const STEP_ICONS: Record<OnboardingIconKey, typeof BookOpenIcon> = {
@@ -32,8 +36,13 @@ const STEP_ICONS: Record<OnboardingIconKey, typeof BookOpenIcon> = {
  * Shown only once (localStorage flag in lib/onboarding.ts); reopenable from
  * 设置 → 偏好 → 新手引导.
  */
-export function OnboardingModal({ onClose }: OnboardingModalProps) {
+export function OnboardingModal({
+  onClose,
+  showStarterProfiles = false,
+  onApplyStarterProfile,
+}: OnboardingModalProps) {
   const [stepIndex, setStepIndex] = useState(0);
+  const [starterBusy, setStarterBusy] = useState<StarterProfileId | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const total = ONBOARDING_STEPS.length;
   const step = ONBOARDING_STEPS[clampOnboardingStep(stepIndex, total)];
@@ -43,6 +52,17 @@ export function OnboardingModal({ onClose }: OnboardingModalProps) {
   const finish = () => {
     markOnboardingDone();
     onClose();
+  };
+
+  const handlePickStarter = async (profileId: StarterProfileId) => {
+    if (!onApplyStarterProfile || starterBusy) return;
+    setStarterBusy(profileId);
+    try {
+      await onApplyStarterProfile(profileId);
+      finish();
+    } finally {
+      setStarterBusy(null);
+    }
   };
 
   useEffect(() => {
@@ -81,7 +101,7 @@ export function OnboardingModal({ onClose }: OnboardingModalProps) {
         aria-labelledby="onboarding-title"
         tabIndex={-1}
         data-testid="onboarding-modal"
-        className="w-full max-w-lg animate-fade-up rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift outline-none sm:p-6"
+        className="max-h-[92dvh] w-full max-w-lg animate-fade-up overflow-y-auto rounded-2xl border border-ink-900/15 bg-paper-50 p-4 shadow-lift outline-none sm:p-6"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
@@ -134,6 +154,40 @@ export function OnboardingModal({ onClose }: OnboardingModalProps) {
             </li>
           ))}
         </ul>
+
+        {step.id === "course" && showStarterProfiles && onApplyStarterProfile && (
+          <div
+            data-testid="onboarding-starter-profiles"
+            className="mt-3 rounded-2xl border border-dashed border-ocean-500/30 bg-ocean-500/[0.05] p-2.5"
+          >
+            <div className="flex flex-wrap items-baseline justify-between gap-1">
+              <p className="text-xs font-bold text-ink-900">10 秒一键开局</p>
+              <span className="text-meta text-ink-400">也可以跳过或自己新建课程</span>
+            </div>
+            <div className="mt-2 grid gap-1.5 sm:grid-cols-3">
+              {STARTER_PROFILES.map((profile) => (
+                <button
+                  key={profile.id}
+                  type="button"
+                  data-testid={`onboarding-starter-${profile.id}`}
+                  disabled={Boolean(starterBusy)}
+                  onClick={() => void handlePickStarter(profile.id)}
+                  className="flex min-w-0 flex-col items-start rounded-xl border border-ink-900/10 bg-paper-50/90 p-2 text-left transition hover:border-ocean-500/35 hover:bg-paper-50 disabled:opacity-60"
+                >
+                  <span className="text-meta font-bold text-ink-900">
+                    {profile.emoji} {profile.label}
+                  </span>
+                  <span className="mt-0.5 text-meta leading-snug text-ink-500">
+                    {profile.courseNames.join(" · ")}
+                  </span>
+                  <span className="mt-1 text-meta font-semibold text-ocean-700">
+                    {starterBusy === profile.id ? "创建中…" : "一键创建 →"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-0.5" role="group" aria-label="引导步骤">

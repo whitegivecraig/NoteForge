@@ -1,572 +1,20 @@
-// NoteForge QA smoke test (NF-017)
-// -----------------------------------------------------------------------------
-// Drives the production build (`dist/`) in a headless Edge/Chrome via raw CDP with a
-// mocked Tauri IPC backend, then asserts the UI behaviours that kept regressing in
-// UX reviews. No Playwright dependency: uses Node 22's built-in WebSocket + fetch.
-//
-// Usage: `npm run qa` (builds first) or `node qa/smoke.mjs` (uses existing dist/).
-
-import { spawn } from "node:child_process";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import {
+  DIST,
+  VIEWPORT,
+  connectCdp,
+  findBrowser,
+  freePort,
+  sleep,
+  startStaticServer,
+  waitForHttp,
+} from "./smoke/cdp.mjs";
+import { MOCK_BACKEND } from "./smoke/mockBackend.mjs";
+import { runV12ToV20Smoke } from "./smoke/v12_v20.mjs";
 
-const ROOT = process.cwd();
-const DIST = path.join(ROOT, "dist");
-const VIEWPORT = { width: 768, height: 1024 };
-
-const BROWSER_CANDIDATES = [
-  process.env.QA_BROWSER,
-  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  "/usr/bin/microsoft-edge",
-  "/usr/bin/google-chrome",
-  "/usr/bin/chromium",
-  "/usr/bin/chromium-browser",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-].filter(Boolean);
-
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".webp": "image/webp",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-  ".ttf": "font/ttf",
-  ".ico": "image/x-icon",
-};
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function findBrowser() {
-  for (const candidate of BROWSER_CANDIDATES) {
-    if (candidate && fs.existsSync(candidate)) return candidate;
-  }
-  throw new Error("No Chromium-based browser found. Set QA_BROWSER to Edge/Chrome path.");
-}
-
-function startStaticServer() {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      try {
-        const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
-        let filePath = path.join(DIST, urlPath === "/" ? "index.html" : urlPath);
-        if (!filePath.startsWith(DIST)) {
-          res.writeHead(403);
-          res.end();
-          return;
-        }
-        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-          filePath = path.join(DIST, "index.html");
-        }
-        res.writeHead(200, { "Content-Type": MIME[path.extname(filePath)] || "application/octet-stream" });
-        fs.createReadStream(filePath).pipe(res);
-      } catch (err) {
-        res.writeHead(500);
-        res.end(String(err));
-      }
-    });
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      resolve({ server, url: `http://127.0.0.1:${port}/` });
-    });
-  });
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-async function waitForHttp(url, timeoutMs = 15000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch {
-      // not ready yet
-    }
-    await sleep(150);
-  }
-  throw new Error(`Timed out waiting for ${url}`);
-}
-
-function connectCdp(wsUrl) {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
-    let nextId = 0;
-    const pending = new Map();
-    ws.addEventListener("open", () => {
-      resolve({
-        send(method, params = {}) {
-          return new Promise((res, rej) => {
-            const id = ++nextId;
-            pending.set(id, { res, rej });
-            ws.send(JSON.stringify({ id, method, params }));
-          });
-        },
-        close() {
-          ws.close();
-        },
-      });
-    });
-    ws.addEventListener("error", (err) => reject(err));
-    ws.addEventListener("message", (event) => {
-      const msg = JSON.parse(String(event.data));
-      if (msg.id && pending.has(msg.id)) {
-        const { res, rej } = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.error) rej(new Error(`${msg.error.message} (${msg.error.code})`));
-        else res(msg.result);
-      }
-    });
-  });
-}
-
-// The mocked backend: enough data and command coverage for the notes, documents,
-// tools modal and delete-toast flows exercised below.
-const MOCK_BACKEND = `
-(() => {
-  const now = "2026-12-21T10:00:00.000Z";
-  const localDate = (offsetDays) => { const d = new Date(); d.setDate(d.getDate() + offsetDays); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); };
-  const longBody = [
-    "## 泰勒公式",
-    "函数在某一点附近可以用多项式逼近，这就是泰勒展开的核心思想。",
-    "一阶导数的几何意义是切线斜率，二阶导数刻画凹凸性，三阶及以上反映更精细的局部形状。",
-    "带拉格朗日余项的泰勒公式：f(x)=f(a)+f'(a)(x-a)+f''(a)/2!(x-a)^2+…+R_n(x)。",
-    "常见麦克劳林展开要背熟：e^x、sin x、cos x、ln(1+x)、(1+x)^α。",
-    "做题时先判断展开点与阶数，再选择直接展开还是间接代入，最后检查余项符号。",
-    "易错点：把等价无穷小替换用在加减法中，或者在非零展开点套用 0 点展开。",
-    "复习建议：把常用展开式抄成一张表，每天默写一遍，并配两道求极限题巩固。",
-    "![插图](noteforge-clip://clip-qa.png)",
-  ].join("\\n\\n");
-  // Minimal valid 3-page PDF used only when a test sets __qaState.tinyPdf = true
-  // (exercises real pdf.js canvas + text-layer rendering in the reader).
-  const buildQaPdf = () => {
-    const contents = [
-      "BT /F1 24 Tf 72 700 Td (Page one text) Tj ET",
-      "BT /F1 24 Tf 72 700 Td (Page two text) Tj ET",
-      "BT /F1 24 Tf 72 700 Td (Page three text) Tj ET",
-    ];
-    const streamObj = (s) => "<< /Length " + s.length + " >>\\nstream\\n" + s + "\\nendstream";
-    const objs = [
-      "<< /Type /Catalog /Pages 2 0 R >>",
-      "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>",
-      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 4 0 R >>",
-      streamObj(contents[0]),
-      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>",
-      streamObj(contents[1]),
-      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 8 0 R >>",
-      streamObj(contents[2]),
-      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ];
-    let out = "%PDF-1.4\\n";
-    const offsets = [0];
-    for (let i = 0; i < objs.length; i++) {
-      offsets.push(out.length);
-      out += (i + 1) + " 0 obj\\n" + objs[i] + "\\nendobj\\n";
-    }
-    const xrefPos = out.length;
-    out += "xref\\n0 " + (objs.length + 1) + "\\n0000000000 65535 f \\n";
-    for (let i = 1; i <= objs.length; i++) out += String(offsets[i]).padStart(10, "0") + " 00000 n \\n";
-    out += "trailer\\n<< /Size " + (objs.length + 1) + " /Root 1 0 R >>\\nstartxref\\n" + xrefPos + "\\n%%EOF";
-    return new TextEncoder().encode(out);
-  };
-  const state = {
-    lanRunning: false,
-    webdavUrl: "",
-    webdavUser: "",
-    syncAttachments: true,
-    aiProviders: [],
-    backups: [
-      { fileName: "noteforge-backup-2026-12-26T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-26T10-00-00-000Z", kind: "bundle", bytes: 2900000000, createdAt: "2026-12-26T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 2, inkCount: 4 },
-      { fileName: "noteforge-backup-2026-12-25T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-25T10-00-00-000Z", kind: "bundle", bytes: 2800000000, createdAt: "2026-12-25T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 1, inkCount: 4 },
-      { fileName: "noteforge-backup-2026-12-24T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-24T10-00-00-000Z", kind: "bundle", bytes: 2800000000, createdAt: "2026-12-24T10:00:00.000Z", schemaVersion: 6, attachmentCount: 24, clipCount: 0, inkCount: 0 },
-      { fileName: "noteforge-backup-2026-12-20T10-00-00-000Z.db", path: "/mock/backups/noteforge-backup-2026-12-20T10-00-00-000Z.db", kind: "legacy", bytes: 640000, createdAt: "2026-12-20T10:00:00.000Z", schemaVersion: 5, attachmentCount: 0, clipCount: 0, inkCount: 0 },
-      { fileName: "noteforge-backup-premigrate-v5-to-v6-2026-12-19T00-00-00-000Z.db", path: "/mock/backups/noteforge-backup-premigrate-v5-to-v6-2026-12-19T00-00-00-000Z.db", kind: "premigrate", bytes: 749568, createdAt: "2026-12-19T00:00:00.000Z", schemaVersion: 5, attachmentCount: 0, clipCount: 0, inkCount: 0 },
-    ],
-    courses: [
-      { id: "c1", name: "高等数学", semester: "2026 秋", color: "#3d5d82", status: "active", examDate: null, sortOrder: 0, noteCount: 2, createdAt: now, updatedAt: now, deletedAt: null },
-      { id: "c2", name: "数据结构与算法", semester: "2026 秋", color: "#4a7c59", status: "active", examDate: null, sortOrder: 1, noteCount: 0, createdAt: now, updatedAt: now, deletedAt: null },
-    ],
-    // Today-bar fixture: dates are relative to the real clock so "today" matches
-    // the browser's local day. Due now: f1 f2 f3 f5 f6 (5). Reviewed today: f4.
-    // Review days: today, -1, -2, -4 → streak 3. Weakest: 高等数学 (high difficulty).
-    reviewDays: [0, 1, 2, 4].map((n) => { const d = new Date(); d.setDate(d.getDate() - n); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }),
-    // Heatmap fixture: 3+5+2+4 = 14 reviews, 2+4+1+3 = 10 rated good → 71%.
-    reviewDayStats: [0, 1, 2, 4].map((n, i) => { const d = new Date(); d.setDate(d.getDate() - n); return { day: d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"), reviews: [3, 5, 2, 4][i], good: [2, 4, 1, 3][i] }; }),
-    flashcards: (() => {
-      const DAY = 86400000;
-      const iso = (offsetMs) => new Date(Date.now() + offsetMs).toISOString();
-      const card = (id, courseId, frontMd, due, difficulty, reps, lapses, lastReview, stability) => ({
-        id, courseId, noteId: null, excerptId: null, frontMd, backMd: "答案：" + frontMd,
-        sourceType: "manual", tags: [], state: reps > 0 ? 2 : 0, due, stability, difficulty, reps, lapses,
-        lastReview, createdAt: iso(-20 * DAY), updatedAt: iso(-DAY),
-      });
-      return [
-        card("f1", "c1", "泰勒公式展开到三阶", iso(-2 * DAY), 7.5, 4, 2, iso(-3 * DAY), 3.2),
-        card("f2", "c1", "导数的定义", iso(-1 * DAY), 6.5, 2, 1, iso(-2 * DAY), 2.1),
-        card("f3", "c1", "拉格朗日中值定理", iso(-1000), 5.5, 1, 0, iso(-1 * DAY), 1.4),
-        card("f4", "c1", "麦克劳林展开", iso(2 * DAY), 4.0, 3, 0, iso(-60 * 1000), 4.8),
-        card("f5", "c2", "二叉树中序遍历", iso(-1 * DAY), 3.0, 2, 0, iso(-2 * DAY), 2.6),
-        card("f6", "c2", "堆排序的稳定性", iso(-1 * DAY), 3.5, 1, 0, iso(-1 * DAY), 1.8),
-      ];
-    })(),
-    notes: [
-      { id: "n1", courseId: "c1", documentId: null, parentId: null, title: "长笔记：泰勒公式", contentMd: longBody, contentJson: null, noteType: "note", tags: ["高数"], createdAt: now, updatedAt: now, deletedAt: null },
-      { id: "n2", courseId: "c1", documentId: null, parentId: null, title: "短笔记：导数定义", contentMd: "导数表示函数在某点的瞬时变化率。", contentJson: null, noteType: "note", tags: ["高数"], createdAt: now, updatedAt: now, deletedAt: null },
-    ],
-    documents: [{ id: "d1", courseId: "c1", title: "线代讲义", filePath: "/tmp/noteforge/library/linear.pdf", localAvailable: true, fileType: "pdf", pageCount: 12, createdAt: now, updatedAt: now, deletedAt: null }],
-    /** Optional plain-text document contents keyed by document id (for TXT / Markdown reader checks). */
-    textDocs: {},
-    excerpts: [
-      { id: "e1", documentId: "d1", pageNumber: 9, excerptType: "text", contentText: "由复合映射的定义可知，线性变换是特殊的线性映射。后面还有更多说明。", imagePath: null, createdAt: now, updatedAt: now },
-    ],
-    deadlines: [
-      { id: "dl1", courseId: "c1", title: "第三章习题", dueDate: localDate(2), done: false, createdAt: now, updatedAt: now },
-      { id: "dl2", courseId: "c2", title: "课程设计", dueDate: localDate(-1), done: false, createdAt: now, updatedAt: now },
-    ],
-    revisions: [
-      { id: "r1", noteId: "n1", title: "长笔记：泰勒公式", contentMd: "## 泰勒公式\\n旧版正文：只写到一阶展开。", noteType: "note", tags: ["高数"], source: "update", createdAt: "2026-12-20T10:00:00.000Z" },
-    ],
-    harnessTasks: [
-      { id: "ht-done", courseId: "c1", title: "线代讲义 · 第 9 页", questionMd: "求矩阵的秩", sourceDocId: "d1", sourcePage: 9, capturePath: "C:/mock/clips/clip-1.png", status: "done", flashcardCount: 0, error: null, noteId: "n-h1", result: { noteId: "n-h1", noteTitle: "矩阵的秩：解答", cardsCreated: 2, cardIds: ["f-h1", "f-h2"], summary: "已整理" }, createdAt: "2026-12-27T09:00:00.000Z", updatedAt: "2026-12-27T09:01:00.000Z", completedAt: "2026-12-27T09:01:00.000Z" },
-      { id: "ht-pending", courseId: "c2", title: "整理 2 张闪卡", questionMd: "补全背面推导", sourceDocId: null, sourcePage: null, capturePath: null, status: "pending", flashcardCount: 2, error: null, noteId: null, result: null, createdAt: "2026-12-27T09:05:00.000Z", updatedAt: "2026-12-27T09:05:00.000Z", completedAt: null },
-    ],
-    recycled: [
-      { kind: "note", id: "n-old", title: "回收站里的旧笔记", subtitle: "高等数学", deletedAt: now },
-    ],
-    conflicts: [
-      {
-        id: "conf-1", entityType: "note", entityId: "n1", entityLabel: "待决冲突笔记",
-        fields: ["contentMd"],
-        localSnapshot: { title: "待决冲突笔记", contentMd: "本机版本内容" },
-        remoteSnapshot: { title: "待决冲突笔记", contentMd: "远端版本内容" },
-        localHlc: "00000000000000000001-0000000001-device-a",
-        remoteHlc: "00000000000000000002-0000000002-device-b",
-        localDevice: "device-a-123456", remoteDevice: "device-b-654321",
-        status: "open", createdAt: now, resolvedAt: null,
-      },
-    ],
-  };
-  window.__qaState = state;
-  const info = {
-    appVersion: "0.3.0", platform: "windows", arch: "x86_64", dbPath: "/tmp/noteforge.db",
-    sqliteVersion: "3.53.1", journalMode: "wal", walEnabled: true, foreignKeys: true,
-    schemaVersion: 5, migrationCount: 5, tableCount: 21, fts5Enabled: true,
-    courseCount: 1, noteCount: 2, dbSizeBytes: 131072,
-  };
-  window.__qaCalls = [];
-  window.__qaErrors = [];
-  window.addEventListener("error", (e) => window.__qaErrors.push(String(e.message || e.error)));
-  window.addEventListener("unhandledrejection", (e) => window.__qaErrors.push("unhandledrejection: " + String(e.reason)));
-  const invoke = async (cmd, args) => {
-    window.__qaCalls.push(cmd);
-    switch (cmd) {
-      case "get_system_info": return info;
-      case "check_app_update": return {
-        currentVersion: info.appVersion, latestVersion: "1.1.5", updateAvailable: true,
-        releaseName: "v1.1.5 — 应用内更新",
-        releaseNotes: "## v1.1.5\\n- 设置 → 诊断 新增「检查更新」\\n- 支持 Windows .msi / Android .apk",
-        releaseUrl: "https://github.com/whitegivecraig/NoteForge/releases/tag/v1.1.5",
-        assetName: "NoteForge_1.1.5_x64_en-US.msi",
-        assetUrl: "https://github.com/whitegivecraig/NoteForge/releases/download/v1.1.5/NoteForge_1.1.5_x64_en-US.msi",
-        assetSize: 11000000, publishedAt: "2026-12-28T08:00:00Z", platform: "windows",
-      };
-      case "open_external_url": {
-        state.openedUrls = (state.openedUrls || []).concat([String(args?.url || "")]);
-        return null;
-      }
-      case "open_study_web_window": {
-        state.openedStudyWeb = (state.openedStudyWeb || []).concat([{ url: String(args?.url || ""), title: String(args?.title || "") }]);
-        return null;
-      }
-      case "fetch_timetable_url": {
-        const url = String(args?.url || "");
-        state.fetchedUrls = (state.fetchedUrls || []).concat([url]);
-        return '<!doctype html><html><head><title>Deliberate Practice Guide</title></head><body><nav>Nav</nav><article><h1>Deliberate Practice Guide</h1><p>Learning a language requires deliberate practice and curiosity. See <a href="https://example.com/more">more</a>.</p><ul><li>Focus on weakness</li><li>Get feedback</li></ul><script>alert(1)</script></article><footer>Footer</footer></body></html>';
-      }
-      case "ocr_clip_text": return "网课截图 OCR 文本";
-      case "list_courses": return state.courses;
-      case "list_notes": return state.notes.filter((n) => !n.deletedAt);
-      case "list_flashcards": {
-        const list = state.flashcards.filter((c) => !args?.courseId || c.courseId === args.courseId);
-        return args?.dueOnly ? list.filter((c) => !c.due || new Date(c.due).getTime() <= Date.now()) : list;
-      }
-      case "list_review_days": return state.reviewDays;
-      case "review_day_stats": return state.reviewDayStats;
-      case "review_flashcard": {
-        const c = state.flashcards.find((x) => x.id === args?.input?.id);
-        if (c) { c.reps += 1; c.state = 2; c.lastReview = new Date().toISOString(); c.due = new Date(Date.now() + 86400000).toISOString(); }
-        return c || null;
-      }
-      case "list_documents": return state.documents.filter((d) => !d.deletedAt).map((d) => ({ ...d, localAvailable: d.localAvailable !== false }));
-      case "search_notes": return [];
-      case "search_workspace": {
-        const q = String(args?.query || "");
-        return q.includes("泰勒")
-          ? [{ kind: "flashcard", id: "f1", title: "泰勒公式的展开点？", snippet: "在 x0 处展开", courseId: "c1", courseName: "高等数学", documentId: null, pageNumber: null, updatedAt: now }]
-          : [];
-      }
-      case "delete_note": { const n = state.notes.find((x) => x.id === args?.id); if (n) n.deletedAt = now; return null; }
-      case "restore_note": { const n = state.notes.find((x) => x.id === args?.id); if (n) n.deletedAt = null; return n; }
-      case "get_webdav_config": return { url: state.webdavUrl || "", username: state.webdavUser || "", hasPassword: false, syncAttachments: state.syncAttachments !== false };
-      case "save_webdav_config": {
-        state.webdavUrl = args?.url || "";
-        state.webdavUser = args?.username || "";
-        return { url: state.webdavUrl, username: state.webdavUser, hasPassword: Boolean(args?.password), syncAttachments: state.syncAttachments !== false };
-      }
-      case "set_webdav_sync_attachments": {
-        state.syncAttachments = Boolean(args?.enabled);
-        return { url: state.webdavUrl || "", username: state.webdavUser || "", hasPassword: false, syncAttachments: state.syncAttachments };
-      }
-      case "webdav_upload_document": {
-        const d = state.documents.find((x) => x.id === args?.documentId);
-        if (!d) throw new Error("文档不存在");
-        return { documentId: d.id, fileName: "book.pdf", bytes: 1024, message: "已上传「" + d.title + "」到云端（1.0 KB）" };
-      }
-      case "webdav_download_document": {
-        const d = state.documents.find((x) => x.id === args?.documentId);
-        if (!d) throw new Error("文档不存在");
-        d.localAvailable = true;
-        return { documentId: d.id, fileName: "book.pdf", bytes: 1024, message: "已从云端下载「" + d.title + "」（1.0 KB）" };
-      }
-      case "webdav_sync_now": return {
-        merge: { coursesInserted: 0, coursesUpdated: 0, notesInserted: 0, notesUpdated: 0, flashcardsInserted: 0, flashcardsUpdated: 0, reviewLogsInserted: 0, skippedOlder: 0, changedRows: 0 },
-        uploadedFiles: 0, downloadedFiles: 0, syncedAt: now, conflictsDetected: 0, peersSynced: 0, warnings: [], autoMergedFields: 0,
-        syncAttachments: state.syncAttachments !== false, skippedUploads: state.syncAttachments === false ? 1 : 0, skippedDownloads: 0,
-      };
-      case "get_lan_sync_info": return { running: state.lanRunning, port: 8765, urls: state.lanRunning ? ["http://192.168.1.20:8765"] : [], error: null, requirePairing: state.lanRunning, pairingCode: state.lanRunning ? "482913" : null };
-      case "start_lan_sync": state.lanRunning = true; return { running: true, port: 8765, urls: ["http://192.168.1.20:8765"], error: null, requirePairing: true, pairingCode: "482913" };
-      case "stop_lan_sync": state.lanRunning = false; return { running: false, port: 8765, urls: [], error: null, requirePairing: false, pairingCode: null };
-      case "list_backups": return state.backups.slice();
-      case "verify_backup": {
-        const b = state.backups.find((x) => x.fileName === args?.fileName);
-        if (!b) throw new Error("备份文件不存在");
-        if (String(b.fileName).includes("broken")) {
-          return { ok: false, fileName: b.fileName, kind: b.kind, checkedFiles: b.attachmentCount + 1, checkedBytes: b.bytes, schemaVersion: b.schemaVersion, problems: ["附件校验值不匹配：clips/clip-1.png"] };
-        }
-        return { ok: true, fileName: b.fileName, kind: b.kind, checkedFiles: b.attachmentCount + 1, checkedBytes: b.bytes, schemaVersion: b.schemaVersion, problems: [] };
-      }
-      case "prune_backups": {
-        const keepN = Math.max(1, Number(args?.keepN) || 3);
-        const dryRun = Boolean(args?.dryRun);
-        const ordered = state.backups.filter((b) => b.kind !== "premigrate").slice().sort((a, b) => b.fileName.localeCompare(a.fileName));
-        const keep = ordered.slice(0, keepN);
-        const removed = ordered.slice(keepN);
-        const freedOf = (b) => (b.kind === "bundle" ? 700000 : b.bytes);
-        const report = {
-          dryRun, keepN, kept: keep.length,
-          skippedPremigrate: state.backups.filter((b) => b.kind === "premigrate").length,
-          removed: removed.map((b) => ({ fileName: b.fileName, kind: b.kind, bytes: b.bytes, freedBytes: freedOf(b) })),
-          freedBytes: removed.reduce((sum, b) => sum + freedOf(b), 0),
-          problems: [],
-        };
-        if (!dryRun) {
-          const gone = new Set(removed.map((b) => b.fileName));
-          state.backups = state.backups.filter((b) => !gone.has(b.fileName));
-        }
-        return report;
-      }
-      case "list_ai_providers": return state.aiProviders;
-      case "lookup_word_online": {
-        const w = String(args?.word || "word");
-        return JSON.stringify([{ word: w, phonetic: "/ˈkjuːriəsəti/", meanings: [{ partOfSpeech: "noun", definitions: [{ definition: "a strong desire to know or learn something", example: "Curiosity drives memory." }] }] }]);
-      }
-      case "ai_chat_completion": {
-        const msgs = Array.isArray(args?.messages) ? args.messages : [];
-        const all = msgs.map((m) => String(m.content || "")).join("\\n");
-        if (all.includes("英译中")) {
-          const user = msgs.find((m) => m.role === "user");
-          return "【QA译文】" + String(user?.content || "").slice(0, 18) + "…";
-        }
-        return JSON.stringify({ phonetic: "/ˈkjuːriəsəti/", partOfSpeech: "n.", meaning: "语境释义：好奇心", exampleTranslation: "好奇心是持久记忆的引擎。" });
-      }
-      case "list_ai_conversations": return [];
-      case "list_ai_messages": return [];
-      case "save_ai_provider": {
-        const input = args?.input || {};
-        const saved = {
-          id: input.id || "p1", name: input.name || "", providerType: input.providerType || "ollama",
-          baseUrl: input.baseUrl || "", model: input.model || "", hasApiKey: Boolean(input.apiKey),
-          apiKeyMasked: input.apiKey ? "••••" : "", isDefault: input.isDefault !== false,
-          createdAt: now, updatedAt: now,
-        };
-        state.aiProviders = [...state.aiProviders.filter((p) => p.id !== saved.id), saved];
-        return saved;
-      }
-      case "delete_ai_provider": { state.aiProviders = state.aiProviders.filter((p) => p.id !== args?.id); return null; }
-      case "list_note_revisions": return state.revisions;
-      case "restore_note_revision": return state.notes.find((n) => !n.deletedAt) || state.notes[0];
-      case "list_recycle_bin": return { retentionDays: 30, items: state.recycled };
-      case "restore_recycle_item": { state.recycled = state.recycled.filter((i) => !(i.id === args?.id && i.kind === args?.kind)); return null; }
-      case "purge_recycle_item": { state.recycled = state.recycled.filter((i) => !(i.id === args?.id && i.kind === args?.kind)); return null; }
-      case "empty_recycle_bin": { const n = state.recycled.length; state.recycled = []; return n; }
-      case "set_recycle_retention_days": return args?.days ?? 30;
-      case "export_workspace_obsidian": return { files: [], courseCount: 1, noteCount: 2 };
-      case "export_flashcards_anki_csv": return { content: "#separator:Comma\\n", cardCount: 0 };
-      case "get_sync_status": return {
-        deviceId: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", pendingChanges: 3, latestSeq: 12,
-        lastFeedSeq: 9, lastSyncAt: "2026-12-21T09:00:00.000Z", openConflicts: state.conflicts.length,
-        peers: [{ peerDeviceId: "peer-device-abcdef12", lastSeq: 5, lastHlc: "00000000000000000001-0000000001-peer", lastSyncedAt: "2026-12-21T09:00:00.000Z" }],
-      };
-      case "list_sync_conflicts": return state.conflicts;
-      case "resolve_sync_conflict": {
-        state.conflicts = state.conflicts.filter((c) => c.id !== args?.conflictId);
-        return { conflictId: args?.conflictId, status: args?.resolution ?? "local", copyNoteId: null, message: "已采用本机版本：待决冲突笔记" };
-      }
-      case "verify_sync_integrity": return {
-        integrityOk: true, ftsOk: true, attachmentsChecked: 1, attachmentsMissing: 0, attachmentsCorrupted: 0,
-        changesTotal: 12, conflictsOpen: state.conflicts.length, detail: "数据库、全文索引与附件校验均通过",
-      };
-      case "rebuild_search_index": return 2;
-      case "read_clip_image": return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==";
-      case "read_document_bytes": {
-        const textDoc = state.textDocs && args?.documentId ? state.textDocs[args.documentId] : null;
-        if (typeof textDoc === "string") return new TextEncoder().encode(textDoc);
-        return state.tinyPdf === true ? buildQaPdf() : new Uint8Array(0);
-      }
-      case "list_deadlines": {
-        let list = state.deadlines.filter((d) => !args?.courseId || d.courseId === args.courseId);
-        if (!args?.includeDone) list = list.filter((d) => !d.done);
-        return list.slice().sort((a, b) => (a.done === b.done ? a.dueDate.localeCompare(b.dueDate) : (a.done ? 1 : -1)));
-      }
-      case "create_deadline": {
-        const input = args?.input || {};
-        const item = { id: "dl-" + (state.deadlines.length + 1), courseId: input.courseId || null, title: input.title || "", dueDate: input.dueDate || "", done: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-        state.deadlines.push(item);
-        return item;
-      }
-      case "update_deadline": {
-        const input = args?.input || {};
-        const item = state.deadlines.find((d) => d.id === input.id);
-        if (!item) return null;
-        if (typeof input.title === "string") item.title = input.title;
-        if (typeof input.dueDate === "string") item.dueDate = input.dueDate;
-        if (typeof input.done === "boolean") item.done = input.done;
-        item.updatedAt = new Date().toISOString();
-        return item;
-      }
-      case "delete_deadline": { state.deadlines = state.deadlines.filter((d) => d.id !== args?.id); return null; }
-      case "create_note": {
-        const input = args?.input || {};
-        const note = { id: "n-" + (state.notes.length + 1), courseId: input.courseId || "c1", documentId: input.documentId || null, parentId: input.parentId || null, title: input.title || "未命名笔记", contentMd: input.contentMd || "", contentJson: null, noteType: input.noteType || "note", tags: input.tags || [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null };
-        state.notes.push(note);
-        return note;
-      }
-      case "create_course": {
-        const input = args?.input || {};
-        const course = { id: "c-" + (state.courses.length + 1), name: input.name || "新课程", semester: input.semester || "长期", color: input.color || "#3a6e7c", status: "active", examDate: null, noteCount: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null };
-        state.courses.push(course);
-        return course;
-      }
-      case "create_flashcard": {
-        const input = args?.input || {};
-        const card = { id: "f-" + (state.flashcards.length + 1), courseId: input.courseId || "c1", noteId: input.noteId || null, excerptId: input.excerptId || null, frontMd: input.frontMd || "", backMd: input.backMd || "", sourceType: input.sourceType || "manual", tags: input.tags || [], state: 0, due: new Date().toISOString(), stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-        state.flashcards.push(card);
-        return card;
-      }
-      case "list_excerpts": return state.excerpts.filter((e) => e.documentId === args?.documentId);
-      case "list_harness_tasks": return state.harnessTasks;
-      case "harness_mcp_info": return {
-        mcpExe: "C:/mock/noteforge-mcp.exe", mcpExeExists: true, dataDir: "C:/mock/data", dbPath: "C:/mock/data/noteforge.db",
-        tools: ["list_bookshelf", "get_pending_study_tasks", "claim_study_task", "render_pdf_page", "save_markdown_note", "create_flashcards", "complete_study_task", "fail_study_task"],
-        workbuddyConfig: JSON.stringify({ mcpServers: { noteforge: { type: "stdio", command: "C:/mock/noteforge-mcp.exe", args: [], env: { NOTEFORGE_DATA_DIR: "C:/mock/data" } } } }, null, 2),
-        dshConfig: "- insert:\\n    - id: mcp-noteforge\\n      name: dsh-mcp-client",
-        promptExample: "请用 noteforge 的 MCP 工具查看待整理任务",
-      };
-      case "get_harness_mcp_http_status": {
-        const running = Boolean(state.mcpHttpRunning);
-        return {
-          supported: true, running, bind: running ? "127.0.0.1" : "", port: state.mcpHttpPort || 8766, allowLan: false,
-          url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123",
-          portSetting: state.mcpHttpPort || 8766,
-        };
-      }
-      case "start_harness_mcp_http_server": {
-        state.mcpHttpRunning = true;
-        if (args?.port) state.mcpHttpPort = args.port;
-        return { supported: true, running: true, bind: args?.allowLan ? "0.0.0.0" : "127.0.0.1", port: state.mcpHttpPort || 8766, allowLan: Boolean(args?.allowLan), url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123", portSetting: state.mcpHttpPort || 8766 };
-      }
-      case "stop_harness_mcp_http_server": {
-        state.mcpHttpRunning = false;
-        return { supported: true, running: false, bind: "", port: state.mcpHttpPort || 8766, allowLan: false, url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123", portSetting: state.mcpHttpPort || 8766 };
-      }
-      case "run_harness_mcp_self_test": {
-        return {
-          ok: true, mcpExe: "C:/mock/noteforge-mcp.exe", mcpExeExists: true, stdioOk: true, latencyMs: 42,
-          serverName: "noteforge", protocolVersion: "2024-11-05", toolCount: 8,
-          toolNames: ["list_bookshelf", "get_pending_study_tasks", "claim_study_task", "render_pdf_page", "save_markdown_note", "create_flashcards", "complete_study_task", "fail_study_task"],
-          bookshelfCount: 2, httpChecked: Boolean(state.mcpHttpRunning), httpOk: Boolean(state.mcpHttpRunning), httpDetail: state.mcpHttpRunning ? "ok" : "not running", error: null,
-        };
-      }
-      case "create_harness_task": {
-        const input = args?.input || {};
-        const task = { id: "ht-" + (state.harnessTasks.length + 1), courseId: input.courseId || "c1", title: input.title || "新任务", questionMd: input.questionMd || "", sourceDocId: input.sourceDocId || null, sourcePage: input.sourcePage ?? null, capturePath: input.capturePath || null, status: "pending", flashcardCount: (input.flashcardIds || []).length, error: null, noteId: null, result: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: null };
-        state.harnessTasks.unshift(task);
-        return task;
-      }
-      case "cancel_harness_task": {
-        const task = state.harnessTasks.find((t) => t.id === args?.id);
-        if (task) task.status = "canceled";
-        return task || null;
-      }
-      case "delete_harness_task": {
-        state.harnessTasks = state.harnessTasks.filter((t) => t.id !== args?.id);
-        return null;
-      }
-      case "plugin:event|listen": return 1;
-      case "plugin:event|unlisten": return null;
-      case "list_annotations": return state.annotations || [];
-case "delete_annotation": {
-  state.annotations = (state.annotations || []).filter((a) => a.id !== args?.id);
-  return null;
-}
-      case "ocr_capability": return false;
-      case "read_document_range": return new Uint8Array(0);
-      case "read_native_ink_strokes": return state.nativeInk ?? null;
-      case "save_harness_capture": {
-        const input = args?.input || {};
-        state.harnessCaptures = state.harnessCaptures || [];
-        const cap = { fileName: "clip-qa-harness.png", imagePath: "/tmp/noteforge/clips/clip-qa-harness.png", pageNumber: input.pageNumber ?? 1 };
-        state.harnessCaptures.push(cap);
-        return { fileName: cap.fileName, imagePath: cap.imagePath };
-      }
-      case "document_file_size": return 0;
-      default: return null;
-    }
-  };
-  let callbackId = 1;
-  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
-  window.__TAURI_INTERNALS__ = {
-    invoke,
-    transformCallback: () => callbackId++,
-    unregisterCallback: () => {},
-    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
-  };
-})();
-`;
-
-const failures = [];
 const results = [];
 
 function check(name, condition, detail = "") {
@@ -1494,6 +942,52 @@ async function run() {
         && pruneCancelled && pruneDoneUi.rows === 3 && pruneDoneUi.legacyGone && pruneDoneUi.premigrateKept && pruneDoneUi.toast,
       JSON.stringify({ backupListUi, verifyUi, prunePreviewUi, pruneCancelled, pruneDoneUi }),
     );
+    // v2.0 Batch 4：WebDAV 常用服务商一键预设（设置 → 同步；只填 URL，不覆盖账号 / 密码）
+    await evaluate(`document.querySelector('[data-testid="settings-tab-sync"]')?.click()`);
+    await waitFor(`document.querySelector('#settings-panel-sync') && !document.querySelector('#settings-panel-sync').hasAttribute("hidden")`, "sync settings panel visible");
+    await evaluate(`document.querySelector('[data-testid="webdav-preset-jianguoyun"]')?.click()`);
+    await sleep(80);
+    const webdavJianguo = await evaluate(`(() => {
+      const url = document.querySelector('input[aria-label="WebDAV 地址"]');
+      const hint = document.querySelector('[data-testid="webdav-preset-hint"]');
+      return {
+        value: url?.value || "",
+        hint: hint?.innerText || "",
+        alist: Boolean(document.querySelector('[data-testid="webdav-preset-alist"]')),
+        nextcloud: Boolean(document.querySelector('[data-testid="webdav-preset-nextcloud"]')),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="webdav-preset-alist"]')?.click()`);
+    await sleep(80);
+    const webdavAlist = await evaluate(`(() => ({
+      value: document.querySelector('input[aria-label="WebDAV 地址"]')?.value || "",
+      hint: document.querySelector('[data-testid="webdav-preset-hint"]')?.innerText || "",
+    }))()`);
+    await evaluate(`document.querySelector('[data-testid="webdav-preset-nextcloud"]')?.click()`);
+    await sleep(260);
+    const webdavNextcloud = await evaluate(`(() => ({
+      value: document.querySelector('input[aria-label="WebDAV 地址"]')?.value || "",
+      hint: document.querySelector('[data-testid="webdav-preset-hint"]')?.innerText || "",
+      focused: document.activeElement?.getAttribute("aria-label") || "",
+      activeInfo: (document.activeElement?.tagName || "") + ":" + (document.activeElement?.getAttribute("aria-label") || document.activeElement?.getAttribute("data-testid") || ""),
+      userKept: document.querySelector('input[aria-label="账号"]')?.value || "",
+    }))()`);
+    await evaluate(`document.querySelector('[data-testid="webdav-preset-jianguoyun"]')?.click()`);
+    await sleep(50);
+    check(
+      "v2.0 Batch 4 WebDAV 常用服务商预设：坚果云 / Alist / Nextcloud 一键填入 URL 与提示，且不覆盖账号密码",
+      webdavJianguo.value === "https://dav.jianguoyun.com/dav/"
+        && webdavJianguo.hint.includes("应用密码") && webdavJianguo.hint.includes("安全选项")
+        && webdavJianguo.alist && webdavJianguo.nextcloud
+        && webdavAlist.value === "http://127.0.0.1:5244/dav/"
+        && webdavAlist.hint.includes("127.0.0.1") && webdavAlist.hint.includes("电脑局域网 IP")
+        && webdavNextcloud.value === "https://你的域名/remote.php/dav/files/用户名/"
+        && webdavNextcloud.hint.includes("Nextcloud")
+        && webdavNextcloud.focused === "WebDAV 地址"
+        && webdavNextcloud.userKept === "",
+      JSON.stringify({ webdavJianguo, webdavAlist, webdavNextcloud }),
+    );
+
     // 5b-3. v0.4.8: 仅文字同步开关 + 单本附件按需上传/下载；书架对仅云端文档显示下载提示。
     await evaluate(`document.querySelector('[data-testid="settings-tab-sync"]')?.click()`);
     await sleep(250);
@@ -1656,24 +1150,35 @@ async function run() {
       docsUi.clicked && !docsUi.hasOldLabel && placeholder.includes("D:\\study"),
       JSON.stringify({ docsUi, placeholder }),
     );
-    const scratchDialog = await evaluate(`(() => {
+    const scratchQuick = await evaluate(`(() => {
       const btns = [...document.querySelectorAll("button")].filter((b) => b.textContent.trim() === "新建手写本");
       // click the first enabled one
       const btn = btns.find((b) => !b.disabled);
+      const before = (window.__qaCalls || []).filter((c) => c === "create_document").length;
       btn?.click();
-      return { found: Boolean(btn) };
+      return { found: Boolean(btn), before };
     })()`);
-    await waitFor(`document.querySelector('[role="dialog"][aria-label="新建手写本"]')`, "scratchpad dialog");
+    await waitFor(`(window.__qaCalls || []).filter((c) => c === "create_document").length > ${scratchQuick.before}`, "quick scratchpad created");
+    await sleep(150);
     const scratchInfo = await evaluate(`(() => {
-      const dialog = document.querySelector('[role="dialog"][aria-label="新建手写本"]');
-      const input = dialog.querySelector("input#nf-scratch-title");
-      const submit = [...dialog.querySelectorAll("button")].find((b) => b.textContent.includes("创建并打开"));
-      return { value: input?.value || "", hasSubmit: Boolean(submit), named: Boolean(input) };
+      const created = window.__qaState.lastCreateDocument || {};
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-label="新建手写本"]').length;
+      const fab = document.querySelector('button[aria-label="新建手写本或导入文档"]');
+      return {
+        title: String(created.title || ""),
+        courseId: String(created.courseId || ""),
+        filePath: String(created.filePath || ""),
+        dialogs,
+        hasFab: Boolean(fab),
+      };
     })()`);
     check(
-      "6b. 新建手写本先弹出命名确认对话框（带默认名称与创建按钮）",
-      scratchDialog.found && scratchInfo.named && scratchInfo.value.startsWith("手写演算本") && scratchInfo.hasSubmit,
-      JSON.stringify({ scratchDialog, scratchInfo }),
+      "v2.0 Batch 4 冗余 UI 清理：新建手写本一键极速创建（自动命名并直接打开，无命名弹窗），书架黑色悬浮 + 按钮已移除",
+      scratchQuick.found && scratchInfo.dialogs === 0 && !scratchInfo.hasFab
+        && scratchInfo.filePath.startsWith("scratch://")
+        && scratchInfo.courseId.length > 0
+        && / · \d{2}-\d{2} 手写本$/.test(scratchInfo.title),
+      JSON.stringify({ scratchQuick, scratchInfo }),
     );
 
     // 4b (P1-3 / 第④条): PC 1440×900 — no rendered text below 12px on the notes
@@ -1722,7 +1227,7 @@ async function run() {
         };
       })()`);
     const pcNotesSmall = await smallTextAt1440("notes");
-    await evaluate(`(() => { const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.includes("闪卡")); tab?.click(); })()`);
+    await evaluate(`(() => { localStorage.setItem("noteforge:flashcard-track", "vocab"); const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.includes("闪卡")); tab?.click(); })()`);
     await waitFor(`document.body.innerText.includes("闪卡工作区")`, "flashcards tab at 1440");
     await sleep(350);
     const pcCardsSmall = await smallTextAt1440("flashcards");
@@ -1734,6 +1239,25 @@ async function run() {
         && pcNotesSmall.metaPx === 12 && pcNotesSmall.chipPx === 12,
       JSON.stringify({ pcNotesSmall, pcCardsSmall }),
     );
+    const pcFlashCardDecoupled = await evaluate(`(() => {
+      const text = document.body.innerText;
+      return {
+        heading: text.includes("闪卡工作区"),
+        hasTrackSwitch: Boolean(document.querySelector('[data-testid="flashcard-track"]')),
+        hasVocabTrack: Boolean(document.querySelector('[data-testid="flashcard-track-vocab"]')),
+        hasVocabImport: Boolean(document.querySelector('[data-testid="vocab-import-open"]')),
+        subjectCardCount: document.querySelectorAll('article[data-card-id]').length,
+        storedTrack: localStorage.getItem("noteforge:flashcard-track"),
+      };
+    })()`);
+    check(
+      "v1.2 课程工作区闪卡去耦合：彻底移除「学科闪卡 | 单词本」切换栏，忽略旧 localStorage 单词本轨道残留，只渲染学科闪卡",
+      pcFlashCardDecoupled.heading && !pcFlashCardDecoupled.hasTrackSwitch && !pcFlashCardDecoupled.hasVocabTrack
+        && !pcFlashCardDecoupled.hasVocabImport && pcFlashCardDecoupled.subjectCardCount > 0
+        && pcFlashCardDecoupled.storedTrack === "vocab",
+      JSON.stringify(pcFlashCardDecoupled),
+    );
+    await evaluate(`localStorage.removeItem("noteforge:flashcard-track")`);
 
     // 5a (P2-1 / 第⑤条): clicking anywhere on a note card opens the inline editor,
     // while icon buttons, tag chips and the delete confirm stay independent.
@@ -1856,6 +1380,52 @@ async function run() {
         && !aiUnconfigured.hasSetupWall && !aiUnconfigured.exposesClozeSyntax
         && !aiUnconfigured.hasNewConversation,
       JSON.stringify(aiUnconfigured),
+    );
+
+    // v2.0 Batch 4：AI 配置页「3 秒选方案」三选一卡片 + Ollama 一键探测
+    const aiQuickstartUi = await evaluate(`(() => {
+      const cards = document.querySelector('[data-testid="ai-quickstart-cards"]');
+      const text = (cards?.innerText || "").replace(/\\s+/g, " ");
+      return {
+        exists: Boolean(cards),
+        title: text.includes("3 秒选择适合你的 AI 方案"),
+        free: Boolean(cards?.querySelector('[data-testid="ai-quickstart-free"]')),
+        ollama: Boolean(cards?.querySelector('[data-testid="ai-quickstart-ollama"]')),
+        api: Boolean(cards?.querySelector('[data-testid="ai-quickstart-api"]')),
+        freeHint: text.includes("无需申请 Key，零费用可用"),
+        presets: ["deepseek", "siliconflow", "bailian", "openrouter"].filter((id) => Boolean(cards?.querySelector('[data-testid="ai-quickstart-preset-' + id + '"]'))),
+        probeBtn: Boolean(cards?.querySelector('[data-testid="ai-ollama-probe"]')),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="ai-ollama-probe"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="ai-ollama-models"]')`, "ollama models detected");
+    await sleep(120);
+    const aiOllamaProbeUi = await evaluate(`(() => {
+      const section = document.querySelector("section[aria-labelledby='ai-heading']");
+      const inputs = [...section.querySelectorAll("form input")];
+      const byPlaceholder = (p) => inputs.find((i) => (i.getAttribute("placeholder") || "").includes(p));
+      const models = section.querySelector('[data-testid="ai-ollama-models"]');
+      const status = section.querySelector('[data-testid="ai-ollama-probe-status"]');
+      return {
+        status: status?.innerText || "",
+        modelOptions: models ? models.querySelectorAll("option").length : 0,
+        selectedModel: models?.value || "",
+        formBaseUrl: byPlaceholder("Base URL")?.value || "",
+        formModel: byPlaceholder("模型名")?.value || "",
+        saveQuick: Boolean(section.querySelector('[data-testid="ai-ollama-save-default"]')),
+        fetched: (window.__qaState.fetchedUrls || []).includes("http://127.0.0.1:11434/api/tags"),
+      };
+    })()`);
+    check(
+      "v2.0 Batch 4 AI 配置页「3 秒选方案」：三选一卡片（免费网页 / Ollama 离线 / API 直连）与 Ollama 一键探测并预填模型",
+      aiQuickstartUi.exists && aiQuickstartUi.title && aiQuickstartUi.free && aiQuickstartUi.ollama && aiQuickstartUi.api
+        && aiQuickstartUi.freeHint && aiQuickstartUi.probeBtn && aiQuickstartUi.presets.length === 4
+        && aiOllamaProbeUi.status.includes("已检测到 Ollama")
+        && aiOllamaProbeUi.modelOptions === 2 && aiOllamaProbeUi.selectedModel === "qwen2.5:7b"
+        && aiOllamaProbeUi.formBaseUrl === "http://127.0.0.1:11434/v1"
+        && aiOllamaProbeUi.formModel === "qwen2.5:7b"
+        && aiOllamaProbeUi.saveQuick && aiOllamaProbeUi.fetched,
+      JSON.stringify({ aiQuickstartUi, aiOllamaProbeUi }),
     );
 
     // 5c: the two CTAs prefill the form; saving switches to the normal ready state.
@@ -2087,7 +1657,8 @@ async function run() {
       const inputs = [...form.querySelectorAll("input")];
       setValue(inputs[0], "错题：矩阵的秩求错");
       setValue(form.querySelector("textarea"), "把行阶梯形的非零行数数错了，正确做法是先做初等行变换再数非零行。");
-      setValue(form.querySelectorAll("select")[1], "mistake");
+      const selects = [...form.querySelectorAll("select")];
+      setValue(selects[selects.length - 1], "mistake");
     })()`);
     await waitFor(`document.querySelector('[data-testid="mistake-reason-picker"]')`, "mistake reason picker");
     await evaluate(`document.querySelector('[data-testid="mistake-reason-计算失误"]')?.click()`);
@@ -2166,7 +1737,8 @@ async function run() {
       const inputs = [...form.querySelectorAll("input")];
       setValue(inputs[0], "错题：极限未定式");
       setValue(form.querySelector("textarea"), "## 题干\\n\\n求极限：当 x 趋近 0 时，sin x / x 的极限是多少？\\n\\n## 解析\\n\\n用等价无穷小：sin x ~ x，所以极限为 1。");
-      setValue(form.querySelectorAll("select")[1], "mistake");
+      const selects = [...form.querySelectorAll("select")];
+      setValue(selects[selects.length - 1], "mistake");
     })()`);
     await waitFor(`document.querySelector('[data-testid="mistake-reason-picker"]')`, "mistake reason picker for structured note");
     await evaluate(`document.querySelector('[data-testid="mistake-reason-概念不清"]')?.click()`);
@@ -3129,1272 +2701,17 @@ async function run() {
     })()`);
     await waitFor(`!document.querySelector('[data-testid="settings-modal"]')`, "settings closed after update check");
 
-    // v1.2.0 EXE 单词本功能闭环：列表搜索过滤、练习台自动朗读开关持久化、点击「原文 P.N」直达阅读器对应页码。
-    await evaluate(`(() => {
-      const now = new Date().toISOString();
-      window.__qaState.flashcards.push(
-        {
-          id: "fc-vocab-1",
-          courseId: "c1",
-          noteId: null,
-          excerptId: null,
-          frontMd: "eigenvalue",
-          backMd: "释义：特征值\\n音标：/ˈaɪɡənˌvæljuː/\\n例句：Every square matrix has at least one complex eigenvalue.\\n回跳：[[doc:d1#2]]",
-          sourceType: "manual",
-          tags: ["vocab", "math"],
-          state: 0,
-          due: null,
-          stability: 0,
-          difficulty: 0,
-          reps: 0,
-          lapses: 0,
-          lastReview: null,
-          createdAt: now,
-          updatedAt: now,
-        },
-        {
-          id: "fc-vocab-2",
-          courseId: "c1",
-          noteId: null,
-          excerptId: null,
-          frontMd: "orthogonal",
-          backMd: "释义：正交的\\n例句：Two vectors are orthogonal if their dot product is zero.",
-          sourceType: "manual",
-          tags: ["vocab"],
-          state: 0,
-          due: null,
-          stability: 0,
-          difficulty: 0,
-          reps: 0,
-          lapses: 0,
-          lastReview: null,
-          createdAt: now,
-          updatedAt: now,
-        },
-      );
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "back to home before vocab");
-    await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="vocab-center"]')`, "vocab center open");
-    const vocabChrome = await evaluate(`({
-      backHome: Boolean(document.querySelector('[data-testid="vocab-back-home"]')),
-      hasNav: Boolean(document.querySelector('nav[aria-label="主工作区切换"]')),
-      sidebarToggle: Boolean(document.querySelector('[data-testid="sidebar-toggle"]')),
-      tabs: [...document.querySelectorAll('[data-testid="vocab-center"] [role="tablist"][aria-label="单词本子页签"] button')].map((b) => b.textContent.trim()),
-      trackSwitchHidden: !document.querySelector('[data-testid="flashcard-track"]'),
-      headerTitle: (document.querySelector('[data-testid="vocab-center"] h2')?.textContent || "").trim(),
-    })`);
-    check(
-      "v1.5 三层导航 · vocab 纯单词本：← 返回首页 + 单词本标题，子页签背单词/英文精读，隐藏课程 Tab 与侧栏",
-      vocabChrome.backHome && !vocabChrome.hasNav && !vocabChrome.sidebarToggle
-        && vocabChrome.tabs.join("|") === "背单词|英文精读"
-        && vocabChrome.trackSwitchHidden && vocabChrome.headerTitle === "单词本中心",
-      JSON.stringify(vocabChrome),
-    );
-    await waitFor(`document.querySelector('[data-testid="vocab-search-input"]')`, "vocab search input visible");
-    const beforeAuto = await evaluate(`document.querySelector('[data-testid="wordbook-auto-speak"]')?.getAttribute("aria-pressed")`);
-    await evaluate(`document.querySelector('[data-testid="wordbook-auto-speak"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="wordbook-auto-speak"]')?.getAttribute("aria-pressed") === "true"`, "auto-speak enabled");
-    const vocabCheck = await evaluate(`(() => {
-      const autoBtn = document.querySelector('[data-testid="wordbook-auto-speak"]');
-      const afterAuto = autoBtn?.getAttribute("aria-pressed");
-      const storedAuto = localStorage.getItem("noteforge:vocab-auto-speak");
-      autoBtn?.click();
-      return { beforeAuto: ${JSON.stringify("false")}, afterAuto, storedAuto, hasSourceBtn: Boolean(document.querySelector('[data-testid="vocab-card-source-fc-vocab-1"]')) };
-    })()`);
-    vocabCheck.beforeAuto = beforeAuto;
-    // Filter by Chinese meaning
-    await evaluate(`(() => {
-      const input = document.querySelector('[data-testid="vocab-search-input"]');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-      setter.call(input, "正交");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await waitFor(`document.querySelector('[data-testid="vocab-search-count"]')?.textContent?.includes("1 / 2")`, "vocab search filtered to 1/2");
-    const vocabFilteredIds = await evaluate(`[...document.querySelectorAll('article[data-card-id]')].map((el) => el.getAttribute("data-card-id"))`);
-    // Clear search and click source link to jump back to document reader
-    await evaluate(`(() => {
-      const input = document.querySelector('[data-testid="vocab-search-input"]');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-      setter.call(input, "");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await waitFor(`document.querySelector('[data-testid="vocab-card-source-fc-vocab-1"]')`, "vocab source button restored");
-    await evaluate(`document.querySelector('[data-testid="vocab-card-source-fc-vocab-1"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-back-btn"]')`, "jumped from vocab card back to reader");
-    const readerJump = await evaluate(`({
-      title: document.querySelector('h3')?.textContent?.trim() || "",
-      pageInput: document.querySelector('input[aria-label="跳转页码"]')?.value || "",
-      inCourseMode: Boolean(document.querySelector('[data-testid="course-back-home"]'))
-        && Boolean(document.querySelector('nav[aria-label="主工作区切换"]')),
-    })`);
-    await evaluate(`document.querySelector('[data-testid="reader-back-btn"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "closed reader after vocab jump");
-    check(
-      "v1.2.0 EXE 单词本增强：列表按释义/单词搜索过滤、练习台自动朗读开关持久化、生词「原文 P.2」一键回跳对应课程阅读器",
-      vocabCheck.beforeAuto === "false"
-        && vocabCheck.afterAuto === "true"
-        && vocabCheck.storedAuto === "1"
-        && vocabCheck.hasSourceBtn
-        && vocabFilteredIds.length === 1
-        && vocabFilteredIds[0] === "fc-vocab-2"
-        && readerJump.title.includes("线代讲义")
-        && readerJump.pageInput === "2"
-        && readerJump.inCourseMode,
-      JSON.stringify({ vocabCheck, vocabFilteredIds, readerJump }),
-    );
+    await runV12ToV20Smoke({
+      cdp,
+      url,
+      sleep,
+      evaluate,
+      waitFor,
+      check,
+      selectAllCourses,
+      enterCourseAll,
+    });
 
-    // v1.6 阅读器层级与分屏体验：功能面板独立悬浮（零页面跳动）+ 书内协同侧栏（笔记 | AI 助教 | 闪卡）
-    // + 书外分屏 embedded 工具栏完整可见不裁切。
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
-    await evaluate(`(() => {
-      window.__qaState.tinyPdf = true;
-      window.__qaState.annotations = [
-        {
-          id: "hl-rm-1",
-          documentId: "d1",
-          pageNumber: 1,
-          annoType: "highlight",
-          color: "#f59e0b",
-          geometryJson: JSON.stringify({ rects: [{ x: 0.1, y: 0.12, w: 0.3, h: 0.06 }, { x: 0.12, y: 0.2, w: 0.24, h: 0.05 }] }),
-          comment: "Page one",
-          createdAt: "2026-12-29T10:00:00.000Z",
-          updatedAt: "2026-12-29T10:00:00.000Z",
-        },
-      ];
-      window.dispatchEvent(new Event("noteforge:refresh-docs"));
-    })()`);
-    await waitFor(`document.querySelector('[data-testid="doc-card-d1"]')`, "doc card visible before reader float check");
-    await evaluate(`document.querySelector('[data-testid="doc-card-d1"]')?.click()`);
-    await waitFor(`Boolean(document.querySelector('[data-testid="reader-back-btn"]')) && Boolean(document.querySelector('[data-testid="reader-scroll"]'))`, "desktop reader opened for float check");
-    await waitFor(`(document.getElementById("nf-pdf-page-1")?.textContent || "").includes("Page one text")`, "pdf text layer ready for float check");
-    await waitFor(`Boolean(document.querySelector('[data-testid="reader-highlight-remove-hl-rm-1"]'))`, "highlight remove badge rendered on pdf page");
-    const highlightBeforeRemove = await evaluate(`(() => {
-      const badge = document.querySelector('[data-testid="reader-highlight-remove-hl-rm-1"]');
-      const page = document.getElementById("nf-pdf-page-1");
-      return {
-        hadBadge: Boolean(badge),
-        rectCount: page ? page.querySelectorAll(".mix-blend-multiply").length : 0,
-        badgeLabel: badge?.getAttribute("aria-label") || "",
-      };
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="reader-highlight-remove-hl-rm-1"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="reader-highlight-remove-hl-rm-1"]') && (window.__qaState.annotations || []).length === 0`, "highlight annotation removed after clicking badge");
-    const highlightAfterRemove = await evaluate(`(() => {
-      const page = document.getElementById("nf-pdf-page-1");
-      return {
-        remaining: (window.__qaState.annotations || []).filter((a) => a.annoType === "highlight").length,
-        rectCount: page ? page.querySelectorAll(".mix-blend-multiply").length : 0,
-      };
-    })()`);
-    check(
-      "v1.6 文字高亮可移除：PDF 高亮批注右上角显示移除角标，点击后从本地状态与后端删除批注，页面高亮层同步消失",
-      highlightBeforeRemove.hadBadge
-        && highlightBeforeRemove.rectCount >= 2
-        && highlightBeforeRemove.badgeLabel === "移除高亮批注"
-        && highlightAfterRemove.remaining === 0
-        && highlightAfterRemove.rectCount === 0,
-      JSON.stringify({ highlightBeforeRemove, highlightAfterRemove }),
-    );
-
-    const readerTopBefore = await evaluate(`document.querySelector('[data-testid="reader-scroll"]').getBoundingClientRect().top`);
-    await evaluate(`document.querySelector('[data-testid="reader-find-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-find-panel"]')`, "find floating panel opened");
-    const findFloat = await evaluate(`(() => {
-      const scroll = document.querySelector('[data-testid="reader-scroll"]');
-      const panel = document.querySelector('[data-testid="reader-find-panel"]');
-      const host = panel?.closest('[data-nf-reader-float]');
-      return {
-        top: scroll.getBoundingClientRect().top,
-        floating: Boolean(host) && getComputedStyle(host).position === "absolute",
-      };
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="reader-bookmark-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-bookmark-panel"]') && !document.querySelector('[data-testid="reader-find-panel"]')`, "bookmark floating panel replaces find panel");
-    const bookmarkFloat = await evaluate(`(() => {
-      const scroll = document.querySelector('[data-testid="reader-scroll"]');
-      const panel = document.querySelector('[data-testid="reader-bookmark-panel"]');
-      const host = panel?.closest('[data-nf-reader-float]');
-      const card = panel?.parentElement;
-      return {
-        top: scroll.getBoundingClientRect().top,
-        floating: Boolean(host) && getComputedStyle(host).position === "absolute",
-        maxHeight: card ? getComputedStyle(card).maxHeight : "",
-        overflowY: card ? getComputedStyle(card).overflowY : "",
-      };
-    })()`);
-    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
-    await waitFor(`!document.querySelector('[data-testid="reader-bookmark-panel"]')`, "Escape closes floating bookmark panel");
-    const readerAliveAfterEsc = await evaluate(`Boolean(document.querySelector('[data-testid="reader-back-btn"]'))`);
-    check(
-      "v1.6 阅读器浮层：查找 / 书签面板位于独立绝对定位浮层，打开时阅读滚动区 top 不变（零页面跳动），查找/书签互斥，Esc 逐层收起不退出阅读器",
-      findFloat.floating && bookmarkFloat.floating
-        && Math.abs(findFloat.top - readerTopBefore) <= 1
-        && Math.abs(bookmarkFloat.top - readerTopBefore) <= 1
-        && bookmarkFloat.overflowY === "auto"
-        && bookmarkFloat.maxHeight !== "none"
-        && readerAliveAfterEsc,
-      JSON.stringify({ readerTopBefore, findFloat, bookmarkFloat, readerAliveAfterEsc }),
-    );
-
-    // 书内协同侧栏：笔记 | AI 助教 | 闪卡
-    await evaluate(`document.querySelector('[data-testid="reader-side-pane-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-side-pane"]')`, "collaborative side pane opened");
-    const sideDefault = await evaluate(`(() => {
-      const pane = document.querySelector('[data-testid="reader-side-pane"]');
-      return {
-        tabs: [...document.querySelectorAll('[data-testid="reader-side-pane"] [role="tab"]')].map((b) => b.textContent.trim()),
-        notesSelected: document.querySelector('[data-testid="reader-side-tab-notes"]')?.getAttribute("aria-selected") === "true",
-        notesEditor: Boolean(document.querySelector('[data-testid="reader-side-notes"]')),
-        width: Math.round(pane.getBoundingClientRect().width),
-      };
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="reader-side-tab-ai"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-side-ai"]') && document.getElementById("ai-heading")`, "AI tab rendered in side pane");
-    const aiTab = await evaluate(`({
-      selected: document.querySelector('[data-testid="reader-side-tab-ai"]')?.getAttribute("aria-selected") === "true",
-      hasPanel: Boolean(document.querySelector('[data-testid="reader-side-ai"] #ai-heading')),
-    })`);
-    await evaluate(`document.querySelector('[data-testid="reader-side-tab-flashcards"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-side-flashcards"]')`, "flashcards tab rendered in side pane");
-    const fcTab = await evaluate(`(() => {
-      const pane = document.querySelector('[data-testid="reader-side-flashcards"]');
-      const text = pane?.innerText || "";
-      return {
-        selected: document.querySelector('[data-testid="reader-side-tab-flashcards"]')?.getAttribute("aria-selected") === "true",
-        hasCourseCards: text.includes("泰勒公式展开到三阶") && text.includes("导数的定义"),
-        hasNewBtn: Boolean(document.querySelector('[data-testid="reader-side-flashcard-new"]')),
-        hasReviewBtn: Boolean(document.querySelector('[data-testid="reader-side-flashcard-review"]')),
-      };
-    })()`);
-    // 快捷新建闪卡：自动绑定当前文档页码 [[doc:d1#1]]
-    await evaluate(`document.querySelector('[data-testid="reader-side-flashcard-new"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-side-flashcard-front"]')`, "quick flashcard form opened");
-    await evaluate(`(() => {
-      const setValue = (el, value) => {
-        const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-      };
-      setValue(document.querySelector('[data-testid="reader-side-flashcard-front"]'), "协同侧栏测试卡");
-      setValue(document.querySelector('[data-testid="reader-side-flashcard-back"]'), "答案内容");
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="reader-side-flashcard-save"]')?.click()`);
-    await waitFor(`(window.__qaState.flashcards || []).some((c) => c.frontMd === "协同侧栏测试卡")`, "quick flashcard created from side pane");
-    const quickCard = await evaluate(`(() => {
-      const card = window.__qaState.flashcards.find((c) => c.frontMd === "协同侧栏测试卡");
-      return { back: card?.backMd || "", courseId: card?.courseId || "", sourceType: card?.sourceType || "" };
-    })()`);
-    // 一键沉浸复习进入侧栏复习台
-    await evaluate(`document.querySelector('[data-testid="reader-side-flashcard-review"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-side-review-card"]')`, "immersive review opened in side pane");
-    await evaluate(`document.querySelector('[data-testid="reader-side-review-exit"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-side-flashcard-list"]')`, "review exited back to card list");
-    // 工具栏「问 AI」入口已移除（与协同分屏的 AI 助教重复），AI 助教统一从协同分屏进入
-    await evaluate(`document.querySelector('[data-testid="reader-side-tab-ai"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="reader-side-ai"] input[aria-label="向 AI 助教提问"]')`, "AI tab input ready");
-    const aiTabAfter = await evaluate(`({
-      selected: document.querySelector('[data-testid="reader-side-tab-ai"]')?.getAttribute("aria-selected") === "true",
-      noToolbarAsk: !document.querySelector('[data-testid="reader-ask-ai-page"]'),
-      hasInput: Boolean(document.querySelector('[data-testid="reader-side-ai"] input[aria-label="向 AI 助教提问"]')),
-    })`);
-    check(
-      "v1.6 书内协同侧栏：笔记 | AI 助教 | 闪卡 三段切换正常；闪卡页签列出本课闪卡并支持快捷新建（自动绑定 [[doc:d1#1]]）与一键沉浸复习；工具栏不再重复出现「问 AI」按钮，AI 助教仅从协同分屏进入",
-      sideDefault.tabs.join("|") === "笔记|AI 助教|闪卡"
-        && sideDefault.notesSelected && sideDefault.notesEditor && sideDefault.width >= 400
-        && aiTab.selected && aiTab.hasPanel
-        && fcTab.selected && fcTab.hasCourseCards && fcTab.hasNewBtn && fcTab.hasReviewBtn
-        && quickCard.courseId === "c1" && quickCard.sourceType === "manual"
-        && quickCard.back.includes("[[doc:d1#1]]")
-        && aiTabAfter.selected && aiTabAfter.noToolbarAsk && aiTabAfter.hasInput,
-      JSON.stringify({ sideDefault, aiTab, fcTab, quickCard, aiTabAfter }),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="reader-back-btn"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "reader closed before split check");
-    await evaluate(`(() => {
-      window.__qaState.flashcards = window.__qaState.flashcards.filter((c) => c.frontMd !== "协同侧栏测试卡");
-    })()`);
-
-    // 书外分屏：开启时自动收起左侧课程栏；embedded 阅读器工具栏完整可见不被裁切
-    await evaluate(`document.querySelector('[data-testid="sidebar-toggle"]')?.click()`);
-    await waitFor(`Boolean(document.querySelector('aside[aria-label="课程侧边栏"]'))`, "sidebar opened before split check");
-    await evaluate(`document.querySelector('button[aria-label="分屏"]')?.click()`);
-    await waitFor(`Boolean(document.querySelector('button[aria-label="退出分屏"]'))`, "split mode enabled");
-    await sleep(150);
-    const splitCollapsed = await evaluate(`({
-      sidebarHidden: !document.querySelector('aside[aria-label="课程侧边栏"]'),
-      rightPanel: document.body.innerText.includes("右侧协同面板"),
-    })`);
-    await evaluate(`document.querySelector('[data-testid="doc-card-d1"]')?.click()`);
-    await waitFor(`Boolean(document.querySelector('[data-testid="reader-back-btn"]')) && Boolean(document.querySelector('[data-testid="reader-scroll"]'))`, "embedded reader opened in split mode");
-    await waitFor(`(document.getElementById("nf-pdf-page-1")?.textContent || "").includes("Page one text")`, "embedded pdf text layer ready");
-    const embeddedToolbar = await evaluate(`(() => {
-      const root = document.querySelector('[data-testid="reader-scroll"]')?.closest('.rounded-2xl');
-      const rect = root?.getBoundingClientRect();
-      const check = (name, sel) => {
-        const el = document.querySelector(sel);
-        if (!el) return { name, exists: false };
-        const r = el.getBoundingClientRect();
-        return {
-          name,
-          exists: true,
-          width: Math.round(r.width),
-          height: Math.round(r.height),
-          inReader: Boolean(rect && r.left >= rect.left - 1 && r.right <= rect.right + 1 && r.top >= rect.top - 1 && r.bottom <= rect.bottom + 1),
-          inViewport: r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 && r.bottom <= innerHeight + 1,
-          visible: r.width > 0 && r.height > 0,
-        };
-      };
-      const bar = document.querySelector('[data-testid="reader-back-btn"]')?.closest('.border-b');
-      return {
-        readerRect: rect ? { left: Math.round(rect.left), right: Math.round(rect.right), top: Math.round(rect.top), bottom: Math.round(rect.bottom) } : null,
-        viewport: innerWidth,
-        buttons: [
-          check("zoom", 'button[title="放大"]'),
-          check("find", '[data-testid="reader-find-toggle"]'),
-          check("bookmark", '[data-testid="reader-bookmark-toggle"]'),
-          check("pageInput", 'input[aria-label="跳转页码"]'),
-          check("prevPage", 'button[aria-label="上一页"]'),
-          check("nextPage", 'button[aria-label="下一页"]'),
-          check("modeGroup", '[role="group"][aria-label="阅读交互模式"]'),
-          check("clip", 'button[aria-label="截图记笔记"]'),
-          check("harness", '[data-testid="reader-send-harness"]'),
-        ],
-        sidePaneToggleHidden: !document.querySelector('[data-testid="reader-side-pane-toggle"]'),
-        askAiToolbarRemoved: !document.querySelector('[data-testid="reader-ask-ai-page"]'),
-        toolbarOverflow: bar ? bar.scrollWidth - bar.clientWidth : -1,
-      };
-    })()`);
-    const allEmbeddedButtonsOk = embeddedToolbar.buttons.every(
-      (b) => b.exists && b.visible && b.inReader && b.inViewport,
-    );
-    check(
-      "v1.6 书外分屏：开启分屏自动收起左侧课程栏，宽度留给左书+右协同面板；embedded 阅读器隐藏书内分屏按钮与重复的「问 AI」，缩放/查找/书签/翻页/划词手写/截图/Harness 全部完整可见且不被裁切",
-      splitCollapsed.sidebarHidden && splitCollapsed.rightPanel
-        && embeddedToolbar.readerRect
-        && embeddedToolbar.readerRect.right <= embeddedToolbar.viewport + 1
-        && embeddedToolbar.sidePaneToggleHidden
-        && embeddedToolbar.askAiToolbarRemoved
-        && allEmbeddedButtonsOk
-        && embeddedToolbar.toolbarOverflow <= 1,
-      JSON.stringify({ splitCollapsed, embeddedToolbar }),
-    );
-
-    // 收尾：关闭分屏阅读器与分屏模式，恢复平板视口，避免影响后续首页 / 单词本用例。
-    await evaluate(`document.querySelector('[data-testid="reader-back-btn"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "embedded reader closed after split check");
-    await evaluate(`document.querySelector('button[aria-label="退出分屏"]')?.click()`);
-    await waitFor(`Boolean(document.querySelector('button[aria-label="分屏"]'))`, "split mode exited after check");
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: true });
-    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
-    await evaluate(`(() => { window.__qaState.tinyPdf = false; })()`);
-
-    // v1.2.0 词卡自由导入（粘贴词单 / 文章提词）+ Harness 按学习记录选易忘词做近义词/相近词例句对比。
-    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "back to home before vocab import");
-    await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="vocab-center"]')`, "vocab center reopened for import");
-    await waitFor(`document.querySelector('[data-testid="vocab-import-open"]')`, "vocab import button visible");
-    await evaluate(`document.querySelector('[data-testid="vocab-import-open"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="vocab-import-tab-article"]')`, "article import tab visible");
-    await evaluate(`document.querySelector('[data-testid="vocab-import-tab-article"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="vocab-article-textarea"]')`, "article textarea visible");
-    await evaluate(`(() => {
-      const area = document.querySelector('[data-testid="vocab-article-textarea"]');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-      setter.call(area, "Quantum algorithms accelerate combinatorial optimization across logistics.");
-      area.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="vocab-article-extract"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="vocab-article-preview"]')`, "article candidates extracted");
-    const articleExtractCount = await evaluate(`document.querySelectorAll('[data-testid="vocab-article-preview"] li').length`);
-    await evaluate(`document.querySelector('[data-testid="vocab-article-confirm"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="vocab-article-preview"]')`, "article vocab imported");
-    // Open Harness → click "按学习记录选易忘词做近义词对比"
-    await evaluate(`document.querySelector('[data-testid="flashcards-open-harness"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="harness-pick-weak-vocab"]')`, "harness weak vocab button visible");
-    await evaluate(`document.querySelector('[data-testid="harness-pick-weak-vocab"]')?.click()`);
-    await waitFor(`(document.querySelector('[data-testid="harness-instruction"]')?.value || "").includes("近义词")`, "harness synonym preset filled");
-    const harnessVocabCheck = await evaluate(`({
-      checkedCount: [...document.querySelectorAll('[data-testid="harness-card-checkbox"]')].filter((el) => el.checked).length,
-      instruction: document.querySelector('[data-testid="harness-instruction"]')?.value || "",
-    })`);
-    await evaluate(`(() => {
-      const close = [...document.querySelectorAll('button')].find((b) => b.getAttribute("aria-label") === "关闭" || (b.textContent || "").trim() === "关闭");
-      close?.click();
-    })()`);
-    await waitFor(`!document.querySelector('[data-testid="harness-pick-weak-vocab"]')`, "harness closed after vocab check");
-    check(
-      "v1.2.0 文章提词入库 + Harness 按学习记录选易忘词做近义词/相近词例句对比",
-      articleExtractCount >= 4
-        && harnessVocabCheck.checkedCount >= 2
-        && harnessVocabCheck.instruction.includes("近义词")
-        && harnessVocabCheck.instruction.includes("例句"),
-      JSON.stringify({ articleExtractCount, harnessVocabCheck }),
-    );
-
-    // v1.5 扇贝式英文精读：点词查释义、TTS、自动带例句入生词本、AI 语境详解、段落/全文翻译与课程笔记导入。
-    await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-reader"]')`, "article reader open");
-    const articleInit = await evaluate(`({
-      paragraphs: document.querySelectorAll('[data-testid^="article-paragraph-"]').length,
-      hasCuriosityWord: Boolean(document.querySelector('[data-testid="article-word-curiosity"]')),
-      selectedTitle: document.querySelector('[data-testid="article-select"]')?.selectedOptions?.[0]?.textContent?.trim() || "",
-      speakBtn: Boolean(document.querySelector('[data-testid="article-word-curiosity"]')),
-      bilingualTab: Boolean(document.querySelector('[data-testid="article-mode-bilingual"]')),
-      translateAll: Boolean(document.querySelector('[data-testid="article-translate-all"]')),
-    })`);
-    check(
-      "v1.5 英文精读：内置示例文章渲染段落与可点击单词，提供纯英文/中英双语切换与一键翻译全文",
-      articleInit.paragraphs === 4 && articleInit.hasCuriosityWord && articleInit.selectedTitle.includes("Deliberate Practice")
-        && articleInit.bilingualTab && articleInit.translateAll,
-      JSON.stringify(articleInit),
-    );
-
-    // 未配置 AI 模型时，段落翻译给出友好引导
-    await evaluate(`document.querySelector('[data-testid="article-translate-para-0"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-translation-error"]')`, "friendly AI missing message");
-    const noAiMessage = await evaluate(`document.querySelector('[data-testid="article-translation-error"]')?.textContent || ""`);
-    check(
-      "v1.5 英文精读：未配置 AI 模型时段落翻译给出友好引导提示",
-      noAiMessage.includes("还没配置 AI 模型"),
-      noAiMessage,
-    );
-
-    // 点词查释义（在线词典返回英文释义，未命中中文时提示可配置 AI 增强）
-    await evaluate(`document.querySelector('[data-testid="article-word-curiosity"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-popover-def-0"]')`, "word popover online result");
-    const onlineLookup = await evaluate(`({
-      word: document.querySelector('[data-testid="article-popover-word"]')?.textContent?.trim() || "",
-      phonetic: document.querySelector('[data-testid="article-popover-phonetic"]')?.textContent?.trim() || "",
-      def: document.querySelector('[data-testid="article-popover-def-0"]')?.textContent || "",
-      notice: document.querySelector('[data-testid="article-word-popover"]')?.textContent || "",
-      addText: document.querySelector('[data-testid="article-add-vocab"]')?.textContent?.trim() || "",
-      hasSpeak: Boolean(document.querySelector('[data-testid="article-word-popover"] button[aria-label^="朗读"]')),
-    })`);
-    check(
-      "v1.5 英文精读点词：展示单词、音标、词性释义与朗读按钮，并提供加入生词本/AI 语境详解",
-      onlineLookup.word === "curiosity" && onlineLookup.phonetic === "/ˈkjuːriəsəti/"
-        && onlineLookup.def.includes("strong desire to know") && onlineLookup.notice.includes("配置 AI 模型")
-        && onlineLookup.addText.includes("加入生词本") && onlineLookup.hasSpeak,
-      JSON.stringify(onlineLookup),
-    );
-
-    // 一键加入生词本：自动带上所在原句例句
-    await evaluate(`document.querySelector('[data-testid="article-add-vocab"]')?.click()`);
-    await waitFor(`(document.querySelector('[data-testid="article-add-vocab"]')?.textContent || "").includes("已在生词本")`, "word added to vocab");
-    const addedVocabCard = await evaluate(`(() => {
-      const list = window.__qaState.flashcards;
-      const card = [...list].reverse().find((c) => String(c.frontMd || "").toLowerCase() === "curiosity");
-      return card ? { frontMd: card.frontMd, backMd: card.backMd, tags: card.tags, courseName: window.__qaState.courses.find((c) => c.id === card.courseId)?.name || "" } : null;
-    })()`);
-    check(
-      "v1.5 英文精读加入生词本：自动填入所在原句例句，并归入独立「单词本」占位课程",
-      Boolean(addedVocabCard)
-        && addedVocabCard.backMd.includes("Curiosity is the engine of durable memory.")
-        && addedVocabCard.backMd.includes("例句：")
-        && (addedVocabCard.tags || []).includes("vocab")
-        && addedVocabCard.courseName === "单词本",
-      JSON.stringify(addedVocabCard),
-    );
-
-    // 配置 AI 后：AI 语境详解 + 段落翻译 + 一键翻译全文（带本地缓存）
-    await evaluate(`window.__qaState.aiProviders.push({ id: "p-qa", name: "QA 模型", isDefault: true })`);
-    await evaluate(`document.querySelector('[data-testid="article-ai-context"]')?.click()`);
-    await waitFor(`(document.querySelector('[data-testid="article-popover-chinese"]')?.textContent || "").includes("语境释义")`, "AI context explanation shown");
-    const aiContextText = await evaluate(`document.querySelector('[data-testid="article-word-popover"]')?.textContent || ""`);
-    await evaluate(`document.querySelector('[data-testid="article-translate-para-0"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-translation-0"]')`, "paragraph translation shown");
-    await evaluate(`document.querySelector('[data-testid="article-translate-all"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-translation-3"]')`, "full article translated");
-    const translationCheck = await evaluate(`({
-      count: document.querySelectorAll('[data-testid^="article-translation-"]').length,
-      first: document.querySelector('[data-testid="article-translation-0"]')?.textContent || "",
-      cached: Object.keys(JSON.parse(localStorage.getItem("noteforge:reading_translations:v1") || "{}")).length,
-      cachedDict: Object.keys(JSON.parse(localStorage.getItem("noteforge:dict_cache:v1") || "{}")).length,
-    })`);
-    check(
-      "v1.5 英文精读：AI 语境详解 + 段落翻译 + 一键翻译全文，译文/词典写入本地缓存",
-      aiContextText.includes("语境释义：好奇心") && translationCheck.count === 4
-        && translationCheck.first.includes("【QA译文】") && translationCheck.cached >= 4
-        && translationCheck.cachedDict >= 1,
-      JSON.stringify({ aiContextText: aiContextText.slice(0, 120), translationCheck }),
-    );
-
-    // 导入英文文章：生词本已有词自动淡琥珀色下划线高亮
-    await evaluate(`document.querySelector('[data-testid="article-import-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-import-textarea"]')`, "article import panel");
-    await evaluate(`(() => {
-      const title = document.querySelector('input[aria-label="文章标题"]');
-      const setInput = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-      setInput.call(title, "Linear Algebra Reading");
-      title.dispatchEvent(new Event("input", { bubbles: true }));
-      const area = document.querySelector('[data-testid="article-import-textarea"]');
-      const setArea = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-      setArea.call(area, "Eigenvalue and orthogonal vectors are central to spectral theory.\\n\\nCuriosity drives memory.");
-      area.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="article-import-save"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-word-eigenvalue"]')`, "imported article rendered");
-    const importCheck = await evaluate(`({
-      title: document.querySelector('[data-testid="article-select"]')?.selectedOptions?.[0]?.textContent?.trim() || "",
-      paragraphs: document.querySelectorAll('[data-testid^="article-paragraph-"]').length,
-      eigenvalueClass: document.querySelector('[data-testid="article-word-eigenvalue"]')?.className || "",
-      curiosityClass: document.querySelector('[data-testid="article-word-curiosity"]')?.className || "",
-      storedArticles: JSON.parse(localStorage.getItem("noteforge:reading_articles:v1") || "[]").length,
-    })`);
-    check(
-      "v1.5 英文精读导入：粘贴文章保存并阅读，生词本已有词（eigenvalue/curiosity）自动高亮，文章列表持久化",
-      importCheck.title === "Linear Algebra Reading" && importCheck.paragraphs === 2
-        && importCheck.eigenvalueClass.includes("border-amber") && importCheck.curiosityClass.includes("border-amber")
-        && importCheck.storedArticles >= 2,
-      JSON.stringify(importCheck),
-    );
-
-    // 从课程空间选择已导入的笔记加载阅读
-    await evaluate(`document.querySelector('[data-testid="article-picker-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid^="article-pick-note-"]')`, "course note picker options");
-    const pickerCount = await evaluate(`document.querySelectorAll('[data-testid^="article-pick-note-"]').length`);
-    await evaluate(`document.querySelector('[data-testid^="article-pick-note-"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="article-course-picker"]')`, "note loaded as article");
-    const noteArticle = await evaluate(`({
-      title: document.querySelector('[data-testid="article-select"]')?.selectedOptions?.[0]?.textContent?.trim() || "",
-      paragraphs: document.querySelectorAll('[data-testid^="article-paragraph-"]').length,
-    })`);
-    check(
-      "v1.5 英文精读课程联动：可从课程空间选择已导入的文本笔记加载为阅读文章",
-      pickerCount >= 1 && noteArticle.title.length > 0 && noteArticle.paragraphs >= 1,
-      JSON.stringify({ pickerCount, noteArticle }),
-    );
-    // 关闭查词浮窗，保持后续课表测试界面干净
-    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
-    await sleep(120);
-
-    // v1.3 学期课表中枢：打开课表弹窗 → 导入 CSV 课表并自动建课 → 周课表网格展示 + 首页「今日下节课」联动
-    await evaluate(`document.querySelector('[data-testid="timetable-open-btn"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="timetable-modal"]')`, "timetable modal opened");
-    await evaluate(`document.querySelector('[data-testid="timetable-import-btn"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="timetable-modal"] textarea')`, "timetable import textarea");
-    await evaluate(`(() => {
-      const area = document.querySelector('[data-testid="timetable-modal"] textarea');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-      const jsDay = new Date().getDay();
-      const todayWd = jsDay === 0 ? 7 : jsDay;
-      setter.call(area, "课程名称,星期,开始节次,结束节次,起始周,结束周,单双周,教室,老师\\n离散数学," + todayWd + ",11,12,1,18,all,教三-401,王老师");
-      area.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await waitFor(`[...document.querySelectorAll('[data-testid="timetable-modal"] button')].some((b) => b.textContent?.includes("确认导入"))`, "timetable import confirm button");
-    await evaluate(`([...document.querySelectorAll('[data-testid="timetable-modal"] button')].find((b) => b.textContent?.includes("确认导入")))?.click()`);
-    await waitFor(`document.querySelector('[data-testid^="timetable-slot-"]')`, "timetable slot rendered in grid");
-    const gridSlotText = await evaluate(`document.querySelector('[data-testid^="timetable-slot-"]')?.innerText || ""`);
-    await evaluate(`document.querySelector('[aria-label="关闭课表"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="timetable-modal"]')`, "timetable modal closed");
-    check(
-      "v1.3 学期课表中枢：CSV 导入并自动建课、周课表网格展示与导出入口正常",
-      gridSlotText.includes("离散数学") && gridSlotText.includes("教三-401"),
-      JSON.stringify({ gridSlotText }),
-    );
-
-    // 返回首页，验证 v1.3 Batch 3 学习 Web 空间（首页入口 → web 极简顶栏 → 分类筛选 → 自定义书签增删 → 截图粘贴入库）
-    for (let backStep = 0; backStep < 3; backStep += 1) {
-      const atHome = await evaluate(`Boolean(document.querySelector('[data-testid="home-page"]'))`);
-      if (atHome) break;
-      await evaluate(`(() => {
-        const back = document.querySelector('[data-testid="vocab-back-home"]')
-          || document.querySelector('[data-testid="course-back-home"]')
-          || document.querySelector('[data-testid="web-back-home"]');
-        back?.click();
-      })()`);
-      await sleep(220);
-    }
-    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "back to home before web hub checks");
-    // v1.3 Batch 3: 学习 Web 空间（首页入口 → web 极简顶栏 → 分类筛选 → 自定义书签增删 → 截图粘贴入库）
-    const homeWebCard = await evaluate(`(() => {
-      const card = document.querySelector('[data-testid="home-web-card"]');
-      const text = (card?.innerText || "").replace(/\\s+/g, " ");
-      return {
-        exists: Boolean(card),
-        hasOpen: Boolean(document.querySelector('[data-testid="home-web-open"]')),
-        chips: card ? card.querySelectorAll('[data-testid^="home-web-chip-"]').length : 0,
-        text,
-      };
-    })()`);
-    check(
-      "v1.3 学习 Web 首页入口：显眼卡片展示常用站点芯片并进入完整空间",
-      homeWebCard.exists && homeWebCard.hasOpen && homeWebCard.chips >= 4
-        && homeWebCard.text.includes("学习 Web") && homeWebCard.text.includes("B 站学习区"),
-      JSON.stringify(homeWebCard),
-    );
-    await evaluate(`document.querySelector('[data-testid="home-web-open"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="web-hub-panel"]')`, "web hub panel");
-    const webChrome = await evaluate(`(() => {
-      const header = document.querySelector("header");
-      return {
-        back: Boolean(document.querySelector('[data-testid="web-back-home"]')),
-        headerText: (header?.innerText || "").replace(/\\s+/g, " "),
-        hasCourseNav: Boolean(document.querySelector('nav[aria-label="主工作区切换"]')),
-        hasSidebarToggle: Boolean(document.querySelector('[data-testid="sidebar-toggle"]')),
-        hasUrlInput: Boolean(document.querySelector('[data-testid="web-url-input"]')),
-        hasTargetCourse: Boolean(document.querySelector('[data-testid="web-target-course"]')),
-        targetValue: document.querySelector('[data-testid="web-target-course"]')?.value || "",
-      };
-    })()`);
-    check(
-      "v1.3 学习 Web 极简顶栏：← 首页 + 学习 Web，隐藏课程 4 Tab，地址栏与目标课程就绪",
-      webChrome.back && webChrome.headerText.includes("学习 Web")
-        && !webChrome.hasCourseNav && !webChrome.hasSidebarToggle
-        && webChrome.hasUrlInput && webChrome.hasTargetCourse && webChrome.targetValue === "c1",
-      JSON.stringify(webChrome),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="web-category-drive"]')?.click()`);
-    await sleep(120);
-    const webDrive = await evaluate(`(() => {
-      const card = document.querySelector('[data-testid="web-bookmarks-card"]');
-      const text = card?.innerText || "";
-      return {
-        pressed: document.querySelector('[data-testid="web-category-drive"]')?.getAttribute("aria-selected") || "",
-        hasQuark: text.includes("夸克网盘"),
-        hasBaidu: text.includes("百度网盘"),
-        hasAlipan: text.includes("阿里云盘"),
-        hasOneDrive: text.includes("OneDrive"),
-        hidesBilibili: !text.includes("B 站学习区"),
-      };
-    })()`);
-    check(
-      "v1.3 学习 Web 分类筛选：常用网盘分类仅显示 4 个网盘书签",
-      webDrive.pressed === "true" && webDrive.hasQuark && webDrive.hasBaidu
-        && webDrive.hasAlipan && webDrive.hasOneDrive && webDrive.hidesBilibili,
-      JSON.stringify(webDrive),
-    );
-    await evaluate(`document.querySelector('[data-testid="web-category-all"]')?.click()`);
-    await sleep(100);
-
-    // 自定义书签新增 / 编辑 / 删除 + 危险协议拦截
-    await evaluate(`document.querySelector('[data-testid="web-add-bookmark-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="web-bookmark-form"]')`, "web bookmark form");
-    await evaluate(`(() => {
-      const setValue = (el, value) => {
-        const proto = el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
-        el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
-      };
-      setValue(document.querySelector('[data-testid="web-bookmark-name"]'), "学校教务系统");
-      setValue(document.querySelector('[data-testid="web-bookmark-url"]'), "jw.example.edu.cn");
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="web-bookmark-save"]')?.click()`);
-    await waitFor(`[...document.querySelectorAll('[data-testid^="web-bookmark-"]')].some((el) => (el.innerText || "").includes("学校教务系统"))`, "custom bookmark added");
-    const customAdded = await evaluate(`(() => {
-      const list = JSON.parse(localStorage.getItem("noteforge:web-hub:v1") || "[]");
-      const item = list.find((b) => b.name === "学校教务系统");
-      return { id: item?.id || "", url: item?.url || "", category: item?.category || "", builtIn: item?.builtIn };
-    })()`);
-    check(
-      "v1.3 学习 Web 自定义书签：自动补全 https:// 并写入 localStorage",
-      customAdded.id.startsWith("web-") && customAdded.url === "https://jw.example.edu.cn/"
-        && customAdded.category === "custom" && customAdded.builtIn === false,
-      JSON.stringify(customAdded),
-    );
-
-    // 危险协议拦截提示
-    await evaluate(`document.querySelector('[data-testid="web-add-bookmark-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="web-bookmark-form"]')`, "web bookmark form for invalid url");
-    await evaluate(`(() => {
-      const setValue = (el, value) => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-      };
-      setValue(document.querySelector('[data-testid="web-bookmark-name"]'), "危险链接");
-      setValue(document.querySelector('[data-testid="web-bookmark-url"]'), "javascript:alert(1)");
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="web-bookmark-save"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="web-bookmark-error"]')`, "invalid url rejected");
-    const invalidUrlBlocked = await evaluate(`({
-      error: document.querySelector('[data-testid="web-bookmark-error"]')?.textContent?.trim() || "",
-      stillOpen: Boolean(document.querySelector('[data-testid="web-bookmark-form"]')),
-      count: JSON.parse(localStorage.getItem("noteforge:web-hub:v1") || "[]").length,
-    })`);
-    check(
-      "v1.3 学习 Web 书签安全：拒绝 javascript: 等危险协议并保留表单提示",
-      invalidUrlBlocked.error.includes("http") && invalidUrlBlocked.stillOpen && invalidUrlBlocked.count === 19,
-      JSON.stringify(invalidUrlBlocked),
-    );
-    await evaluate(`document.querySelector('[data-testid="web-bookmark-form"] button[type="button"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="web-bookmark-form"]')`, "bookmark form closed");
-
-    // 删除自定义书签
-    await evaluate(`document.querySelector('[data-testid="web-bookmark-delete-${customAdded.id}"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="web-bookmark-${customAdded.id}"]')`, "custom bookmark deleted");
-    const afterDelete = await evaluate(`JSON.parse(localStorage.getItem("noteforge:web-hub:v1") || "[]").length`);
-    check("v1.3 学习 Web 自定义书签删除：从列表与 localStorage 同步移除", afterDelete === 18, `count=${afterDelete}`);
-
-    // 地址栏打开：调用原生独立学习窗口命令并自动补全协议
-    await evaluate(`(() => {
-      const input = document.querySelector('[data-testid="web-url-input"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-      setter.call(input, "www.icourse163.org");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="web-open-url"]')?.click()`);
-    await waitFor(`(window.__qaState.openedStudyWeb || []).some((item) => item.url === "https://www.icourse163.org/")`, "study web window invoked");
-    const openedWeb = await evaluate(`window.__qaState.openedStudyWeb || []`);
-    check(
-      "v1.3 学习 Web 打开网址：自动补全 https 并调用原生学习窗口（桌面 open_study_web_window / Android StudyWebActivity）",
-      openedWeb.some((item) => item.url === "https://www.icourse163.org/"),
-      JSON.stringify(openedWeb),
-    );
-
-    // 网课截图粘贴 / 选择图片 → 收入错题本（OCR + 错题笔记 + FSRS 闪卡）
-    await evaluate(`(() => {
-      const b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==";
-      const bin = atob(b64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-      const file = new File([bytes], "web-course.png", { type: "image/png" });
-      const dt = new DataTransfer();
-      dt.items.add(file);
-      const input = document.querySelector('[data-testid="web-clip-file-input"]');
-      input.files = dt.files;
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
-    await waitFor(`document.querySelector('[data-testid="web-clip-preview"]')`, "web clip preview after paste/select");
-    const clipEntry = await evaluate(`(() => ({
-      preview: Boolean(document.querySelector('[data-testid="web-clip-preview"]')),
-      modeNote: Boolean(document.querySelector('[data-testid="web-clip-mode-note"]')),
-      modeMistake: Boolean(document.querySelector('[data-testid="web-clip-mode-mistake"]')),
-      modeHarness: Boolean(document.querySelector('[data-testid="web-clip-mode-harness"]')),
-      importEnabled: !document.querySelector('[data-testid="web-clip-import-btn"]')?.disabled,
-    }))()`);
-    check(
-      "v1.3 网课截图快速导入区：粘贴 / 选择截图即时预览，支持 笔记 / 错题本 / Harness 三种入库方式",
-      clipEntry.preview && clipEntry.modeNote && clipEntry.modeMistake
-        && clipEntry.modeHarness && clipEntry.importEnabled,
-      JSON.stringify(clipEntry),
-    );
-    await evaluate(`document.querySelector('[data-testid="web-clip-mode-mistake"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="web-clip-reason"]')`, "web clip mistake reason selector");
-    await evaluate(`(() => {
-      const input = document.querySelector('[data-testid="web-clip-note"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-      setter.call(input, "网课极限题");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="web-clip-import-btn"]')?.click()`);
-    await waitFor(`(document.querySelector('[data-testid="web-clip-status"]')?.textContent || "").includes("错题本")`, "web clip imported as mistake");
-    const clipImported = await evaluate(`(() => {
-      const note = window.__qaState.notes.find((n) => n.title === "网课极限题");
-      const card = note ? window.__qaState.flashcards.find((c) => c.noteId === note.id) : null;
-      return {
-        noteId: note?.id || "",
-        noteType: note?.noteType || "",
-        tags: note?.tags || [],
-        hasStem: (note?.contentMd || "").includes("## 题干"),
-        hasSolution: (note?.contentMd || "").includes("## 解析"),
-        hasClip: (note?.contentMd || "").includes("noteforge-clip://"),
-        hasOcr: (note?.contentMd || "").includes("OCR"),
-        cardLinked: card?.noteId === note?.id,
-        cardFront: card?.frontMd || "",
-        captures: (window.__qaState.harnessCaptures || []).length,
-      };
-    })()`);
-    check(
-      "v1.3 网课截图收入错题本：复用本地 OCR 生成结构化错题笔记 + 关联 FSRS 重刷闪卡",
-      clipImported.noteType === "mistake" && clipImported.tags.includes("错因：概念不清")
-        && clipImported.hasStem && clipImported.hasSolution && clipImported.hasClip
-        && clipImported.hasOcr && clipImported.cardLinked && clipImported.cardFront.includes("noteforge-clip://")
-        && clipImported.captures >= 1,
-      JSON.stringify(clipImported),
-    );
-
-    // v1.3 Batch 4: 免费网页 AI 分组 + openExternal 标记 + URL 一键剪藏
-    await evaluate(`document.querySelector('[data-testid="web-category-ai"]')?.click()`);
-    await sleep(120);
-    const aiCategory = await evaluate(`(() => {
-      const card = document.querySelector('[data-testid="web-bookmarks-card"]');
-      const text = card?.innerText || "";
-      return {
-        pressed: document.querySelector('[data-testid="web-category-ai"]')?.getAttribute("aria-selected") || "",
-        hasDeepSeek: text.includes("DeepSeek"),
-        hasGemini: text.includes("Gemini"),
-        hasChatGPT: text.includes("ChatGPT"),
-        externalButtons: card ? card.querySelectorAll('[data-testid^="web-bookmark-external-"]').length : 0,
-        hidesBilibili: !text.includes("B 站学习区"),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 免费网页 AI 分组：内置 6 个 AI 书签并标记系统浏览器打开",
-      aiCategory.pressed === "true" && aiCategory.hasDeepSeek && aiCategory.hasGemini
-        && aiCategory.hasChatGPT && aiCategory.externalButtons >= 6 && aiCategory.hidesBilibili,
-      JSON.stringify(aiCategory),
-    );
-    await evaluate(`document.querySelector('[data-testid="web-bookmark-external-builtin-ai-deepseek"]')?.click()`);
-    await waitFor(`(window.__qaState.openedUrls || []).some((url) => url === "https://chat.deepseek.com/")`, "deepseek external browser opened");
-    const openedUrls = await evaluate(`window.__qaState.openedUrls || []`);
-    check(
-      "v1.3 Batch 4 免费网页 AI 系统浏览器打开：调用 open_external_url 而非代理/注入",
-      openedUrls.includes("https://chat.deepseek.com/"),
-      JSON.stringify(openedUrls),
-    );
-    await evaluate(`document.querySelector('[data-testid="web-category-all"]')?.click()`);
-    await sleep(80);
-
-    // URL 一键剪藏：抓取 → 清洗 Markdown 预览 → 送入英文精读
-    await evaluate(`(() => {
-      const input = document.querySelector('[data-testid="web-url-clip-input"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-      setter.call(input, "https://example.com/deliberate-practice");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="web-url-clip-fetch"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="web-url-clip-preview"]')`, "web url clip preview");
-    const webClipPreview = await evaluate(`(() => {
-      const preview = document.querySelector('[data-testid="web-url-clip-preview"]');
-      const text = preview?.innerText || "";
-      return {
-        hasTitle: text.includes("Deliberate Practice Guide"),
-        hasLink: text.includes("原文链接：https://example.com/deliberate-practice"),
-        hasList: text.includes("- Focus on weakness"),
-        hidesScript: !text.includes("alert(1)"),
-        hasSaveNote: Boolean(document.querySelector('[data-testid="web-url-clip-save-note"]')),
-        hasSendReading: Boolean(document.querySelector('[data-testid="web-url-clip-send-reading"]')),
-        fetched: (window.__qaState.fetchedUrls || []).includes("https://example.com/deliberate-practice"),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 URL 一键剪藏（学习 Web）：后端抓取清洗为干净 Markdown 并提供存笔记 / 送入精读入口",
-      webClipPreview.hasTitle && webClipPreview.hasLink && webClipPreview.hasList
-        && webClipPreview.hidesScript && webClipPreview.hasSaveNote
-        && webClipPreview.hasSendReading && webClipPreview.fetched,
-      JSON.stringify(webClipPreview),
-    );
-    await evaluate(`document.querySelector('[data-testid="web-url-clip-send-reading"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-reader"]')`, "clipped article sent to reading");
-    const sentReading = await evaluate(`(() => ({
-      title: document.querySelector('[data-testid="article-select"]')?.selectedOptions?.[0]?.textContent || "",
-      hasClippedContent: (document.querySelector('[data-testid="article-reader"]')?.innerText || "").toLowerCase().includes("deliberate practice"),
-    }))()`);
-    check(
-      "v1.3 Batch 4 网页剪藏送入英文精读：自动写入文章列表并切换到精读页面",
-      sentReading.title.includes("Deliberate Practice Guide") && sentReading.hasClippedContent,
-      JSON.stringify(sentReading),
-    );
-
-    // 精听 / 写作批改模式切换 + 阅读器 URL 剪藏入口
-    await evaluate(`document.querySelector('[data-testid="article-study-listening"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-listening-panel"]')`, "listening panel");
-    const listeningUi = await evaluate(`(() => ({
-      panel: Boolean(document.querySelector('[data-testid="article-listening-panel"]')),
-      sentences: document.querySelectorAll('[data-testid^="article-sentence-"]').length,
-      play: Boolean(document.querySelector('[data-testid="article-listen-play-0"]')),
-      speed075: Boolean(document.querySelector('[data-testid="article-listen-speed-0.75"]')),
-      speed1: Boolean(document.querySelector('[data-testid="article-listen-speed-1"]')),
-      speed125: Boolean(document.querySelector('[data-testid="article-listen-speed-1.25"]')),
-      loop: Boolean(document.querySelector('[data-testid="article-listen-loop"]')),
-      masked: (document.querySelector('[data-testid="article-sentence-text-0"]')?.innerText || "").includes("•"),
-      input: Boolean(document.querySelector('[data-testid="article-dictation-input-0"]')),
-      checkBtn: Boolean(document.querySelector('[data-testid="article-dictation-check-0"]')),
-    }))()`);
-    check(
-      "v1.3 Batch 4 精听 / 听写模式：逐句切分、单句播放、循环、0.75x/1.0x/1.25x 倍速与默认遮盖原文",
-      listeningUi.panel && listeningUi.sentences >= 2 && listeningUi.play
-        && listeningUi.speed075 && listeningUi.speed1 && listeningUi.speed125
-        && listeningUi.loop && listeningUi.masked && listeningUi.input && listeningUi.checkBtn,
-      JSON.stringify(listeningUi),
-    );
-    await evaluate(`(() => {
-      const input = document.querySelector('[data-testid="article-dictation-input-0"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      setter.call(input, "Learning a language requires deliberate");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="article-dictation-check-0"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-dictation-diff-0"]')`, "dictation diff rendered");
-    const dictationDiff = await evaluate(`(() => {
-      const diff = document.querySelector('[data-testid="article-dictation-diff-0"]');
-      const text = diff?.innerText || "";
-      return {
-        rendered: Boolean(diff),
-        hasHint: text.includes("漏写") || text.includes("多写") || text.includes("拼写") || text.includes("未写完") || text.length > 10,
-        hasWrongWords: Boolean(document.querySelector('[data-testid="article-dictation-wrong-0"]')),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 听写核对：复用 spellDiff 逐字标错并支持错词加入单词本",
-      dictationDiff.rendered && dictationDiff.hasHint && dictationDiff.hasWrongWords,
-      JSON.stringify(dictationDiff),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="article-study-writing"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-writing-panel"]')`, "writing panel");
-    const writingUi = await evaluate(`(() => {
-      const level = document.querySelector('[data-testid="article-writing-level"]');
-      return {
-        panel: Boolean(document.querySelector('[data-testid="article-writing-panel"]')),
-        input: Boolean(document.querySelector('[data-testid="article-writing-input"]')),
-        levels: level ? level.options.length : 0,
-        hasAiCorrect: Boolean(document.querySelector('[data-testid="article-writing-ai-correct"]')),
-        hasWebAiSelect: Boolean(document.querySelector('[data-testid="article-writing-webai-select"]')),
-        hasCopyOpen: Boolean(document.querySelector('[data-testid="article-writing-copy-open"]')),
-        hasPaste: Boolean(document.querySelector('[data-testid="article-writing-paste"]')),
-        hasRender: Boolean(document.querySelector('[data-testid="article-writing-render"]')),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 写作批改模式：四档目标 + 自带 AI 一键批改与免费网页 AI 复制/回填双通道",
-      writingUi.panel && writingUi.input && writingUi.levels === 4 && writingUi.hasAiCorrect
-        && writingUi.hasWebAiSelect && writingUi.hasCopyOpen && writingUi.hasPaste && writingUi.hasRender,
-      JSON.stringify(writingUi),
-    );
-    await evaluate(`(() => {
-      const paste = document.querySelector('[data-testid="article-writing-paste"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      setter.call(paste, "## 总评\\n\\n整体不错\\n\\n## 地道表达\\n- **be fond of**：喜欢");
-      paste.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="article-writing-render"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-writing-result"]')`, "writing result rendered");
-    const writingRendered = await evaluate(`(() => {
-      const result = document.querySelector('[data-testid="article-writing-result"]');
-      const text = result?.innerText || "";
-      return {
-        rendered: text.includes("整体不错"),
-        phraseChip: Boolean(document.querySelector('[data-testid="article-writing-add-phrase-be fond of"]')),
-        saveNote: Boolean(document.querySelector('[data-testid="article-writing-save-note"]')),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 写作批改回填：粘贴网页 AI 回复渲染 Markdown 并提取地道表达一键加词本",
-      writingRendered.rendered && writingRendered.phraseChip && writingRendered.saveNote,
-      JSON.stringify(writingRendered),
-    );
-
-    // 阅读器内 URL 一键剪藏入口
-    await evaluate(`document.querySelector('[data-testid="article-study-reading"]')?.click()`);
-    await evaluate(`document.querySelector('[data-testid="article-clip-toggle"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="article-clip-panel"]')`, "article clip panel");
-    const articleClipEntry = await evaluate(`(() => ({
-      input: Boolean(document.querySelector('[data-testid="article-clip-url-input"]')),
-      fetch: Boolean(document.querySelector('[data-testid="article-clip-fetch"]')),
-      panel: Boolean(document.querySelector('[data-testid="article-clip-panel"]')),
-    }))()`);
-    check(
-      "v1.3 Batch 4 阅读器 URL 一键剪藏入口：抓取预览后支持存为课程笔记 / 送入英文精读",
-      articleClipEntry.panel && articleClipEntry.input && articleClipEntry.fetch,
-      JSON.stringify(articleClipEntry),
-    );
-
-    // 返回首页：0 元本地周报 + 免费网页 AI 通道
-    await evaluate(`document.querySelector('[data-testid="vocab-back-home"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "back to home from vocab after clipping");
-
-    const digestCard = await evaluate(`(() => {
-      const card = document.querySelector('[data-testid="home-digest-card"]');
-      return {
-        exists: Boolean(card),
-        hasWeekly: Boolean(document.querySelector('[data-testid="home-digest-weekly"]')),
-        hasSprint: Boolean(document.querySelector('[data-testid="home-digest-sprint"]')),
-        hasAutoWeekly: Boolean(document.querySelector('[data-testid="home-digest-auto-weekly"]')),
-        text: (card?.innerText || "").replace(/\\s+/g, " "),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 首页学习周报 & 考前冲刺入口：0 元本地默认 + 每周自动刷新开关",
-      digestCard.exists && digestCard.hasWeekly && digestCard.hasSprint && digestCard.hasAutoWeekly
-        && digestCard.text.includes("学习周报") && digestCard.text.includes("0 元"),
-      JSON.stringify(digestCard),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="home-digest-weekly"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="digest-drawer"]')`, "digest drawer opened");
-    const localWeekly = await evaluate(`(() => {
-      const markdown = document.querySelector('[data-testid="digest-markdown"]');
-      const text = markdown?.innerText || "";
-      const title = document.querySelector('[data-testid="digest-title"]')?.textContent?.trim() || "";
-      return {
-        title,
-        hasOverview: text.includes("本周概览"),
-        hasFocusTable: text.includes("分科专注时长"),
-        hasAction: text.includes("下周行动建议"),
-        hasLocalNote: Boolean(document.querySelector('[data-testid="digest-local-note"]')),
-        hasSaveNote: Boolean(document.querySelector('[data-testid="digest-save-note"]')),
-        hasHarness: Boolean(document.querySelector('[data-testid="digest-send-harness"]')),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 首页 0 元本地周报：纯本地算法秒出完整 Markdown 周报并可存笔记 / 交 Harness",
-      localWeekly.title.includes("本周学习复盘") && localWeekly.hasOverview && localWeekly.hasFocusTable
-        && localWeekly.hasAction && localWeekly.hasLocalNote && localWeekly.hasSaveNote && localWeekly.hasHarness,
-      JSON.stringify(localWeekly),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="digest-channel-webai"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="digest-webai-panel"]')`, "digest web ai panel");
-    const webAiChannel = await evaluate(`(() => {
-      const select = document.querySelector('[data-testid="digest-webai-select"]');
-      const options = select ? Array.from(select.options).map((o) => o.textContent || "") : [];
-      return {
-        options: options.length,
-        hasDeepSeek: options.some((o) => o.includes("DeepSeek")),
-        hasGeminiExternal: options.some((o) => o.includes("Gemini") && o.includes("系统浏览器")),
-        hasCopyOpen: Boolean(document.querySelector('[data-testid="digest-copy-open-webai"]')),
-        hasPaste: Boolean(document.querySelector('[data-testid="digest-paste-reply"]')),
-        hasApply: Boolean(document.querySelector('[data-testid="digest-apply-reply"]')),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 首页免费网页 AI 通道：内置 DeepSeek / Gemini 选项，复制 Prompt 打开网页并粘贴写回（零风控）",
-      webAiChannel.options >= 6 && webAiChannel.hasDeepSeek && webAiChannel.hasGeminiExternal
-        && webAiChannel.hasCopyOpen && webAiChannel.hasPaste && webAiChannel.hasApply,
-      JSON.stringify(webAiChannel),
-    );
-    await evaluate(`(() => {
-      const paste = document.querySelector('[data-testid="digest-paste-reply"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      setter.call(paste, "## AI 深度复盘\\n\\n- 本周保持节奏，优先重刷错题。");
-      paste.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evaluate(`document.querySelector('[data-testid="digest-apply-reply"]')?.click()`);
-    await waitFor(`(document.querySelector('[data-testid="digest-markdown"]')?.innerText || "").includes("AI 深度复盘")`, "digest reply applied");
-    const replyApplied = await evaluate(`({
-      applied: (document.querySelector('[data-testid="digest-markdown"]')?.innerText || "").includes("AI 深度复盘"),
-      stored: (localStorage.getItem("noteforge:latest-digest:v1") || "").includes("AI 深度复盘"),
-    })`);
-    check(
-      "v1.3 Batch 4 复盘粘贴写回：网页 AI 回复渲染进复盘并持久化到 localStorage",
-      replyApplied.applied && replyApplied.stored,
-      JSON.stringify(replyApplied),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="digest-channel-ai"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="digest-ai-panel"]')`, "digest ai panel");
-    const aiChannel = await evaluate(`({
-      hasGenerate: Boolean(document.querySelector('[data-testid="digest-ai-generate"]')),
-      hasHarness: Boolean(document.querySelector('[data-testid="digest-send-harness"]')),
-    })`);
-    check(
-      "v1.3 Batch 4 进阶 AI 通道：已配置模型 / Ollama 一键生成入口 + Harness 深度复盘入队",
-      aiChannel.hasGenerate && aiChannel.hasHarness,
-      JSON.stringify(aiChannel),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="digest-save-note"]')?.click()`);
-    await waitFor(`(window.__qaState.notes || []).some((n) => (n.tags || []).includes("学习复盘"))`, "digest saved as note");
-    const digestSavedNote = await evaluate(`(() => {
-      const note = window.__qaState.notes.find((n) => (n.tags || []).includes("学习复盘"));
-      return { title: note?.title || "", content: (note?.contentMd || "").includes("AI 深度复盘") };
-    })()`);
-    check(
-      "v1.3 Batch 4 复盘一键存为课程笔记：写入笔记库并附带学习复盘标签",
-      digestSavedNote.title.includes("本周学习复盘") && digestSavedNote.content,
-      JSON.stringify(digestSavedNote),
-    );
-
-    await evaluate(`document.querySelector('[data-testid="digest-close"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="digest-drawer"]')`, "digest drawer closed");
-    await evaluate(`document.querySelector('[data-testid="home-digest-sprint"]')?.click()`);
-    await waitFor(`document.querySelector('[data-testid="digest-drawer"]')`, "sprint digest opened");
-    const sprintDigest = await evaluate(`(() => {
-      const text = document.querySelector('[data-testid="digest-markdown"]')?.innerText || "";
-      const title = document.querySelector('[data-testid="digest-title"]')?.textContent?.trim() || "";
-      return {
-        title,
-        hasOverview: text.includes("冲刺总览"),
-        hasDaily: text.includes("每日冲刺清单"),
-        hasMistakeTask: text.includes("错题重刷"),
-        hasFlashcardTask: text.includes("闪卡复习"),
-        hasCourseSelect: Boolean(document.querySelector('[data-testid="digest-sprint-course"]')),
-      };
-    })()`);
-    check(
-      "v1.3 Batch 4 首页 0 元考前冲刺：本地算法按剩余天数（最多 7 天）拆出每日错题重刷 + 闪卡 + DDL 清单",
-      sprintDigest.title.includes("考前冲刺计划") && sprintDigest.hasOverview && sprintDigest.hasDaily
-        && sprintDigest.hasMistakeTask && sprintDigest.hasFlashcardTask && sprintDigest.hasCourseSelect,
-      JSON.stringify(sprintDigest),
-    );
-    await evaluate(`document.querySelector('[data-testid="digest-close"]')?.click()`);
-    await waitFor(`!document.querySelector('[data-testid="digest-drawer"]')`, "sprint digest closed");
-
-    // v1.6.x 首页 Bento 重排（xl+ 12 列等高网格三行，<xl 单列堆叠，无横向溢出）
-    const homeLayoutProbe = async (label) =>
-      evaluate(`(() => {
-        const page = document.querySelector('[data-testid="home-page"]');
-        if (!page) return { label: "${label}", missing: true };
-        const rect = (sel) => {
-          const el = document.querySelector('[data-testid="' + sel + '"]');
-          if (!el) return null;
-          const r = el.getBoundingClientRect();
-          return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
-        };
-        const wrap = page.parentElement;
-        const main = wrap ? wrap.parentElement : null;
-        const tracks = (el) => (el ? getComputedStyle(el).gridTemplateColumns.split(" ").filter((t) => t && t !== "none").length : 0);
-        const cardIds = ["home-hero", "home-timetable-card", "home-action-flow", "home-course-space", "home-focus-card", "home-wordbook", "home-quick-bar", "home-web-card", "home-digest-card"];
-        const cardOverflow = {};
-        for (const id of cardIds) {
-          const card = document.querySelector('[data-testid="' + id + '"]');
-          if (!card) { cardOverflow[id] = -1; continue; }
-          const cr = card.getBoundingClientRect();
-          let worst = 0;
-          for (const el of card.querySelectorAll("*")) {
-            const cs = getComputedStyle(el);
-            if (cs.display === "none" || cs.visibility === "hidden") continue;
-            const er = el.getBoundingClientRect();
-            if (er.width === 0 || er.height === 0) continue;
-            const d = Math.max(er.right - cr.right, cr.left - er.left);
-            if (d > worst) worst = d;
-          }
-          cardOverflow[id] = Math.round(worst);
-        }
-        const primaries = {};
-        for (const id of ["home-hero", "home-course-space", "home-focus-card", "home-wordbook", "home-quick-bar"]) {
-          const sec = document.querySelector('[data-testid="' + id + '"]');
-          primaries[id] = sec ? sec.querySelectorAll(".btn-primary").length : -1;
-        }
-        const tinyText = [];
-        for (const el of page.querySelectorAll("p, span, a, button, li, b")) {
-          if (!el.childNodes.length || !Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim())) continue;
-          const cs = getComputedStyle(el);
-          if (cs.display === "none" || cs.visibility === "hidden") continue;
-          const r = el.getBoundingClientRect();
-          if (r.width === 0 || r.height === 0) continue;
-          const fs = parseFloat(cs.fontSize);
-          if (el.getAttribute("aria-hidden") === "true" || el.closest('[aria-hidden="true"]')) continue;
-          if (fs < 11.9) tinyText.push((el.textContent || "").trim().slice(0, 12) + "@" + fs);
-        }
-        return {
-          label: "${label}",
-          viewport: window.innerWidth,
-          display: getComputedStyle(page).display,
-          gridTracks: tracks(page),
-          wrapWidth: wrap ? Math.round(wrap.getBoundingClientRect().width) : 0,
-          cards: {
-            hero: rect("home-hero"),
-            timetable: rect("home-timetable-card"),
-            timeline: rect("home-action-flow"),
-            course: rect("home-course-space"),
-            focus: rect("home-focus-card"),
-            wordbook: rect("home-wordbook"),
-            quick: rect("home-quick-bar"),
-            web: rect("home-web-card"),
-            digest: rect("home-digest-card"),
-            heroCta: rect("home-hero-cta"),
-            slot: rect("home-hero-slot"),
-          },
-          primaries,
-          tinyText: tinyText.slice(0, 8),
-          courseCols: (() => { const g = document.querySelector('[data-testid="home-course-space"] .grid-cols-2'); return g ? tracks(g) : 0; })(),
-          cardOverflow,
-          maxCardOverflow: Math.max(...Object.values(cardOverflow)),
-          overflow: Math.max(
-            document.documentElement.scrollWidth - window.innerWidth,
-            document.body.scrollWidth - window.innerWidth,
-            main ? main.scrollWidth - main.clientWidth : 0,
-          ),
-        };
-      })()`);
-    // 桌面 xl+：12 列等高网格 —— 第一行 Hero（span 12），第二行课程空间(8) + 右栏专注/单词书(4) 底部对齐，第三行细快捷条（span 12）
-    const wideHomeOk = (probe, minWrap, maxWrap) => {
-      if (probe.missing) return false;
-      const k = probe.cards || {};
-      if (!k.hero || !k.course || !k.focus || !k.wordbook || !k.quick || !k.web || !k.digest || !k.timeline) return false;
-      return probe.display === "grid" && probe.gridTracks === 12
-        && k.hero.left === k.quick.left && k.hero.right === k.quick.right
-        && k.course.left === k.hero.left
-        && k.focus.left >= k.course.right && k.focus.right === k.hero.right
-        && k.focus.top === k.course.top
-        && Math.abs(k.course.height - (k.focus.height + 16 + k.wordbook.height)) <= 3
-        && Math.abs(k.wordbook.bottom - k.course.bottom) <= 3
-        && k.quick.top >= k.course.bottom
-        && k.timeline.left > k.hero.left + Math.round(k.hero.width * 0.5)
-        && k.web.left >= k.quick.left && k.digest.left >= k.web.right
-        && probe.courseCols >= 2
-        && probe.primaries["home-hero"] <= 1 && probe.primaries["home-course-space"] === 0
-        && probe.primaries["home-focus-card"] <= 1 && probe.primaries["home-wordbook"] <= 1
-        && probe.primaries["home-quick-bar"] <= 1
-        && probe.tinyText.length === 0
-        && probe.wrapWidth >= minWrap && probe.wrapWidth <= maxWrap
-        && probe.maxCardOverflow <= 1
-        && probe.overflow <= 1;
-    };
-    // 平板/窄屏（<xl）：单列堆叠 —— Hero → 课程空间 → 专注 → 单词书 → 快捷条，无横向溢出
-    const stackedHomeOk = (probe) => {
-      if (probe.missing) return false;
-      const k = probe.cards || {};
-      if (!k.hero || !k.course || !k.focus || !k.wordbook || !k.quick) return false;
-      const sameCol = (a, b) => Math.abs(a.left - b.left) <= 1 && Math.abs(a.width - b.width) <= 1;
-      return probe.display === "grid" && probe.gridTracks === 1
-        && sameCol(k.hero, k.course) && sameCol(k.course, k.focus) && sameCol(k.focus, k.wordbook) && sameCol(k.wordbook, k.quick)
-        && k.hero.bottom <= k.course.top && k.course.bottom <= k.focus.top
-        && k.focus.bottom <= k.wordbook.top && k.wordbook.bottom <= k.quick.top
-        && probe.tinyText.length === 0
-        && probe.maxCardOverflow <= 1
-        && probe.overflow <= 1;
-    };
-
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
-    await sleep(320);
-    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "home ready for widescreen layout probe 1440");
-    const home1440 = await homeLayoutProbe("1440");
-    check(
-      "v1.6.x 宽屏 1440 首页 Bento 三行布局：Hero(12) → 课程空间(8)+专注/单词书(4) 底部对齐 → 细快捷条(12)，每区 ≤1 主按钮、无越界、无横向溢出",
-      wideHomeOk(home1440, 1380, 1400),
-      JSON.stringify(home1440),
-    );
-
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
-    await sleep(320);
-    const home1920 = await homeLayoutProbe("1920");
-    check(
-      "v1.6.x 宽屏 1920 首页 Bento 布局：内容容器 1640px 铺满，三行比例均衡、无越界、无横向溢出",
-      wideHomeOk(home1920, 1632, 1640),
-      JSON.stringify(home1920),
-    );
-
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
-    await sleep(320);
-    const home1280 = await homeLayoutProbe("1280");
-    check(
-      "v1.6.x 最窄宽屏 1280 首页 Bento 布局：xl 断点刚触发时三行仍等比落位、各行底部对齐、无横向溢出",
-      wideHomeOk(home1280, 1228, 1234),
-      JSON.stringify(home1280),
-    );
-
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
-    await sleep(320);
-    const home1024 = await homeLayoutProbe("1024");
-    check(
-      "v1.6.x 平板竖屏 1024 首页：xl 以下自动收拢为单列堆叠（Hero → 课程空间 → 专注 → 单词书 → 快捷条），无越界无溢出",
-      stackedHomeOk(home1024),
-      JSON.stringify(home1024),
-    );
-
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 768, height: 1024, deviceScaleFactor: 1, mobile: true });
-    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
-    await sleep(320);
-    const home768 = await homeLayoutProbe("768");
-    check(
-      "v1.6.x 平板 768 首页：单列堆叠、卡片无越界、无横向溢出",
-      stackedHomeOk(home768),
-      JSON.stringify(home768),
-    );
-
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
-    await sleep(320);
-    const home390 = await homeLayoutProbe("390");
-    check(
-      "v1.6.x 手机 390 首页：单列流式堆叠，卡片无越界、无横向溢出",
-      stackedHomeOk(home390),
-      JSON.stringify(home390),
-    );
-
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
-    await sleep(320);
-    await sleep(220);
     // Final: no runtime errors accumulated during the whole flow.
     const finalErrors = await evaluate(`window.__qaErrors.slice()`);
     check("7. 全流程无未捕获运行时报错", finalErrors.length === 0, JSON.stringify(finalErrors));
@@ -4417,6 +2734,7 @@ async function run() {
     }
   }
 
+  const failures = results.filter((r) => !r.ok);
   console.log(`\nQA smoke: ${results.length - failures.length}/${results.length} passed`);
   if (failures.length > 0) {
     process.exitCode = 1;

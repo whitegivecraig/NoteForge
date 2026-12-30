@@ -53,6 +53,17 @@ pub fn create_flashcard(
         .with_conn(|conn| flashcards::create_flashcard(conn, &input))
 }
 
+/// 单词本整本导入：单事务批量落库，20,000 词也能一次写完且跨端同步不丢。
+#[tauri::command]
+pub fn create_flashcards_batch(
+    state: State<'_, AppState>,
+    inputs: Vec<CreateFlashcardInput>,
+) -> AppResult<Vec<Flashcard>> {
+    state
+        .db
+        .with_conn(|conn| flashcards::create_flashcards_batch(conn, inputs))
+}
+
 #[tauri::command]
 pub fn update_flashcard(
     state: State<'_, AppState>,

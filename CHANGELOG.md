@@ -2,6 +2,29 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v2.0.0（2026-12-30）— 知识地图、AI 费曼考官、PDF/RSS 离线精读与架构模块化（大版本）
+
+- **课程知识地图（`KnowledgeMapPanel.tsx`、`src/lib/knowledgeMap.ts`）**：
+  - 自动聚合课程内笔记、`[[双链]]`、教材页码锚点 `[[doc:<id>#<page>]]`、标签主题与 FSRS 掌握度，零手动维护生成课程知识网络；
+  - 提供 **图谱 / 列表 / 薄弱盲区** 三视图与四色掌握度热力（已掌握 / 巩固中 / 薄弱 / 只划未学），点击节点直达原文/笔记，并可一键对薄弱点发起费曼抽查。
+- **AI 费曼考官（`FeynmanExaminerPanel.tsx`、`src/lib/feynman.ts`）**：
+  - 角色反转由用户讲给 AI 听、AI 多轮追问找漏洞；自动复用知识地图与错题本挑出本课 Top 5 薄弱点，也支持自定义主题，内置「温柔引导 / 严格面试 / 考前快检」三种风格；
+  - 支持 **已配模型流式对话** 与 **0 API 费免费网页 AI 双通道**（一键生成并复制单段 Prompt → 跳转 DeepSeek / 豆包 / Kimi / ChatGPT 网页版对话 → 粘贴回复回填解析），自动提取 0–100 掌握评分与漏洞清单，一键批量生成补漏 FSRS 闪卡并保存复盘笔记回流知识地图；抽查历史持久化最近 50 次。
+- **英文精读全链路升级（`ArticleReaderPanel.tsx`、`src/lib/pdfReading.ts`、`src/lib/rssReader.ts`、`src/lib/webClipper.ts`、`src-tauri/src/offline_dict.rs`）**：
+  - **PDF 直接精读**：支持选择课程书架或本地 PDF + 页码范围（单次最多 20 页），支持双栏先左后右重排、行尾连字符拼接、扫描页自动本机离线 OCR，加入生词本自动附带 `[[doc:id#page]]` 原页锚点；
+  - **独立离线词典库（`offline_dict.db`）**：与主数据库物理隔离（不拖慢同步与备份），支持用户导入开源 MIT 词典（如 ECDICT CSV/TSV 或任意 2–4 列词表）与自动词形还原，构建 5 级秒查链路（生词本 → 离线词典 0ms → 缓存 → 在线词典 → AI 语境兜底），清空词典后体积归零；
+  - **每日免费英文外刊 RSS**：内置 5 个经实测国内直连、无付费墙的官方公开源（ScienceDaily / Aeon / GitHub Blog / Phys.org / arXiv CS.AI Atom）与旧内置源自动迁移，支持自定义源；点开文章自动抓取并深度清洗 Markdown 标记与博客样板行进入逐词点查精读，错误提示统一去课表化。
+- **新手 10 秒上手与体验去冗（`starterProfiles.ts`、`timetable.ts`、`OnboardingModal.tsx`、`FlashcardPanel.tsx`、`WordbookPanel.tsx`、`db/flashcards.rs`）**：
+  - 空库首屏新增「10 秒一键开局」3 套场景模板（考研冲刺 / 本科理工 / 语言备考），课表内置 3 套国内高校 12 节作息预设，AI 设置支持一键探活本机 Ollama 模型与开源词表 URL 拉取；
+  - 彻底解耦「学科闪卡」与独立「单词本」中心，去除冗余归属展示与重复切换；新增单事务批量建卡接口 `create_flashcards_batch`，批量导词上限由 500 词提升至 **20,000 词**；
+  - 英文精读 4 种导入入口与课表 3 种导入方式分别收拢为统一弹窗多 Tab；清理全部第三方商业商标词。
+- **Android `StudyWebActivity` 体验优化**：
+  - 补齐 `windowSoftInputMode="adjustResize"` 与 `WindowInsetsCompat.Type.ime()` 软键盘避让，解决平板多轮网页 AI 对话时键盘遮挡输入框问题；
+  - 系统返回键/侧滑手势直接返回 NoteForge 主界面（网页历史后退由顶部「后退」按钮承担）。
+- **底层工程重构与全量验证**：
+  - 拆分 9 个数千行巨型单文件（`src/components/reader/*`、`src/hooks/useAndroidNativeBridge.ts`、`src/components/home/*`、`src/components/notes/*`、`src/components/ai/aiStreamStore.ts`、`src/components/reading/*`、`src/components/flashcards/*`、`src-tauri/src/commands/sync/tests.rs` 及 `qa/pure/*`、`qa/smoke/*`）；
+  - `npm run version:set -- 2.0.0` 双端同步；`npx tsc -p tsconfig.json --noEmit`、`cargo test --offline --locked`（69 单测 + 52 集成 + 1 ignored）、本地与 UTC 时区 `qa/pure.mjs`（135/135）、`qa/smoke.mjs`（167/167）、`npm run check:licenses`、`npm run build`、Android Kotlin Release 编译及 Windows EXE / Android 平板真机全链路实测全部通过。
+
 ## v1.3.0（2026-12-29）— 个人学习集中平台：驾驶舱、错题闭环、学习 Web 与外语进阶（次版本）
 
 - **UI 瘦身与首页「个人学习驾驶舱」视觉升级（`TopBar.tsx`、`DocumentPanel.tsx`、`HomePage.tsx`、`FocusTimerDock.tsx`、`src/lib/focusTimer.ts`）**：
@@ -32,7 +55,7 @@
 - **全新三层极简导航与默认「首页」（`HomePage.tsx`、`TopBar.tsx`、`App.tsx`）**：
   - 区分 **干净首页（`home`）/ 独立单词本（`vocab`）/ 课程工作区（`course`）** 三层场景：首页顶栏隐藏课程 4 Tab 与侧栏开关，一屏汇总「今日课表」「课程空间快捷选课」「单词书 · 每日背词」；点进课程才出现课程专属 `笔记 | 阅读·手写 | 闪卡 | AI 助教`；
   - 课程空间列表隐藏内部「单词本」占位课程，彻底消除与《大学英语》等真实英语课的冲突，同时保持划词入词本与「原文 P.N」跨端回跳打通。
-- **扇贝式英文精读与多级查词（`ArticleReaderPanel.tsx`、`src/lib/wordLookup.ts`、`lookup_word_online`）**：
+- **互动英文精读与多级查词（`ArticleReaderPanel.tsx`、`src/lib/wordLookup.ts`、`lookup_word_online`）**：
   - 纯单词本模式新增「英文精读」子页签，支持导入/粘贴/读取课程英文文章、生词高亮、**点击任意单词即刻弹出释义浮窗**（本地生词本 → 免费在线词典/本地缓存 → AI 语境详解，支持 TTS 发音与自动带原句加入生词本）；
   - 支持**段落翻译与「纯英文 / 中英双语」全文对照切换**（译文按段缓存），并在 PDF/文档划词浮动条补充「查词 / 翻译」快捷入口。
 - **学期课表中枢（`src/lib/timetable.ts`、`TimetableModal.tsx`、`commands/system.rs`）**：
