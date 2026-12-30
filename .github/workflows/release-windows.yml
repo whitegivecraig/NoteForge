@@ -1,7 +1,6 @@
 name: Release Windows
 
-# v* 或 win-v* tag 推送或手动触发 → 校验 Windows 版本一致 → 前置校验 → 构建 MSI / NSIS + noteforge-mcp.exe → 创建 GitHub Release。
-# 独立于 Android APK 发版；Android 发版见 .github/workflows/release-android.yml。
+# v* 或 win-v* tag 推送或手动触发 → 校验 Windows 版本一致 → 前置校验 → 构建 MSI / NSIS + noteforge-mcp.exe → 创建/更新统一 GitHub Release（与 Linux / Android 合并至同一 vX.Y.Z 页面）。
 on:
   push:
     tags:
@@ -189,7 +188,7 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: NoteForge Windows ${{ needs.prepare.outputs.tag }}
+          name: NoteForge ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           make_latest: true
           allowUpdates: true

@@ -1,15 +1,15 @@
 name: Release Android
 
-# android-v* tag 推送或手动触发 → 校验 Android 版本一致 → 前端构建与纯函数校验 → 构建 APK → 创建独立 GitHub Release。
-# 独立于 Windows EXE 发版（make_latest: false，不影响旧版桌面端 /releases/latest）；Windows 发版见 .github/workflows/release-windows.yml。
+# v* 或 android-v* tag 推送或手动触发 → 校验 Android 版本一致 → 构建 APK → 合并上传至同一个 GitHub Release（v* 与 Windows / Linux 共用同一发版页）。
 on:
   push:
     tags:
+      - "v*"
       - "android-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 Android tag（如 android-v1.2.0）；留空则使用 android-v<tauri.android.conf.json 版本>"
+        description: "要发布的 Android tag（如 v2.1.0 或 android-v2.1.0）；留空则使用 v<tauri.android.conf.json 版本>"
         required: false
         default: ""
         type: string
@@ -58,7 +58,7 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="${INPUT_TAG:-}"
             if [ -z "$TAG" ]; then
-              TAG="android-v$(node -p "require('./src-tauri/tauri.android.conf.json').version")"
+              TAG="v$(node -p "require('./src-tauri/tauri.android.conf.json').version")"
             fi
           else
             TAG="$REF_NAME"
@@ -222,12 +222,19 @@ jobs:
           name: android-release-assets
           path: release-assets
 
-      - name: Create GitHub Release
+      - name: Rename Android SHA256SUMS to avoid overwriting desktop checksums
+        shell: bash
+        run: |
+          if [ -f release-assets/SHA256SUMS.txt ]; then
+            mv release-assets/SHA256SUMS.txt release-assets/SHA256SUMS-android.txt
+          fi
+
+      - name: Create or update unified GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: NoteForge Android v${{ needs.prepare.outputs.version }}
+          name: NoteForge ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           make_latest: false
           allowUpdates: true
@@ -246,5 +253,5 @@ jobs:
             echo "|---|---|"
             while read -r hash name; do
               echo "| \`$name\` | \`$hash\` |"
-            done < release-assets/SHA256SUMS.txt
+            done < release-assets/SHA256SUMS-android.txt
           } >> "$GITHUB_STEP_SUMMARY"

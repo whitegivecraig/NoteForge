@@ -58,9 +58,13 @@ if (androidMatch) {
   );
 }
 
-// A generic `vX.Y.Z` tag is allowed to trigger both Windows and Linux release pipelines.
-if (expectedTarget && platform !== expectedTarget && !(expectedTarget === "linux" && /^v\d+\.\d+\.\d+$/.test(rawTag))) {
+// A generic `vX.Y.Z` tag is allowed to trigger Windows, Linux, and Android unified release pipelines.
+const isGenericTag = /^v\d+\.\d+\.\d+$/.test(rawTag);
+if (expectedTarget && platform !== expectedTarget && !isGenericTag) {
   fail(`tag「${rawTag}」属于 ${platform} 平台，与当前流水线目标 ${expectedTarget} 不匹配`);
+}
+if (expectedTarget === "android" && isGenericTag) {
+  platform = "android";
 }
 
 const root = process.cwd();
