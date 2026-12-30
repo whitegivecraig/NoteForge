@@ -1,139 +1,112 @@
-# NoteForge · 知枢
+# 知枢 · NoteForge
 
-> **Local-first cross-device study workbench for deep learners.**  
-> 面向深度学习者的本地优先跨端学习工作台：多课程笔记与双链 + PDF 阅读与手写 + FSRS 间隔重复闪卡 + AI 学习助教 + MCP 外部 AI Harness 协作闭环。
+<p align="center">
+  <strong>给「Windows / Linux 电脑 + Android 平板」学习者的本地优先免费学习工作台</strong><br/>
+  PDF 阅读与原生手写 · 错题闭环 · FSRS 闪卡 · 课程知识地图 · AI 费曼考官 · MCP 外部 Agent 协作
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB.svg)](https://v2.tauri.app/)
-[![React 19](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
+<p align="center">
+  <a href="https://github.com/whitegivecraig/NoteForge/releases/latest"><img src="https://img.shields.io/github/v/release/whitegivecraig/NoteForge?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=2563eb" alt="Latest Release"></a>
+  <a href="https://github.com/whitegivecraig/NoteForge/releases/latest"><img src="https://img.shields.io/github/downloads/whitegivecraig/NoteForge/total?label=%E6%80%BB%E4%B8%8B%E8%BD%BD&color=16a34a" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-24C8DB.svg" alt="Tauri v2"></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20Linux-475569" alt="Platforms">
+</p>
 
----
-
-## 核心特性
-
-### 1. 本地优先、数据完全归自己
-- 单库 **SQLite + FTS5** 全文检索（支持中文/英文全库检索笔记、闪卡、摘录、文档与批注），无厂商锁定。
-- 内置完整版本历史（每次编辑/勘误自动快照，支持回滚）、回收站、加密密钥存储（Windows Keyring / 密钥封装）与带校验的备份/恢复。
-- 支持 **局域网点对点同步**（6 位配对码 + 输错限流）与 **WebDAV 同步**（支持仅文字模式 + PDF/图片按需下载）。
-
-### 2. PDF 阅读、截图摘录与平板原生手写
-- **桌面端（Windows / macOS / Linux）**：连续滚动 PDF 阅读器（支持横/竖版混排 PDF 逐页比例适配）、划词高亮、文字/区域截图摘录、分屏边读边记、Windows 本机离线 OCR（扫描版 PDF 自动叠加可划词文字层）、手写批注。
-- **Android 平板端（原生 Kotlin 画布）**：`NativeInkActivity` + `InkCanvasView` 硬件加速无限画布，支持触控笔压感曲线、悬停光标、防误触、笔杆侧键/双击校准、手指双击固定铺满屏幕、长按框选截图（可存为摘录笔记或直接发给 Harness 解题）。
-
-### 3. AI 学习助教（全平台纯 Rust HTTP，零 `curl` 依赖）
-- 桌面端与 Android APK 共用纯 Rust `attohttpc` + `rustls` 传输层，支持 SSE 流式输出与推理模型思考过程（`reasoning_content`）折叠展示，切换标签页后台继续生成不丢回答。
-- 内置一键预设（**DeepSeek** / **OpenRouter** / **阿里百炼** / **硅基流动** / **本地或局域网 Ollama** / **任意 OpenAI 兼容网关**），支持在线拉取 `/models` 列表与编辑配置；平板端可从局域网同步配置自动推断电脑 IP。
-- 支持 **FTS5 本地零 Token 笔记召回（RAG）**、5 种教学讲解模式（分步解题 / 苏格拉底追问 / 闪卡总结 / 专题讲课 / 直接解答），回答可一键存为笔记或整理为闪卡。
-- 支持直接在 AI 助教内切换至 **外部 Harness 队列模式**（免配 API Key 也可发题）。
-
-### 4. MCP 学习 Harness 闭环（`noteforge-mcp`）
-- 提供独立 `noteforge-mcp` 可执行程序（**stdio JSON-RPC**）及应用内 **Streamable HTTP** 服务（Bearer 鉴权）。
-- 可接入 **WorkBuddy、Claude Code、Gemini CLI、Codex、Cursor** 等任意支持 MCP 的外部 AI 代理：
-  1. 在电脑或平板把题目截图（含手写批注）、题目文字或闪卡放进待整理队列（支持指定 `targetWorker`）。
-  2. 外部 Harness 通过 `get_pending_study_tasks` → `claim_study_task`（原子租约防冲突）→ `get_course_context` / `render_pdf_page` 看原图与本页已有笔记。
-  3. 通过 `save_markdown_note`（支持 `create` / `append` 追加到原笔记 / `replace` 原地勘误并保留历史快照，自动附 `[[doc:<id>#<page>|…]]` 回跳链接）与 `create_flashcards` 写回学习库。
-  4. `complete_study_task` 完成后同步回所有设备。
-
-### 5. 笔记、公式与 FSRS 间隔重复闪卡
-- Markdown 块级渲染 + KaTeX 数学公式（`$...$`、`$$...$$`、`\(...\)`、`\[...\]`）+ `==挖空==` 背诵模式 + 错题错因标签 + 双向链接 `[[...]]`。
-- 内置 **FSRS** 记忆算法、沉浸复习队列、每日复习目标与近 4 周热力图、按当前课程自动过滤的「今日」看板与截止事项提醒。
+<p align="center">
+  <a href="#-下载与-3-分钟上手">🚀 立即下载</a> ·
+  <a href="#-界面预览">🖼️ 界面预览</a> ·
+  <a href="#-为什么做知枢">💡 解决什么痛点</a> ·
+  <a href="#-接入外部-mcp-harness">🤖 接入 Claude Code / Codex / Gemini</a> ·
+  <a href="https://github.com/whitegivecraig/NoteForge/discussions">💬 社区讨论</a>
+</p>
 
 ---
 
-## 技术栈与目录结构
+> **一句话定位**：如果你用 **Windows 电脑 + 安卓平板** 考研、刷专业课、读论文，又不想在 PDF 批注软件、Markdown 笔记、Anki 闪卡和 AI 聊天窗之间来回复制粘贴——**知枢**把整条学习流水线装进一个 **100% 本地、无订阅费、单库可控** 的跨端工作台。
 
-```text
-.
-├── src/                        # React 19 + TypeScript + Tailwind 前端
-│   ├── components/             # 笔记、PDF 阅读/手写、闪卡、AI 助教、Harness、同步中心
-│   └── lib/                    # Tauri IPC 封装、FSRS/学习统计、WebDAV 同步、封面与预览
-├── src-tauri/                  # Rust + Tauri v2 后端
-│   ├── migrations/             # SQLite Schema 迁移（0001 ~ 0011）
-│   ├── src/
-│   │   ├── bin/noteforge-mcp.rs # 独立 MCP stdio 服务入口
-│   │   ├── mcp_server.rs       # MCP 核心协议（stdio + Streamable HTTP）
-│   │   ├── lan_sync.rs         # 局域网同步服务（配对码 + 流式附件中转）
-│   │   ├── commands/           # Tauri Commands（AI、同步、文档、笔记、闪卡、Harness）
-│   │   └── db/                 # SQLite 仓库、FSRS、FTS5、版本历史、回收站、同步引擎
-│   └── gen/android/            # Android Kotlin 原生壳（NativeInkActivity / InkCanvasView）
-├── qa/                         # 纯函数测试（pure.mjs）+ 无头浏览器端到端冒烟（smoke.mjs）
-├── scripts/                    # 许可证审计（check-licenses.mjs）、版本同步（sync-version.mjs）
-└── docs/                       # 路线图、已知问题、发布检查单
-```
+![知枢首页驾驶舱：课表、今日时间线、DDL、专注计时器与课程空间](docs/assets/01-home-cockpit.png)
 
 ---
 
-## 本地开发与构建
+## 💡 为什么做知枢？
 
-### 环境要求
-- **Node.js** `>= 22`
-- **Rust** `>= 1.89`（含 `cargo`）
-- **Windows**：Visual Studio C++ Build Tools + WebView2（Windows 10/11 默认内置）
-- **Android（可选）**：Android Studio / JDK 17+、Android SDK + NDK、Rust 目标 `aarch64-linux-android`
+很多学生和自学者的日常都很割裂：
+- **平板看 PDF 手写**（MarginNote 只绑苹果，安卓平板很难找同级闭环）；
+- **电脑记公式笔记**（Obsidian / 思源好用，但和 PDF 原页回跳、错题重刷、FSRS 闪卡得自己折腾插件）；
+- **AI 问完就忘**（在网页里问懂了一道题，关掉标签页知识不会沉淀成笔记和复习卡）。
 
-### 安装与运行
-```bash
-# 1. 安装前端依赖
-npm ci
+知枢直接把这 4 个环节打通成一条闭环：
 
-# 2. 启动桌面开发模式
-npm run tauri dev
-```
-
-### 测试与质量检查
-```bash
-# 前端类型检查 + 构建 + 纯函数单测 + 无头浏览器冒烟测试
-npm run qa
-
-# Rust 单元测试 + 数据库集成测试
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# 依赖许可证合规检查（npm + Cargo）
-npm run check:licenses
-```
-
-### 打包发布
-```bash
-# 桌面端安装包（Windows MSI / NSIS）
-npx tauri build
-
-# 只出桌面端 exe（不生成安装包）
-npx tauri build --no-bundle
-
-# 独立编译 MCP Server 可执行文件（注意带上 custom-protocol 特性，否则会被 build.rs 拦下）
-cargo build --manifest-path src-tauri/Cargo.toml --bin noteforge-mcp --release --features tauri/custom-protocol
-```
-
-> ⚠️ Windows 桌面端不要直接跑 `cargo build --release`：不经过 `tauri build` 时不会启用 `custom-protocol`，编出来的 exe 会去加载开发地址 `http://127.0.0.1:1420`，打开就是「127.0.0.1 拒绝连接」。`src-tauri/build.rs` 已加编译期防呆，遇到这种情况会直接报错并提示正确命令。
-
-#### Android APK 构建提示
-交叉编译 `libnoteforge_lib.so` 时请务必启用 `tauri/custom-protocol`（否则 APK 会尝试连接开发服务器 `127.0.0.1:1420`）：
-```bash
-# 1. 先构建前端静态资源 dist/
-npm run build
-
-# 2. 交叉编译 arm64-v8a 原生库（需配置对应 NDK linker 环境变量）
-cargo build --manifest-path src-tauri/Cargo.toml \
-  --target aarch64-linux-android --lib --release --features tauri/custom-protocol
-
-# 3. 拷贝到 jniLibs 并用 Gradle 打包
-cp src-tauri/target/aarch64-linux-android/release/libnoteforge_lib.so \
-   src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libnoteforge_lib.so
-cd src-tauri/gen/android && ./gradlew assembleArm64Debug -x rustBuildArm64Debug
-```
+1. **读与写在一起**：电脑分屏阅读 PDF（含离线 OCR）/ 安卓平板原生压感手写，框选一道错题或知识点，一键带 `[[doc:id#page]]` 原页锚点存为笔记、收入错题本、生成 FSRS 闪卡。
+2. **刷题与背诵在一起**：内置 **FSRS 间隔重复**、**错题重刷台**（默认遮盖解析重做 → 1–4 评分联动记忆曲线）、**自动聚合课程知识地图**（一眼看出哪一章是薄弱盲区）与 **独立单词本 + 英文精读点词即查**。
+3. **0 API 费也能用 AI 费曼考官**：支持自带 DeepSeek / OpenRouter / 阿里百炼 / 本机 Ollama，也支持 **0 API 费免费网页 AI 双通道**（一键复制结构化 Prompt 交给 DeepSeek / 豆包 / Kimi / ChatGPT 网页版，粘贴回复自动拆出薄弱点与补漏闪卡）。
+4. **把 Coding Agent 接进本地学习库（MCP Harness）**：内置 `noteforge-mcp`（支持 stdio / Streamable HTTP / Linux 云端 24/7 无头常驻）。你在平板把难题截个图丢进队列，电脑或云端的 **Claude Code / Gemini CLI / Codex / Cursor / WorkBuddy** 自动领题看原图，把分步解析、原文回跳链接和 FSRS 闪卡直接写回你的本地库。
 
 ---
 
-## 接入外部 MCP Harness
+## 🖼️ 界面预览
 
-MCP 代码已随仓库开源（`src-tauri/src/mcp_server.rs` + `src-tauri/src/bin/noteforge-mcp.rs`）；[GitHub Releases](../../releases) 的发布附件里同时提供：
+| PDF 分屏阅读 + 手写批注 + KaTeX 笔记 | 课程知识地图（自动聚合薄弱点 + 原文回跳） |
+| :---: | :---: |
+| ![PDF 分屏阅读与笔记](docs/assets/02-pdf-split-notes.png) | ![课程知识地图](docs/assets/03-knowledge-map.png) |
+| **错题重刷台（遮盖解析重做 + 联动 FSRS）** | **AI 费曼考官（自带模型 / 0 费网页 AI 双通道）** |
+| ![错题重刷台](docs/assets/04-mistake-practice.png) | ![AI 费曼考官](docs/assets/05-feynman-examiner.png) |
+| **MCP Harness 队列（多外部 Agent 异步写回）** | **英文精读与独立单词本（离线词典秒查）** |
+| ![MCP Harness 协作队列](docs/assets/06-harness-mcp-hub.png) | ![英文精读点词查词](docs/assets/07-english-reading.png) |
 
-- `noteforge-mcp.exe`（Windows 独立 stdio MCP 服务，可直接下载使用）；
-- `NoteForge_*_x64-setup.exe` / `.msi` 安装包（安装目录与 `noteforge.exe` 同目录自带 `noteforge-mcp.exe`）。
+<details>
+<summary>🌙 查看暗黑模式预览（FSRS 数学闪卡工作区）</summary>
 
-### 方式一：stdio（本地 Harness 直接启动）
+![暗黑模式 FSRS 闪卡](docs/assets/08-flashcards-dark.png)
 
-默认数据目录：Windows 为 `%APPDATA%\com.noteforge.zhishu`（`NOTEFORGE_DATA_DIR` 可覆盖）。在客户端 `mcp.json` 中加入 `noteforge`：
+</details>
+
+---
+
+## 🚀 下载与 3 分钟上手
+
+前往 **[GitHub Releases 最新版本](https://github.com/whitegivecraig/NoteForge/releases/latest)** 按你的设备直接下载（均为 GitHub Actions 公开自动构建，附完整 `SHA256SUMS` 校验）：
+
+| 设备 / 用途 | 推荐下载文件 | 体积参考（v2.1.0） | 说明 |
+| :--- | :--- | :--- | :--- |
+| **Windows 10/11（推荐）** | `NoteForge_*_x64-setup.exe` | ~6.6 MB | NSIS 安装包（同目录自带 `noteforge-mcp.exe`） |
+| **Android 平板 / 手机** | `NoteForge_*_android_app-universal-release.apk` | ~16.7 MB | 原生 Kotlin 压感手写 + ML Kit 中文离线 OCR |
+| **Linux 桌面端** | `NoteForge_*_amd64.deb` / `.AppImage` | ~8.5 MB | 如精简系统中文变方块，安装 `fonts-noto-cjk` 即可 |
+| **Linux 云端无头 MCP** | `noteforge-mcp-*-linux-x86_64.tar.gz` | ~1.2 MB | 零 GUI 依赖，可内置 24/7 云端同步 Hub |
+
+> **关于安装提示的坦诚说明**：
+> - **Windows**：个人开源项目暂未购买商业代码签名证书，首次运行可能弹出 SmartScreen「Windows 已保护你的电脑」——点击 **「更多信息」→「仍要运行」** 即可（也可对照 Release 页的 `SHA256SUMS.txt` 或源码自行构建）。
+> - **Android**：直接下载 APK 侧载安装，系统允许「安装未知来源应用」即可；默认不申请通讯录/定位等无关权限。
+
+### 3 步快速开始（免配 API Key、免建服务器）
+
+1. **10 秒一键开局**：首次打开空库直接选择场景模板（**考研冲刺 / 本科理工 / 语言备考**），自动生成课程框架与示例结构，无需从零折腾。
+2. **拖入一份 PDF 开始读**：在课程「阅读 · 手写」里导入讲义或真题，划词/框选截图一键存笔记或「收入错题本」（自动生成 FSRS 重刷卡）。
+3. **跨设备同步（可选）**：在电脑与平板均打开「同步中心」→ 选择 **局域网直连（6 位配对码）** 或配置 **WebDAV**（支持仅文字快速同步 + PDF 按需拉取），也可以用 Linux 无头服务搭 24/7 自有同步 Hub。
+
+---
+
+## ✨ 完整功能一览
+
+- **本地优先、数据 100% 归自己**：单文件 `SQLite + FTS5` 全库中英文秒搜；每次编辑自动快照支持版本回滚；内置回收站、校验备份/恢复与系统密钥托管。
+- **首页个人学习驾驶舱**：课表导入（`.ics` / WakeUp / CSV / 网页 / AI 识图）+ 今日时间线 + 临近 DDL + 课程绑定专注番茄钟 + 0 元本地算法「学习周报 & 考前 7 天冲刺排程」。
+- **PDF 阅读、离线 OCR 与平板原生手写**：
+  - 桌面端支持横竖混排 PDF 适配、分屏三合一侧栏（笔记 / AI 助教 / 闪卡）、Windows WinRT 离线 OCR。
+  - Android 端原生 `NativeInkActivity` + `InkCanvasView` 硬件加速无限画布（压感曲线、防误触、侧键校准、长按框选截图直发笔记或 Harness）+ ML Kit 中文离线 OCR。
+- **笔记、错题本与 FSRS 闪卡**：Markdown + KaTeX 数学公式 + `==挖空==` 背诵 + `[[双向链接]]`；编辑关联笔记/错题时可 **0 费本地同步更新闪卡内容并完整保留 FSRS 复习进度**；支持导出/打印「纯题干卷（带留白）」与「答案解析卷」。
+- **知识地图 & AI 费曼考官**：自动聚合课程薄弱点生成图谱与盲区矩阵；角色反转由你讲给 AI 听，AI 追问找漏洞并一键生成补漏闪卡。
+- **独立单词本 & 英文精读**：支持导入 JSON / CSV / Anki 词表（单次最高 20,000 词）、导入开源离线词典（如 ECDICT）、PDF/免费外刊 RSS 直接精读、点击查词、听写标错与写作批改。
+- **内置「学习 Web」空间**：集中管理网课（B 站 / MOOC / 学堂在线 / MIT OCW）、网盘与学术站点，支持一键截屏入错题/笔记、网页正文剪藏与 PDF 下载自动进书架。
+- **AI 学习助教**：全平台纯 Rust `attohttpc + rustls` 流式传输（支持折叠 `reasoning_content`、后台继续生成），内置 DeepSeek / OpenRouter / 阿里百炼 / 硅基流动 / 本地或局域网 Ollama 预设与 FTS5 零 Token 本地 RAG。
+
+---
+
+## 🤖 接入外部 MCP Harness
+
+知枢开源提供独立 `noteforge-mcp`（**stdio JSON-RPC**）与应用内 **Streamable HTTP** 服务，让外部 AI Coding Agent 直接读写你的本地学习库（共 **12 个 MCP 工具**，含 15 分钟原子任务租约与原页截图渲染）：
+
+- **方式一：本地 stdio**（Windows 安装包同目录已自带 `noteforge-mcp.exe`，数据目录默认 `%APPDATA%\com.noteforge.zhishu`）
 
 ```json
 {
@@ -150,50 +123,87 @@ MCP 代码已随仓库开源（`src-tauri/src/mcp_server.rs` + `src-tauri/src/bi
 }
 ```
 
-其他客户端等价写法（路径换成实际位置）：
+- **方式二：Streamable HTTP（局域网 / 远程 / 手机平板协同）**：在知枢桌面端「Harness → 接入 Harness」一键开启 `http://<IP>:8766/mcp` + Bearer Token，可直接复制给 **Claude Code / Codex CLI / Gemini CLI / Cursor / WorkBuddy** 并点「一键自检 MCP」。
+- **进阶部署指南**：
+  - 接入 **Gemini 网页版（Remote HTTPS MCP）**：[docs/mcp-gemini-web.md](docs/mcp-gemini-web.md)
+  - **Linux 云服务器 24/7 无头 MCP + 自有同步 Hub**（Docker / systemd / Nginx）：[docs/deploy-linux-mcp.md](docs/deploy-linux-mcp.md)
+
+<details>
+<summary>📋 查看全部 MCP 工具列表与 CLI 一行接入命令</summary>
+
+**提供工具**：`list_bookshelf`、`get_course_context`、`search_notes`、`read_note`、`get_learning_digest`、`get_pending_study_tasks`、`claim_study_task`、`render_pdf_page`、`save_markdown_note`（`create` / `append` / `replace`）、`create_flashcards`、`complete_study_task`、`fail_study_task`。
 
 ```bash
-# Claude Code
+# Claude Code (stdio)
 claude mcp add noteforge --env NOTEFORGE_DATA_DIR="%APPDATA%\\com.noteforge.zhishu" -- "C:\\Path\\To\\noteforge-mcp.exe"
 
-# Codex CLI（~/.codex/config.toml）
-[mcp_servers.noteforge]
-command = "C:\\Path\\To\\noteforge-mcp.exe"
-env = { NOTEFORGE_DATA_DIR = "C:\\Users\\<你>\\AppData\\Roaming\\com.noteforge.zhishu" }
+# Claude Code (Streamable HTTP)
+claude mcp add --transport http noteforge http://127.0.0.1:8766/mcp --header "Authorization: Bearer <token>"
 ```
 
-### 方式二：Streamable HTTP（跨设备 / 远程 Harness）
-
-在知枢桌面端「Harness → 接入 Harness」开启 Streamable HTTP 服务（默认 `127.0.0.1:8766`，可设端口/局域网开放/访问 Token），客户端填 `http://<电脑IP>:8766/mcp` + `Authorization: Bearer <token>`：
-
-- **Gemini CLI** `~/.gemini/settings.json`：`mcpServers.noteforge.httpUrl = "http://127.0.0.1:8766/mcp"` + `headers.Authorization`
-- **Claude Code**：`claude mcp add --transport http noteforge http://127.0.0.1:8766/mcp --header "Authorization: Bearer <token>"`
-- **Cursor / 通用 MCP 客户端**：`{"mcpServers":{"noteforge":{"url":"http://127.0.0.1:8766/mcp","headers":{"Authorization":"Bearer <token>"}}}}`
-- **Codex CLI** `~/.codex/config.toml`：`[mcp_servers.noteforge]` `url = "http://127.0.0.1:8766/mcp"` + `http_headers = { Authorization = "Bearer <token>" }`
-
-> 在知枢「Harness → 接入 Harness」页可以直接一键复制本机实际路径/端口/Token 的完整配置，并点「一键自检 MCP」实测 `initialize` / `tools/list` / `list_bookshelf`。
->
-> 如需接入 **Gemini 网页版（自定义关联应用 / Remote HTTPS MCP）**，详见实战指南与避坑总结：[docs/mcp-gemini-web.md](docs/mcp-gemini-web.md)。
-
-### 提供的 MCP 工具（11 个）
-
-`list_bookshelf`、`get_course_context`、`search_notes`、`read_note`、`get_pending_study_tasks`、`claim_study_task`（15 分钟原子租约，防多端重复抢单）、`render_pdf_page`（含原图与本页已有笔记）、`save_markdown_note`（`create` / `append` / `replace`）、`create_flashcards`、`complete_study_task`、`fail_study_task`。
+</details>
 
 ---
 
-## 当前已知限制（初版坦诚说明）
+## 🛠️ 本地开发与构建
 
-- **手写层跨端互通**：Android 原生画布笔迹（`noteforge_ink/*.json`）与桌面 WebView 手写批注（SQLite `annotations`）目前分开存储，双向同步已支持各自同步，并可在桌面端阅读 PDF 时叠加显示；平板侧查看桌面手写层仍以同步回传的渲染图为准。
-- **离线 OCR 平台范围**：离线本地 OCR 依赖 Windows WinRT OCR（`Windows.Media.Ocr`），Android 端请使用视觉模型或 Harness 看图解题。
-- **Android 正式版签名**：仓库内默认仅配置 Debug 签名用于本地真机安装；发布正式版请自行配置 `keystore` 与签名参数。
-- **安全策略**：桌面端 `tauri.conf.json` 当前 `csp` 为 `null`（便于兼容本地 KaTeX/PDF Worker/WebDAV），后续版本将逐步收紧。
+<details>
+<summary>展开查看技术栈、目录结构与从源码构建命令</summary>
 
-更多计划见 [docs/roadmap.md](docs/roadmap.md) 与 [docs/known-issues.md](docs/known-issues.md)。
+### 技术栈与目录结构
+- **前端**：React 19 + TypeScript + Tailwind CSS + Vite + KaTeX + PDF.js
+- **后端**：Rust + Tauri v2 + SQLite (`rusqlite` + FTS5) + `attohttpc` (`rustls`)
+- **移动端原生壳**：Android Kotlin（`NativeInkActivity` / `InkCanvasView` / `StudyWebActivity` + ML Kit OCR）
+
+```text
+.
+├── src/                        # React 19 + TypeScript + Tailwind 前端
+├── src-tauri/                  # Rust + Tauri v2 后端与 Android Kotlin 原生壳
+│   ├── migrations/             # SQLite Schema 迁移（0001 ~ 0011）
+│   ├── src/bin/noteforge-mcp.rs# 独立 MCP 服务入口（支持 --no-default-features 无头构建）
+│   └── gen/android/            # Android Kotlin 原生手写与学习 Web 壳
+├── deploy/linux/               # Dockerfile / docker-compose / systemd 部署模板
+├── qa/                         # 纯函数单测（pure.mjs）+ 无头浏览器冒烟（smoke.mjs）
+├── scripts/                    # 许可证审计、版本号同步、Android 瘦身构建脚本
+└── docs/                       # 路线图、已知问题、Linux 部署与 MCP 接入文档
+```
+
+### 环境要求与常用命令
+- **Node.js** `>= 22`、**Rust** `>= 1.89`、Windows 需 VS C++ Build Tools + WebView2；Android 构建需 JDK 17+ / SDK / NDK 与 `aarch64-linux-android` target。
+
+```bash
+# 安装依赖 & 启动桌面开发模式
+npm ci
+npm run tauri dev
+
+# 质量检查（前端类型 + 构建 + 纯函数单测 + 无头冒烟 + Rust 测试 + 许可证审计）
+npm run qa
+cargo test --manifest-path src-tauri/Cargo.toml
+npm run check:licenses
+
+# 打包桌面端（不要直接对主程序跑 cargo build --release，避免缺失 custom-protocol）
+npx tauri build
+
+# 编译 Linux 零 GUI 依赖无头 MCP 二进制
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin noteforge-mcp
+```
+
+</details>
 
 ---
 
-## 开源协议
+## ⚠️ 当前已知限制（坦诚说明）
 
-本项目基于 **[MIT License](LICENSE)** 开源。
+- **手写层跨端编辑**：Android 原生画布笔迹（`noteforge_ink/*.json`）与桌面 WebView 手写批注（SQLite `annotations`）现已支持双向同步、互看与互相擦除；平板侧查看桌面手写层以同步回传的渲染图叠加展示。
+- **桌面端离线 OCR 范围**：桌面端本地离线 OCR 目前依赖 Windows WinRT OCR（`Windows.Media.Ocr`）；Android 端已内置 ML Kit 中文离线 OCR；Linux 桌面扫描版 PDF 可配合视觉模型或 Harness 解题。
+- **签名证书**：Windows 安装包与 Android APK 目前未购买商业签名证书（APK 使用仓库构建签名），均提供 GitHub Actions 公开构建记录与 SHA-256 校验文件。
+- **安全策略**：桌面端 `tauri.conf.json` 当前 `csp` 为 `null`（便于兼容本地 KaTeX / PDF Worker / 自定义 WebDAV），后续版本将逐步收紧。
 
-> 第三方依赖说明：全部前端依赖均为宽松协议（MIT / Apache-2.0 / BSD / ISC）；Rust 后端依赖中包含少量未经修改的 **MPL-2.0** 弱著佐权上游库（Tauri 框架间接依赖及纯 Rust HTTP/TLS 依赖 `attohttpc`、`webpki-roots`），均由 `npm run check:licenses` 显式追踪审计，不影响 MIT 项目分发与商业使用。
+更多规划与问题追踪请见 [docs/roadmap.md](docs/roadmap.md)、[docs/known-issues.md](docs/known-issues.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+## 💬 反馈、讨论与开源协议
+
+- 遇到 Bug 或有想要的学习场景？欢迎直接提 **[Issue](https://github.com/whitegivecraig/NoteForge/issues/new/choose)** 或在 **[Discussions](https://github.com/whitegivecraig/NoteForge/discussions)** 分享你的学习流！
+- 本项目基于 **[MIT License](LICENSE)** 开源（前端依赖均为宽松协议，Rust 后端含少量未修改的 MPL-2.0 上游库，由 `npm run check:licenses` 全量审计追踪，不影响 MIT 分发与使用）。

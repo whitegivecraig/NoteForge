@@ -1,0 +1,30 @@
+name: ✨ 功能建议 / 学习场景需求
+description: 提出新功能想法、体验优化建议，或分享你的学习工作流痛点
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你的学习场景与痛点
+      placeholder: 例如：我在用 Windows + 小米平板准备考研数学，遇到 …… 问题
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的效果或实现方式
+      placeholder: 描述你理想中的交互或功能形态
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 主要涉及平台
+      options:
+        - 全平台
+        - Windows / Linux 桌面端
+        - Android 平板 / 手机
+        - MCP Harness / AI 助教
+    validations:
+      required: false

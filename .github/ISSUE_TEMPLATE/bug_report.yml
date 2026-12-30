@@ -1,0 +1,39 @@
+name: 🐛 Bug 反馈
+description: 反馈闪退、同步异常、手写/PDF 异常或界面显示问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 使用平台
+      options:
+        - Windows 10 / 11 桌面端
+        - Android 平板 / 手机
+        - Linux 桌面端（.deb / .AppImage）
+        - Linux 无头 MCP / 云端同步 Hub
+        - 跨端同步（PC ↔ Android）
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      placeholder: 例如 v2.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 实际结果 vs 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截图、日志或设备型号（可选）
+      placeholder: 可直接粘贴截图，或补充平板型号 / 触控笔型号 / 报错信息

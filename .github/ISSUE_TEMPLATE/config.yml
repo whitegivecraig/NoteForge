@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 💬 使用交流 / 提问 / 分享学习流（Discussions）
+    url: https://github.com/whitegivecraig/NoteForge/discussions
+    about: 提问、同步配置排查、MCP 接入玩法与场景交流请来这里
