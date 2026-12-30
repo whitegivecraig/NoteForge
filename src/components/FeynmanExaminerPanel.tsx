@@ -701,7 +701,12 @@ export function FeynmanExaminerPanel({
 
   // ---- 渲染 -----------------------------------------------------------------
   return (
-    <div data-testid="feynman-examiner" data-mode={mode} className="mt-3 space-y-3">
+    <div
+      data-testid="feynman-examiner"
+      data-mode={mode}
+      className="mt-3 lg:grid lg:grid-cols-[minmax(0,1fr)_19rem] lg:items-start lg:gap-4"
+    >
+      <div data-testid="feynman-main" className="min-w-0 space-y-3">
       {/* ① 开考配置区 */}
       <div className="rounded-2xl border border-ink-900/10 bg-paper-50/60 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -754,54 +759,6 @@ export function FeynmanExaminerPanel({
             className="field mt-1 text-xs"
           />
         </div>
-
-        <div className="mt-2">
-          <p className="text-meta font-semibold text-ink-500">
-            知识地图挑出的薄弱点 / 错题（本课 Top {Math.max(weakTopics.length, 1)}，点击即选）
-          </p>
-          {weakTopics.length === 0 ? (
-            <p className="mt-1 rounded-lg border border-dashed border-ink-900/15 px-2.5 py-2 text-meta text-ink-400">
-              当前课程暂无薄弱点 / 错题记录：可直接在上方输入任意主题，或先去「阅读」摘录、去「闪卡」做几轮复习。
-            </p>
-          ) : (
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {weakTopics.map((item) => {
-                const active = selectedChipTopic === item.topic && contextSource === "chip";
-                return (
-                  <button
-                    key={item.topic}
-                    type="button"
-                    data-testid="feynman-topic-chip"
-                    data-topic={item.topic}
-                    aria-pressed={active}
-                    title={item.contextSummary}
-                    onClick={() => handleChipClick(item)}
-                    className={`inline-flex max-w-full flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition ${
-                      active
-                        ? "border-violet-500/50 bg-violet-600/[0.09] text-violet-800"
-                        : "border-ink-900/12 bg-paper-50 text-ink-700 hover:border-violet-500/35 hover:bg-violet-600/[0.04]"
-                    }`}
-                  >
-                    <span className="max-w-full truncate text-xs font-semibold">{item.topic}</span>
-                    <span className="max-w-full truncate text-meta text-ink-400">{item.reason}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <details data-testid="feynman-context-box" className="mt-2 rounded-xl border border-ink-900/10 bg-paper-50/70 px-2.5 py-2">
-          <summary className="cursor-pointer text-meta font-semibold text-ink-600">
-            考官参考上下文（来自知识地图 / 笔记 / 错题 / 闪卡）
-          </summary>
-          <pre
-            data-testid="feynman-context-text"
-            className="mt-1.5 max-h-44 overflow-y-auto whitespace-pre-wrap break-words font-sans text-meta leading-relaxed text-ink-600"
-          >
-            {effectiveContext || "（暂无上下文：考官将围绕上方主题的通用核心概念提问）"}
-          </pre>
-        </details>
 
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <button
@@ -1142,57 +1099,7 @@ export function FeynmanExaminerPanel({
             </span>
           </div>
 
-          {analysis.gaps.length > 0 ? (
-            <>
-              <p className="mt-2 text-meta text-ink-500">
-                知识漏洞补漏卡清单（勾选要生成的闪卡，默认全选）：
-              </p>
-              <ul className="mt-1.5 space-y-2">
-                {analysis.gaps.map((gap, index) => {
-                  const checked = selectedGapIndexes.has(index);
-                  return (
-                    <li
-                      key={`${gap.concept}-${index}`}
-                      data-testid="feynman-gap-item"
-                      data-concept={gap.concept}
-                      className={`rounded-xl border px-2.5 py-2 transition ${
-                        checked
-                          ? "border-violet-500/35 bg-paper-50"
-                          : "border-ink-900/10 bg-paper-50/50 opacity-70"
-                      }`}
-                    >
-                      <label className="flex cursor-pointer items-start gap-2">
-                        <input
-                          type="checkbox"
-                          data-testid="feynman-gap-checkbox"
-                          data-checked={checked ? "true" : "false"}
-                          checked={checked}
-                          onChange={() => toggleGap(index)}
-                          className="mt-0.5 h-4 w-4 accent-violet-600"
-                        />
-                        <span className="min-w-0 flex-1">
-                          <span className="block text-xs font-bold text-ink-900">{gap.concept}</span>
-                          {gap.weakness && (
-                            <span className="mt-0.5 block text-meta leading-relaxed text-ink-500">
-                              薄弱点：{gap.weakness}
-                            </span>
-                          )}
-                          <span className="mt-1 block rounded-lg border border-ink-900/10 bg-paper-50/80 px-2 py-1 text-meta leading-relaxed text-ink-700">
-                            <b className="text-ink-500">问：</b>
-                            {gap.frontMd}
-                          </span>
-                          <span className="mt-1 block rounded-lg border border-emerald-600/20 bg-emerald-500/[0.05] px-2 py-1 text-meta leading-relaxed text-ink-700">
-                            <b className="text-emerald-700">答：</b>
-                            {gap.backMd}
-                          </span>
-                        </span>
-                      </label>
-                    </li>
-                  );
-                })}
-              </ul>
-            </>
-          ) : (
+          {analysis.gaps.length === 0 && (
             <p className="mt-2 text-meta text-ink-500">
               本次抽查没有暴露出明确知识漏洞，可以把复盘存为笔记留档。
             </p>
@@ -1242,12 +1149,120 @@ export function FeynmanExaminerPanel({
           </p>
         </div>
       )}
+      </div>
 
-      {/* ⑤ 最近抽查记录 */}
-      <details
-        data-testid="feynman-history"
-        className="rounded-2xl border border-ink-900/10 bg-paper-50/50 px-3 py-2"
+      <aside
+        data-testid="feynman-side"
+        aria-label="考官参考与补漏侧栏"
+        className="mt-3 min-w-0 space-y-3 lg:mt-0 lg:sticky lg:top-2 lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto"
       >
+        <div className="rounded-2xl border border-ink-900/10 bg-paper-50/60 p-3">
+          <p className="text-xs font-bold text-ink-800">薄弱点 / 错题</p>
+          <p className="mt-0.5 text-meta text-ink-400">
+            知识地图挑出的薄弱点（本课 Top {Math.max(weakTopics.length, 1)}，点击即选）
+          </p>
+          {weakTopics.length === 0 ? (
+            <p className="mt-1.5 rounded-lg border border-dashed border-ink-900/15 px-2.5 py-2 text-meta text-ink-400">
+              当前课程暂无薄弱点 / 错题记录：可在左侧输入任意主题，或先去「阅读」摘录、去「闪卡」做几轮复习。
+            </p>
+          ) : (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {weakTopics.map((item) => {
+                const active = selectedChipTopic === item.topic && contextSource === "chip";
+                return (
+                  <button
+                    key={item.topic}
+                    type="button"
+                    data-testid="feynman-topic-chip"
+                    data-topic={item.topic}
+                    aria-pressed={active}
+                    title={item.contextSummary}
+                    onClick={() => handleChipClick(item)}
+                    className={`inline-flex max-w-full flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition ${
+                      active
+                        ? "border-violet-500/50 bg-violet-600/[0.09] text-violet-800"
+                        : "border-ink-900/12 bg-paper-50 text-ink-700 hover:border-violet-500/35 hover:bg-violet-600/[0.04]"
+                    }`}
+                  >
+                    <span className="max-w-full truncate text-xs font-semibold">{item.topic}</span>
+                    <span className="max-w-full truncate text-meta text-ink-400">{item.reason}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <details data-testid="feynman-context-box" className="rounded-2xl border border-ink-900/10 bg-paper-50/70 px-3 py-2">
+          <summary className="cursor-pointer text-meta font-semibold text-ink-600">
+            考官参考上下文（来自知识地图 / 笔记 / 错题 / 闪卡）
+          </summary>
+          <pre
+            data-testid="feynman-context-text"
+            className="mt-1.5 max-h-44 overflow-y-auto whitespace-pre-wrap break-words font-sans text-meta leading-relaxed text-ink-600"
+          >
+            {effectiveContext || "（暂无上下文：考官将围绕上方主题的通用核心概念提问）"}
+          </pre>
+        </details>
+
+        {hasResult && analysis.gaps.length > 0 && (
+          <div
+            data-testid="feynman-gap-panel"
+            className="rounded-2xl border border-emerald-600/25 bg-emerald-500/[0.05] p-3"
+          >
+            <p className="text-meta text-ink-500">知识漏洞补漏卡清单（勾选要生成的闪卡，默认全选）：</p>
+            <ul className="mt-1.5 space-y-2">
+              {analysis.gaps.map((gap, index) => {
+                const checked = selectedGapIndexes.has(index);
+                return (
+                  <li
+                    key={`${gap.concept}-${index}`}
+                    data-testid="feynman-gap-item"
+                    data-concept={gap.concept}
+                    className={`rounded-xl border px-2.5 py-2 transition ${
+                      checked
+                        ? "border-violet-500/35 bg-paper-50"
+                        : "border-ink-900/10 bg-paper-50/50 opacity-70"
+                    }`}
+                  >
+                    <label className="flex cursor-pointer items-start gap-2">
+                      <input
+                        type="checkbox"
+                        data-testid="feynman-gap-checkbox"
+                        data-checked={checked ? "true" : "false"}
+                        checked={checked}
+                        onChange={() => toggleGap(index)}
+                        className="mt-0.5 h-4 w-4 accent-violet-600"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-bold text-ink-900">{gap.concept}</span>
+                        {gap.weakness && (
+                          <span className="mt-0.5 block text-meta leading-relaxed text-ink-500">
+                            薄弱点：{gap.weakness}
+                          </span>
+                        )}
+                        <span className="mt-1 block rounded-lg border border-ink-900/10 bg-paper-50/80 px-2 py-1 text-meta leading-relaxed text-ink-700">
+                          <b className="text-ink-500">问：</b>
+                          {gap.frontMd}
+                        </span>
+                        <span className="mt-1 block rounded-lg border border-emerald-600/20 bg-emerald-500/[0.05] px-2 py-1 text-meta leading-relaxed text-ink-700">
+                          <b className="text-emerald-700">答：</b>
+                          {gap.backMd}
+                        </span>
+                      </span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+
+        {/* ⑤ 最近抽查记录 */}
+        <details
+          data-testid="feynman-history"
+          className="rounded-2xl border border-ink-900/10 bg-paper-50/50 px-3 py-2"
+        >
         <summary className="cursor-pointer text-meta font-semibold text-ink-600">
           最近 {visibleHistory.length} 次费曼抽查记录（最多展示 {FEYNMAN_HISTORY_VISIBLE} 条，共保存 {history.length} 条）
         </summary>
@@ -1289,7 +1304,8 @@ export function FeynmanExaminerPanel({
             })}
           </ul>
         )}
-      </details>
+        </details>
+      </aside>
     </div>
   );
 }

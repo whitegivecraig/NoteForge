@@ -833,8 +833,11 @@ export function HomePage({
         : 0
       : (elapsedFocusSec % 60) / 60;
 
-  const miniBtn = "!min-h-[44px] xl:!min-h-[34px] !px-2.5 !py-1.5 text-meta";
-  const ghostBtn = "!min-h-[44px] xl:!min-h-[32px] !px-2 !py-1 text-meta";
+  // v2.1 Batch 1：lg（≥1024）展开 Bento 后按钮仅对非触屏桌面收缩高度；触屏平板横屏保持 44px 可点面积。
+  const miniBtn =
+    "!min-h-[44px] [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:!min-h-[34px] !px-2.5 !py-1.5 text-meta";
+  const ghostBtn =
+    "!min-h-[44px] [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:!min-h-[32px] !px-2 !py-1 text-meta";
   const actionToneDot = (tone: TodayActionItem["tone"]) =>
     tone === "urgent"
       ? "bg-vermilion-500"
@@ -846,13 +849,13 @@ export function HomePage({
 
   return (
     <div
-      className="grid grid-cols-1 gap-4 xl:grid-cols-12 xl:items-stretch"
+      className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-stretch"
       data-testid="home-page"
     >
       {/* ================================================================ */}
       {/* 第一行（span 12）：Hero 今天 = 下一节课大卡（7）+ 今日时间线（5）   */}
       {/* ================================================================ */}
-      <section className="card-soft min-w-0 p-4 sm:p-5 xl:col-span-12" data-testid="home-hero">
+      <section className="card-soft min-w-0 p-4 sm:p-5 lg:col-span-12" data-testid="home-hero">
         <header className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-ink-900/[0.06] text-ink-700">
@@ -904,11 +907,11 @@ export function HomePage({
         </header>
 
         <div
-          className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-12 xl:items-stretch"
+          className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-stretch"
           data-testid="home-timetable-card"
         >
           {/* 左 7 列：下一节课大卡 / 未配置课表引导 */}
-          <div className="flex min-w-0 flex-col xl:col-span-7">
+          <div className="flex min-w-0 flex-col lg:col-span-7">
             {!hasTimetable ? (
               <div
                 className="flex flex-1 flex-col justify-center rounded-2xl bg-ocean-500/[0.05] p-4 ring-1 ring-ocean-500/20"
@@ -923,7 +926,7 @@ export function HomePage({
                     type="button"
                     data-testid="home-empty-web-import"
                     onClick={() => onOpenTimetable("web-import")}
-                    className="btn-primary !min-h-[44px] xl:!min-h-[38px] !px-3.5 !py-1.5 text-meta"
+                    className="btn-primary !min-h-[44px] [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:!min-h-[38px] !px-3.5 !py-1.5 text-meta"
                   >
                     <SparkleIcon className="h-4 w-4" />
                     导入课表 / 网页导入
@@ -932,7 +935,7 @@ export function HomePage({
                     type="button"
                     data-testid="home-empty-add"
                     onClick={() => onOpenTimetable("edit")}
-                    className="btn-secondary !min-h-[44px] xl:!min-h-[38px] !px-3.5 !py-1.5 text-meta"
+                    className="btn-secondary !min-h-[44px] [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:!min-h-[38px] !px-3.5 !py-1.5 text-meta"
                   >
                     <PlusIcon className="h-4 w-4" />
                     手动添加
@@ -1061,7 +1064,7 @@ export function HomePage({
 
           {/* 右 5 列：今日时间线（课程 + 3 天内 DDL + 到期复习，按时间合并） */}
           <div
-            className="flex min-w-0 flex-col xl:col-span-5 xl:border-l xl:border-ink-900/[0.06] xl:pl-4"
+            className="flex min-w-0 flex-col lg:col-span-5 lg:border-l lg:border-ink-900/[0.06] lg:pl-4"
             data-testid="home-action-flow"
           >
             <div className="flex items-center justify-between gap-2">
@@ -1293,7 +1296,7 @@ export function HomePage({
       {/* 第二行：课程空间（span 8）｜ 右 span 4 纵排专注计时 + 单词书          */}
       {/* ================================================================ */}
       <section
-        className="card-soft flex min-w-0 flex-col p-3.5 sm:p-4 xl:col-span-8"
+        className="card-soft flex min-w-0 flex-col p-3.5 sm:p-4 lg:col-span-8"
         data-testid="home-course-space"
       >
         <header className="flex flex-wrap items-center justify-between gap-2">
@@ -1402,7 +1405,7 @@ export function HomePage({
               <button
                 type="submit"
                 disabled={creatingCourse || !newCourseName.trim()}
-                className="btn-primary !min-h-[44px] xl:!min-h-[34px] !px-3 !py-1.5 text-meta"
+                className="btn-primary !min-h-[44px] [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:!min-h-[34px] !px-3 !py-1.5 text-meta"
               >
                 {creatingCourse ? "创建中…" : "创建课程"}
               </button>
@@ -1466,7 +1469,7 @@ export function HomePage({
       </section>
 
       <div
-        className="flex min-w-0 flex-col gap-4 xl:col-span-4"
+        className="flex min-w-0 flex-col gap-4 lg:col-span-4"
         data-testid="home-col-right"
       >
         {/* 专注计时器：横向紧凑（环形倒计时 + 控件）→ 单一主按钮 → 一行本周统计 */}
@@ -1539,7 +1542,7 @@ export function HomePage({
                         if (focusStatus !== "idle") return;
                         focusTimerActions.setMode(option.id);
                       }}
-                      className={`min-h-[44px] flex-1 rounded-md px-1.5 text-meta font-semibold transition disabled:opacity-60 xl:min-h-[30px] ${
+                      className={`min-h-[44px] flex-1 rounded-md px-1.5 text-meta font-semibold transition disabled:opacity-60 [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:min-h-[30px] ${
                         active
                           ? "bg-ink-900 text-paper-50 shadow-sm"
                           : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"

@@ -329,7 +329,10 @@ export async function runV12ToV20Smoke({
     })()`);
 
     // 书外分屏：开启时自动收起左侧课程栏；embedded 阅读器工具栏完整可见不被裁切
-    await evaluate(`document.querySelector('[data-testid="sidebar-toggle"]')?.click()`);
+    // v2.1 Batch 1：竖屏转横屏会自动展开常驻侧栏，这里先归一化侧栏为展开态（不再盲目点击 toggle 反向收起）
+    if (!(await evaluate(`Boolean(document.querySelector('aside[aria-label="课程侧边栏"]'))`))) {
+      await evaluate(`document.querySelector('[data-testid="sidebar-toggle"]')?.click()`);
+    }
     await waitFor(`Boolean(document.querySelector('aside[aria-label="课程侧边栏"]'))`, "sidebar opened before split check");
     await evaluate(`document.querySelector('button[aria-label="分屏"]')?.click()`);
     await waitFor(`Boolean(document.querySelector('button[aria-label="退出分屏"]'))`, "split mode enabled");
@@ -2311,7 +2314,7 @@ export async function runV12ToV20Smoke({
     await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
     await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home after feynman examiner checks");
 
-    // v1.6.x 首页 Bento 重排（xl+ 12 列等高网格三行，<xl 单列堆叠，无横向溢出）
+    // v1.6.x 首页 Bento 重排（v2.1 Batch 1 起断点由 xl 下沉到 lg：≥1024 12 列等高三行，<1024 单列堆叠，无横向溢出）
     const homeLayoutProbe = async (label) =>
       evaluate(`(() => {
         const page = document.querySelector('[data-testid="home-page"]');
@@ -2413,7 +2416,7 @@ export async function runV12ToV20Smoke({
         && probe.maxCardOverflow <= 1
         && probe.overflow <= 1;
     };
-    // 平板/窄屏（<xl）：单列堆叠 —— Hero → 课程空间 → 专注 → 单词书 → 快捷条，无横向溢出
+    // 平板/窄屏（<lg）：单列堆叠 —— Hero → 课程空间 → 专注 → 单词书 → 快捷条，无横向溢出
     const stackedHomeOk = (probe) => {
       if (probe.missing) return false;
       const k = probe.cards || {};
@@ -2427,6 +2430,130 @@ export async function runV12ToV20Smoke({
         && probe.maxCardOverflow <= 1
         && probe.overflow <= 1;
     };
+
+    // v2.1 Batch 1：顶栏断点 / 单行 / 溢出 / 课程名胶囊截断探测
+    const topbarProbe = async (label) =>
+      evaluate(`(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          let node = el;
+          while (node && node !== document.documentElement) {
+            const cs = getComputedStyle(node);
+            if (cs.display === "none" || cs.visibility === "hidden") return false;
+            node = node.parentElement;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const firstVisible = (selectors) => {
+          for (const sel of selectors) {
+            for (const el of document.querySelectorAll(sel)) if (isVisible(el)) return el;
+          }
+          return null;
+        };
+        const header = document.querySelector("header");
+        if (!header) return { label: "${label}", missing: true };
+        const hr = header.getBoundingClientRect();
+        const entries = {
+          theme: Boolean(firstVisible(['[data-testid="theme-toggle"]'])),
+          split: Boolean(firstVisible(['button[aria-label="分屏"]', 'button[aria-label="退出分屏"]'])),
+          search: Boolean(firstVisible(['button[aria-label="快速检索笔记"]'])),
+          web: Boolean(firstVisible(['[data-testid="topbar-web-open"]'])),
+          timetable: Boolean(firstVisible(['[data-testid="timetable-open-btn"]'])),
+          harness: Boolean(firstVisible(['[data-testid="harness-open-btn"]'])),
+          settings: Boolean(firstVisible(['button[aria-label="设置"]'])),
+          more: Boolean(firstVisible(['[data-testid="topbar-more"]'])),
+        };
+        const visibleButtons = [...header.querySelectorAll("button")].filter(isVisible);
+        const clipped = [];
+        for (const b of visibleButtons) {
+          const r = b.getBoundingClientRect();
+          if (r.left < -1 || r.right > window.innerWidth + 1 || r.top < hr.top - 1 || r.bottom > hr.bottom + 1) {
+            clipped.push((b.getAttribute("data-testid") || b.getAttribute("aria-label") || (b.textContent || "").trim()).slice(0, 12));
+          }
+        }
+        const centers = visibleButtons.map((b) => { const r = b.getBoundingClientRect(); return Math.round((r.top + r.bottom) / 2); });
+        const centerSpread = centers.length ? Math.max(...centers) - Math.min(...centers) : 0;
+        const nameEl = document.querySelector('[data-testid="topbar-course-name"]');
+        const courseName = nameEl ? {
+          visible: isVisible(nameEl),
+          text: (nameEl.textContent || "").trim(),
+          clientWidth: nameEl.clientWidth,
+          scrollWidth: nameEl.scrollWidth,
+          truncated: nameEl.scrollWidth > nameEl.clientWidth + 1,
+        } : null;
+        return {
+          label: "${label}",
+          viewport: window.innerWidth + "x" + window.innerHeight,
+          headerHeight: Math.round(hr.height),
+          headerScrollOverflow: Math.round(header.scrollWidth - header.clientWidth),
+          docOverflow: Math.max(document.documentElement.scrollWidth - window.innerWidth, document.body.scrollWidth - window.innerWidth),
+          centerSpread,
+          clipped,
+          entries,
+          courseName,
+        };
+      })()`);
+
+    // v2.1 Batch 1：课程侧栏形态（静态常驻 vs 浮层抽屉）探测
+    const sidebarProbe = async () =>
+      evaluate(`(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          let node = el;
+          while (node && node !== document.documentElement) {
+            const cs = getComputedStyle(node);
+            if (cs.display === "none" || cs.visibility === "hidden") return false;
+            node = node.parentElement;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const aside = document.querySelector('aside[aria-label="课程侧边栏"]');
+        const backdrop = document.querySelector('[data-testid="sidebar-backdrop"]');
+        const main = document.querySelector("main");
+        const ar = aside ? aside.getBoundingClientRect() : null;
+        const mr = main ? main.getBoundingClientRect() : null;
+        const cs = aside ? getComputedStyle(aside) : null;
+        return {
+          aside: Boolean(aside),
+          asideVisible: Boolean(aside && isVisible(aside) && ar.width > 150 && ar.height > 200),
+          asidePosition: cs ? cs.position : "",
+          asideWidth: ar ? Math.round(ar.width) : 0,
+          asideRight: ar ? Math.round(ar.right) : -1,
+          mainLeft: mr ? Math.round(mr.left) : -1,
+          mainWidth: mr ? Math.round(mr.width) : 0,
+          mainOverflow: main ? Math.max(main.scrollWidth - main.clientWidth, 0) : -1,
+          backdrop: Boolean(backdrop && isVisible(backdrop)),
+          toggleExpanded: document.querySelector('[data-testid="sidebar-toggle"]')?.getAttribute("aria-expanded") || "",
+        };
+      })()`);
+
+    // v2.1 Batch 1：矮屏横版纵向开销探测（顶栏 + 主区上边距 + TodayBar + DeadlineStrip）
+    const compactOverheadProbe = async () =>
+      evaluate(`(() => {
+        const h = (sel) => {
+          const el = document.querySelector(sel);
+          return el ? Math.round(el.getBoundingClientRect().height) : 0;
+        };
+        const main = document.querySelector("main");
+        const mainPadTop = main ? Math.round(parseFloat(getComputedStyle(main).paddingTop)) : -1;
+        const headerH = h("header");
+        const todayH = h('[data-testid="today-bar"]');
+        const deadlineH = h('[data-testid="deadline-strip"]');
+        const todayDate = document.querySelector(".nf-today-date");
+        const deadlineSub = document.querySelector(".nf-deadline-sub");
+        return {
+          compactMedia: matchMedia("(min-width: 1024px) and (max-height: 900px)").matches,
+          headerHeight: headerH,
+          mainPadTop,
+          todayHeight: todayH,
+          deadlineHeight: deadlineH,
+          overhead: headerH + mainPadTop + todayH + deadlineH,
+          todayDateVisible: Boolean(todayDate && getComputedStyle(todayDate).display !== "none"),
+          deadlineSubVisible: Boolean(deadlineSub && getComputedStyle(deadlineSub).display !== "none"),
+        };
+      })()`);
 
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
@@ -2461,26 +2588,164 @@ export async function runV12ToV20Smoke({
     await sleep(320);
     const home1024 = await homeLayoutProbe("1024");
     check(
-      "v1.6.x 平板竖屏 1024 首页：xl 以下自动收拢为单列堆叠（Hero → 课程空间 → 专注 → 单词书 → 快捷条），无越界无溢出",
-      stackedHomeOk(home1024),
+      "v2.1 Batch 1 横屏 1024×768 首页：lg 断点触发 12 列 Bento 三行（Hero → 课程空间8+右栏4 → 快捷条），行底对齐、无越界无横向溢出",
+      wideHomeOk(home1024, 970, 980),
       JSON.stringify(home1024),
     );
 
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 768, height: 1024, deviceScaleFactor: 1, mobile: true });
+    // 1024×768 课程工作区：lg 断点顶栏右侧入口展开、绝对单行、无溢出、课程名胶囊不截断
+    await evaluate(`document.querySelector('[data-testid="home-course-c1"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('nav[aria-label="主工作区切换"]'))`, "course workspace at 1024x768");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="today-bar"]'))`, "notes home ready at 1024x768");
+    await sleep(200);
+    const topbar1024 = await topbarProbe("1024x768-course");
+    check(
+      "v2.1 Batch 1 lg 断点顶栏（1024×768 课程工作区）：常用入口完整展开、绝对单行不折行、无溢出、课程名胶囊不截断",
+      !topbar1024.missing && topbar1024.headerHeight <= 64 && topbar1024.centerSpread <= 4
+        && topbar1024.clipped.length === 0 && topbar1024.headerScrollOverflow <= 1 && topbar1024.docOverflow <= 1
+        && topbar1024.entries.theme && topbar1024.entries.split && topbar1024.entries.search
+        && topbar1024.entries.timetable && topbar1024.entries.harness && topbar1024.entries.settings
+        && !topbar1024.entries.more
+        && Boolean(topbar1024.courseName && topbar1024.courseName.visible && !topbar1024.courseName.truncated),
+      JSON.stringify(topbar1024),
+    );
+    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home after 1024 topbar check");
+
+    // v2.1 Batch 1：平板横屏 1238×826（模拟 PA2473，mobile + Touch / coarse pointer）专项断言
+    // 重新加载一次，验证「横屏启动默认展开常驻左侧课程栏」（不依赖前一视口残留的侧栏开关状态）
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1238, height: 826, deviceScaleFactor: 1, mobile: true });
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await cdp.send("Page.navigate", { url });
+    await sleep(360);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "home ready for tablet landscape 1238x826");
+    const homeTablet = await homeLayoutProbe("1238x826");
+    const tabletCompactHome = await evaluate(`(() => {
+      const hero = document.querySelector('[data-testid="home-hero"]');
+      const header = document.querySelector("header");
+      const first = header ? header.firstElementChild : null;
+      return {
+        compactMedia: matchMedia("(min-width: 1024px) and (max-height: 900px)").matches,
+        coarse: matchMedia("(pointer: coarse)").matches,
+        heroPaddingTop: hero ? Math.round(parseFloat(getComputedStyle(hero).paddingTop)) : -1,
+        headerPaddingTop: first ? Math.round(parseFloat(getComputedStyle(first).paddingTop)) : -1,
+        heroCtaHeight: (() => {
+          const el = document.querySelector('[data-testid="focus-start"]') || document.querySelector('[data-testid="home-focus-card"] button') || document.querySelector('[data-testid="home-hero"] .btn-primary');
+          return el ? Math.round(el.getBoundingClientRect().height) : -1;
+        })(),
+      };
+    })()`);
+    check(
+      "v2.1 Batch 1 平板横屏 1238×826（PA2473）首页：lg 断点触发 12 列 Bento 三行布局、行底对齐、无越界无横向溢出；触屏按钮保持 44px 可点高度",
+      wideHomeOk(homeTablet, 1184, 1196),
+      JSON.stringify(homeTablet),
+    );
+    check(
+      "v2.1 Batch 1 平板横屏 1238×826 矮屏紧凑 CSS：命中 (min-width:1024px) and (max-height:900px)，顶栏 / Bento 卡片内边距收紧，触屏主按钮仍 ≥ 44px",
+      tabletCompactHome.compactMedia && tabletCompactHome.coarse
+        && tabletCompactHome.heroPaddingTop <= 12 && tabletCompactHome.headerPaddingTop <= 2
+        && tabletCompactHome.heroCtaHeight >= 44,
+      JSON.stringify(tabletCompactHome),
+    );
+
+    const topbarTabletHome = await topbarProbe("1238x826-home");
+    check(
+      "v2.1 Batch 1 平板横屏 1238×826 首页顶栏：lg 断点入口完整露出（深浅色 / 检索 / 学习 Web / 课表 / 设置）、单行无溢出、不再出现「更多」折叠",
+      !topbarTabletHome.missing && topbarTabletHome.headerHeight <= 64 && topbarTabletHome.centerSpread <= 4
+        && topbarTabletHome.clipped.length === 0 && topbarTabletHome.headerScrollOverflow <= 1 && topbarTabletHome.docOverflow <= 1
+        && topbarTabletHome.entries.theme && topbarTabletHome.entries.search && topbarTabletHome.entries.web
+        && topbarTabletHome.entries.timetable && topbarTabletHome.entries.settings && !topbarTabletHome.entries.more,
+      JSON.stringify(topbarTabletHome),
+    );
+
+    // 进入课程工作区：左侧课程栏静态常驻（无 sidebar-backdrop 遮罩），右侧主区无横向溢出
+    await evaluate(`document.querySelector('[data-testid="home-course-c1"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('nav[aria-label="主工作区切换"]'))`, "course workspace at 1238x826");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="today-bar"]')) && Boolean(document.querySelector('[data-testid="deadline-strip"]'))`, "notes home ready at 1238x826");
+    await sleep(240);
+    const topbarTabletCourse = await topbarProbe("1238x826-course");
+    const sidebarTablet = await sidebarProbe();
+    check(
+      "v2.1 Batch 1 平板横屏 1238×826 课程工作区：左侧课程栏静态常驻（240px、position static、无 sidebar-backdrop 遮罩），主区紧贴侧栏右侧、无横向溢出，顶栏单行且课程名胶囊不截断",
+      !topbarTabletCourse.missing && topbarTabletCourse.headerHeight <= 64 && topbarTabletCourse.centerSpread <= 4
+        && topbarTabletCourse.clipped.length === 0 && topbarTabletCourse.headerScrollOverflow <= 1 && topbarTabletCourse.docOverflow <= 1
+        && topbarTabletCourse.entries.theme && topbarTabletCourse.entries.split && topbarTabletCourse.entries.search
+        && topbarTabletCourse.entries.timetable && topbarTabletCourse.entries.harness && topbarTabletCourse.entries.settings
+        && !topbarTabletCourse.entries.more
+        && Boolean(topbarTabletCourse.courseName && topbarTabletCourse.courseName.visible && !topbarTabletCourse.courseName.truncated)
+        && sidebarTablet.aside && sidebarTablet.asideVisible && sidebarTablet.asidePosition === "static"
+        && sidebarTablet.asideWidth === 240 && sidebarTablet.toggleExpanded === "true"
+        && !sidebarTablet.backdrop && Math.abs(sidebarTablet.mainLeft - sidebarTablet.asideRight) <= 1
+        && Math.abs(sidebarTablet.mainWidth - (1238 - 240)) <= 2
+        && sidebarTablet.mainOverflow <= 1,
+      JSON.stringify({ topbarTabletCourse, sidebarTablet }),
+    );
+
+    // 矮屏横版纵向瘦身：对比同宽「高屏 1238×1000（不命中 compact）」与「矮屏 1238×826（命中 compact）」
+    const overheadCompact = await compactOverheadProbe();
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1238, height: 1000, deviceScaleFactor: 1, mobile: true });
     await sleep(320);
+    const overheadTall = await compactOverheadProbe();
+    check(
+      "v2.1 Batch 1 矮屏横版纵向瘦身（1238×826 vs 1238×1000）：顶栏 / 主区上边距 / TodayBar / DeadlineStrip 合计压缩 ≥ 60px，隐藏日期与截止条说明副标题，字号不缩",
+      overheadCompact.compactMedia && !overheadTall.compactMedia
+        && overheadCompact.todayDateVisible === false && overheadCompact.deadlineSubVisible === false
+        && overheadTall.todayDateVisible === true && overheadTall.deadlineSubVisible === true
+        && (overheadTall.overhead - overheadCompact.overhead) >= 60,
+      JSON.stringify({ compact: overheadCompact, tall: overheadTall }),
+    );
+    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home after tablet landscape checks");
+
+    // v2.1 Batch 1：平板竖屏 768×1024 —— 单列堆叠 + 抽屉遮罩（对齐 smoke.mjs drawerLayer.overlay 判断）
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 768, height: 1024, deviceScaleFactor: 1, mobile: true });
+    await sleep(360);
     const home768 = await homeLayoutProbe("768");
     check(
-      "v1.6.x 平板 768 首页：单列堆叠、卡片无越界、无横向溢出",
+      "v2.1 Batch 1 平板竖屏 768×1024 首页：保持单列堆叠、卡片无越界、无横向溢出",
       stackedHomeOk(home768),
       JSON.stringify(home768),
+    );
+    await evaluate(`document.querySelector('[data-testid="home-course-c1"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('nav[aria-label="主工作区切换"]'))`, "course workspace at 768x1024");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="today-bar"]'))`, "notes home ready at 768x1024");
+    await sleep(220);
+    const drawer768Closed = await sidebarProbe();
+    await evaluate(`document.querySelector('[data-testid="sidebar-toggle"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="sidebar-backdrop"]'))`, "768 portrait drawer backdrop opens");
+    await sleep(140);
+    const drawer768Open = await sidebarProbe();
+    check(
+      "v2.1 Batch 1 平板竖屏 768×1024 课程工作区：侧栏仍为浮层抽屉（收起时无静态占位，展开后出现 sidebar-backdrop 遮罩且不挤压主区）",
+      drawer768Closed.aside === false && drawer768Closed.backdrop === false
+        && drawer768Open.aside && drawer768Open.asideVisible && drawer768Open.asidePosition === "fixed" && drawer768Open.backdrop
+        && drawer768Open.toggleExpanded === "true" && Math.abs(drawer768Open.mainLeft) <= 1
+        && Math.abs(drawer768Open.mainWidth - 768) <= 2,
+      JSON.stringify({ drawer768Closed, drawer768Open }),
+    );
+    await evaluate(`document.querySelector('[data-testid="sidebar-backdrop"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="sidebar-backdrop"]')`, "768 portrait drawer closed via backdrop");
+    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home after 768 drawer check");
+
+    // v2.1 Batch 1：平板竖屏 826×1238（2064×3096 @400dpi 竖屏 CSS 视口）
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 826, height: 1238, deviceScaleFactor: 1, mobile: true });
+    await sleep(320);
+    const home826 = await homeLayoutProbe("826x1238");
+    check(
+      "v2.1 Batch 1 平板竖屏 826×1238 首页：保持单列堆叠、卡片无越界、无横向溢出",
+      stackedHomeOk(home826),
+      JSON.stringify(home826),
     );
 
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await sleep(320);
     const home390 = await homeLayoutProbe("390");
     check(
-      "v1.6.x 手机 390 首页：单列流式堆叠，卡片无越界、无横向溢出",
+      "v2.1 Batch 1 手机 390×844 首页：单列流式堆叠，卡片无越界、无横向溢出",
       stackedHomeOk(home390),
       JSON.stringify(home390),
     );
@@ -2529,6 +2794,294 @@ export async function runV12ToV20Smoke({
       JSON.stringify({ starterEntryUi, starterAppliedUi }),
     );
     await evaluate(`window.localStorage.removeItem("noteforge:qa-empty-courses")`);
+
+    // ---------------------------------------------------------------------
+    // v2.1 Batch 2：平板横屏 1238×826（Touch / coarse）双栏 / 紧凑多列工作台
+    // 笔记 Master-Detail、英文精读左文右词典侧栏、单词本主练词+右进度词单、费曼考官主区+右参考侧栏
+    // ---------------------------------------------------------------------
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1238, height: 826, deviceScaleFactor: 1, mobile: true });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await cdp.send("Page.navigate", { url });
+    await sleep(380);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "home ready for v2.1 Batch 2 1238x826");
+
+    // 1) 笔记工作区 Master-Detail：左目录 17.5rem + 右详情，点左栏切换右栏
+    await evaluate(`document.querySelector('[data-testid="home-course-c1"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('nav[aria-label="主工作区切换"]'))`, "course c1 ready for notes master-detail");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="note-master-detail"]')) && Boolean(document.querySelector("#note-card-n1"))`, "notes master-detail rendered at 1238x826");
+    await sleep(200);
+    const notesMaster = await evaluate(`(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+      };
+      return {
+        grid: Boolean(document.querySelector('[data-testid="note-master-detail"]')),
+        list: rect('[data-testid="note-master-list-column"]'),
+        detail: rect('[data-testid="note-detail-column"]'),
+        detailCardId: document.querySelector('[data-testid="note-detail-column"] article')?.id || "",
+        listItems: document.querySelectorAll('[data-testid^="note-list-item-"]').length,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        viewportW: window.innerWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 平板横屏 1238×826 笔记工作区：lg+ Master-Detail 左右双栏并排（左目录 17.5rem / 右详情），顶对齐、无横向溢出，默认展示第 1 篇完整正文",
+      notesMaster.grid && notesMaster.list && notesMaster.detail
+        && notesMaster.list.width >= 260 && notesMaster.list.width <= 300
+        && notesMaster.detail.left >= notesMaster.list.right - 1
+        && Math.abs(notesMaster.list.top - notesMaster.detail.top) <= 4
+        && notesMaster.detail.right <= notesMaster.viewportW + 1
+        && notesMaster.detailCardId === "note-card-n1"
+        && notesMaster.listItems >= 2 && notesMaster.docOverflow <= 1,
+      JSON.stringify(notesMaster),
+    );
+    await evaluate(`document.querySelector('[data-testid="note-list-item-n2"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector("#note-card-n2")) && (document.querySelector("#note-card-n2")?.innerText || "").includes("短笔记：导数定义")`, "notes master-detail switched to n2");
+    const notesSwitched = await evaluate(`(() => ({
+      activeItem: document.querySelector('[data-testid="note-list-item-n2"]')?.getAttribute("data-active") || "",
+      n2Visible: Boolean(document.querySelector("#note-card-n2")),
+      n1GoneFromDetail: !document.querySelector("#note-card-n1"),
+      detailText: (document.querySelector("#note-card-n2")?.innerText || "").slice(0, 120),
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }))()`);
+    check(
+      "v2.1 Batch 2 平板横屏笔记 Master-Detail：点击左栏笔记卡片高亮切换，右栏内容同步替换为目标笔记且无横向溢出",
+      notesSwitched.activeItem === "true" && notesSwitched.n2Visible && notesSwitched.n1GoneFromDetail
+        && notesSwitched.detailText.includes("短笔记：导数定义") && notesSwitched.docOverflow <= 1,
+      JSON.stringify(notesSwitched),
+    );
+    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home after notes master-detail check");
+
+    // 2) 单词本中心：主练词卡 + 右侧进度 / 词单速览双栏
+    await evaluate(`(() => {
+      const now = new Date().toISOString();
+      window.__qaState.flashcards.push(
+        { id: "fc-b2-1", courseId: "c1", noteId: null, excerptId: null, frontMd: "eigenvalue", backMd: "释义：特征值\\n音标：/ˈaɪɡənˌvæljuː/\\n例句：Every square matrix has at least one complex eigenvalue.", sourceType: "manual", tags: ["vocab", "math"], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: now, updatedAt: now },
+        { id: "fc-b2-2", courseId: "c1", noteId: null, excerptId: null, frontMd: "orthogonal", backMd: "释义：正交的\\n例句：Two vectors are orthogonal if their dot product is zero.", sourceType: "manual", tags: ["vocab"], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: now, updatedAt: now }
+      );
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="vocab-center"]')) && Boolean(document.querySelector('[data-testid="wordbook-workbench"]'))`, "vocab workbench open at 1238x826");
+    await sleep(220);
+    const wordbookLg = await evaluate(`(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+      };
+      const side = document.querySelector('[data-testid="wordbook-side"]');
+      const sideText = side?.innerText || "";
+      return {
+        workbench: Boolean(document.querySelector('[data-testid="wordbook-workbench"]')),
+        main: rect('[data-testid="wordbook-main"]'),
+        side: rect('[data-testid="wordbook-side"]'),
+        practice: Boolean(document.querySelector('[data-testid="wordbook-practice"]')),
+        sideHasProgress: Boolean(side?.querySelector('[data-testid="wordbook-side-progress"]')) && sideText.includes("今日背词进度") && sideText.includes("待复习") && sideText.includes("新词"),
+        sideHasSearch: Boolean(side?.querySelector('[data-testid="vocab-search-input"]')),
+        sideHasQuickItem: Boolean(side?.querySelector('[data-testid^="wordbook-quick-item-"]')),
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        viewportW: window.innerWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 平板横屏 1238×826 单词本中心：左主练词卡 + 右进度/待复习/新词/搜索/词单速览侧栏并排，无横向溢出",
+      wordbookLg.workbench && wordbookLg.main && wordbookLg.side && wordbookLg.practice
+        && wordbookLg.main.width >= 500 && wordbookLg.side.width >= 280 && wordbookLg.side.width <= 330
+        && wordbookLg.side.left >= wordbookLg.main.right - 1
+        && Math.abs(wordbookLg.main.top - wordbookLg.side.top) <= 4
+        && wordbookLg.side.right <= wordbookLg.viewportW + 1
+        && wordbookLg.sideHasProgress && wordbookLg.sideHasSearch && wordbookLg.sideHasQuickItem
+        && wordbookLg.docOverflow <= 1,
+      JSON.stringify(wordbookLg),
+    );
+
+    // 3) 英文精读：左正文 + 右常驻词典侧栏（点词直接在右栏出释义，不再弹遮挡正文的浮层）
+    await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="article-reader"]')) && Boolean(document.querySelector('[data-testid="article-side-inspector"]'))`, "article side inspector rendered at 1238x826");
+    await sleep(200);
+    const articleLgBefore = await evaluate(`(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+      };
+      const inspector = document.querySelector('[data-testid="article-side-inspector"]');
+      return {
+        layout: rect('[data-testid="article-reading-layout"]'),
+        paragraph: rect('[data-testid="article-paragraph-0"]'),
+        inspector: rect('[data-testid="article-side-inspector"]'),
+        hint: inspector?.querySelector('[data-testid="article-side-hint"]')?.textContent || "",
+        hasPopover: Boolean(document.querySelector('[data-testid="article-word-popover"]')),
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        viewportW: window.innerWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 平板横屏 1238×826 英文精读：左栏正文 + 右栏常驻 article-side-inspector 并排（未点词显示引导与词典入口，不弹悬浮层），无横向溢出",
+      articleLgBefore.layout && articleLgBefore.paragraph && articleLgBefore.inspector
+        && articleLgBefore.paragraph.right <= articleLgBefore.inspector.left + 2
+        && articleLgBefore.inspector.width >= 280 && articleLgBefore.inspector.width <= 360
+        && articleLgBefore.inspector.right <= articleLgBefore.viewportW + 1
+        && articleLgBefore.hint.includes("点击左侧任意英文单词")
+        && articleLgBefore.hasPopover === false && articleLgBefore.docOverflow <= 1,
+      JSON.stringify(articleLgBefore),
+    );
+    await evaluate(`document.querySelector('[data-testid="article-word-curiosity"]')?.click()`);
+    await waitFor(`(() => { const box = document.querySelector('[data-testid="article-side-inspector"]'); return Boolean(box) && (box.querySelector('[data-testid="article-popover-word"]')?.textContent || "").trim() === "curiosity" && Boolean(box.querySelector('[data-testid="article-popover-def-0"]')); })()`, "side inspector shows word definition at 1238x826");
+    const articleLgWord = await evaluate(`(() => {
+      const box = document.querySelector('[data-testid="article-side-inspector"]');
+      const r = box?.getBoundingClientRect();
+      return {
+        word: box?.querySelector('[data-testid="article-popover-word"]')?.textContent?.trim() || "",
+        def: box?.querySelector('[data-testid="article-popover-def-0"]')?.textContent || "",
+        hasAddVocab: Boolean(box?.querySelector('[data-testid="article-add-vocab"]')),
+        hasAiContext: Boolean(box?.querySelector('[data-testid="article-ai-context"]')),
+        hasSpeak: Boolean(box?.querySelector('button[aria-label^="朗读"]')),
+        noOverlayPopover: !document.querySelector('[data-testid="article-word-popover"]'),
+        inspectorRight: r ? Math.round(r.right) : 0,
+        viewportW: window.innerWidth,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 平板横屏英文精读点词：释义直接显示在右侧 article-side-inspector（单词/释义/朗读/加生词本/AI 语境详解），不出现遮挡正文的 article-word-popover，无越界溢出",
+      articleLgWord.word === "curiosity" && articleLgWord.def.trim().length > 4
+        && (articleLgWord.def.includes("strong desire to know") || articleLgWord.def.includes("好奇心"))
+        && articleLgWord.hasAddVocab && articleLgWord.hasAiContext && articleLgWord.hasSpeak
+        && articleLgWord.noOverlayPopover && articleLgWord.inspectorRight <= articleLgWord.viewportW + 1
+        && articleLgWord.docOverflow <= 1,
+      JSON.stringify(articleLgWord),
+    );
+    await evaluate(`document.querySelector('[data-testid="vocab-back-home"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home after article lg check");
+
+    // 4) 费曼考官：左主对话/开考区 + 右参考侧栏（薄弱点芯片 / 上下文 / 补漏清单 / 历史）
+    await evaluate(`document.querySelector('[data-testid="home-course-c1"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('nav[aria-label="主工作区切换"]'))`, "course c1 ready for feynman lg");
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().includes("AI 助教")); tab?.click(); })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="ai-mode-feynman"]'))`, "ai panel ready for feynman lg");
+    await evaluate(`document.querySelector('[data-testid="ai-mode-feynman"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="feynman-main"]')) && Boolean(document.querySelector('[data-testid="feynman-side"]'))`, "feynman two-column rendered at 1238x826");
+    await sleep(220);
+    const feynmanLg = await evaluate(`(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+      };
+      const side = document.querySelector('[data-testid="feynman-side"]');
+      const main = document.querySelector('[data-testid="feynman-main"]');
+      return {
+        main: rect('[data-testid="feynman-main"]'),
+        side: rect('[data-testid="feynman-side"]'),
+        mainHasStart: Boolean(main?.querySelector('[data-testid="feynman-start-ai"]')) && Boolean(main?.querySelector('[data-testid="feynman-start-freeweb"]')),
+        sideHasContext: Boolean(side?.querySelector('[data-testid="feynman-context-box"]')) && Boolean(side?.querySelector('[data-testid="feynman-context-text"]')),
+        sideHasWeak: Boolean(side?.querySelector('[data-testid="feynman-topic-chip"]')),
+        sideHasHistory: Boolean(side?.querySelector('[data-testid="feynman-history"]')),
+        sideWidth: rect('[data-testid="feynman-side"]')?.width || 0,
+        viewportW: window.innerWidth,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 平板横屏 1238×826 费曼考官：左主开考/对话区 + 右 19rem 参考侧栏（薄弱点芯片 / 参考上下文 / 历史记录）并排，无横向溢出",
+      feynmanLg.main && feynmanLg.side
+        && feynmanLg.side.left >= feynmanLg.main.right - 1
+        && Math.abs(feynmanLg.main.top - feynmanLg.side.top) <= 4
+        && feynmanLg.main.width > feynmanLg.side.width && feynmanLg.side.width >= 280 && feynmanLg.side.width <= 330
+        && feynmanLg.side.right <= feynmanLg.viewportW + 1
+        && feynmanLg.mainHasStart && feynmanLg.sideHasContext && feynmanLg.sideHasWeak && feynmanLg.sideHasHistory
+        && feynmanLg.docOverflow <= 1,
+      JSON.stringify(feynmanLg),
+    );
+
+    // 5) 切回 768×1024 竖屏：上述页面自动退回单列且零横向溢出
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 768, height: 1024, deviceScaleFactor: 1, mobile: true });
+    await sleep(360);
+    const feynmanPortrait = await evaluate(`(() => {
+      const main = document.querySelector('[data-testid="feynman-main"]')?.getBoundingClientRect();
+      const side = document.querySelector('[data-testid="feynman-side"]')?.getBoundingClientRect();
+      return {
+        mainBottom: main ? Math.round(main.bottom) : 0,
+        sideTop: side ? Math.round(side.top) : 0,
+        sideWidth: side ? Math.round(side.width) : 0,
+        viewportW: window.innerWidth,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 竖屏 768×1024 费曼考官：双栏自动回落单列（右侧栏移到主区下方、占满宽度），无横向溢出",
+      feynmanPortrait.mainBottom > 0 && feynmanPortrait.sideTop >= feynmanPortrait.mainBottom - 2
+        && feynmanPortrait.sideWidth >= feynmanPortrait.viewportW - 120
+        && feynmanPortrait.docOverflow <= 1,
+      JSON.stringify(feynmanPortrait),
+    );
+    await evaluate(`(() => { const tab = [...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="note-view-list"]')) && Boolean(document.querySelector("#note-card-n1"))`, "notes list at 768 portrait");
+    await sleep(180);
+    const notesPortrait = await evaluate(`(() => {
+      const n1 = document.querySelector("#note-card-n1")?.getBoundingClientRect();
+      const n2 = document.querySelector("#note-card-n2")?.getBoundingClientRect();
+      return {
+        noMasterDetail: !document.querySelector('[data-testid="note-master-detail"]'),
+        bothCards: Boolean(n1) && Boolean(n2),
+        stacked: Boolean(n1 && n2) && n2.top >= n1.bottom - 2,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 竖屏 768×1024 笔记工作区：Master-Detail 关闭，退回单列卡片流（n1/n2 上下堆叠），无横向溢出",
+      notesPortrait.noMasterDetail && notesPortrait.bothCards && notesPortrait.stacked && notesPortrait.docOverflow <= 1,
+      JSON.stringify(notesPortrait),
+    );
+    await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home for portrait fallback checks");
+    await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="vocab-center"]')) && Boolean(document.querySelector('[data-testid="wordbook-practice"]'))`, "vocab center at 768 portrait");
+    await sleep(180);
+    const wordbookPortrait = await evaluate(`(() => ({
+      noWorkbench: !document.querySelector('[data-testid="wordbook-workbench"]'),
+      practice: Boolean(document.querySelector('[data-testid="wordbook-practice"]')),
+      search: Boolean(document.querySelector('[data-testid="vocab-search-input"]')),
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }))()`);
+    check(
+      "v2.1 Batch 2 竖屏 768×1024 单词本中心：关闭横屏双栏工作台，退回单列练词台 + 下方搜索词单，无横向溢出",
+      wordbookPortrait.noWorkbench && wordbookPortrait.practice && wordbookPortrait.search && wordbookPortrait.docOverflow <= 1,
+      JSON.stringify(wordbookPortrait),
+    );
+    await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="article-reader"]'))`, "article reader at 768 portrait");
+    await sleep(180);
+    await evaluate(`document.querySelector('[data-testid="article-word-curiosity"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="article-word-popover"]'))`, "article popover restored at 768 portrait");
+    const articlePortrait = await evaluate(`(() => {
+      const pop = document.querySelector('[data-testid="article-word-popover"]');
+      const pr = pop?.getBoundingClientRect();
+      return {
+        noSideInspector: !document.querySelector('[data-testid="article-side-inspector"]'),
+        popover: Boolean(pop),
+        popoverVisible: Boolean(pr && pr.width > 0 && pr.height > 0 && getComputedStyle(pop).display !== "none"),
+        popoverWord: pop?.querySelector('[data-testid="article-popover-word"]')?.textContent?.trim() || "",
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()`);
+    check(
+      "v2.1 Batch 2 竖屏 768×1024 英文精读：常驻侧栏关闭，点词恢复原 article-word-popover 悬浮查词层且无横向溢出",
+      articlePortrait.noSideInspector && articlePortrait.popover && articlePortrait.popoverVisible
+        && articlePortrait.popoverWord === "curiosity" && articlePortrait.docOverflow <= 1,
+      JSON.stringify(articlePortrait),
+    );
+    await evaluate(`document.querySelector('[data-testid="vocab-back-home"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="home-page"]'))`, "back home after Batch 2 portrait fallback checks");
 
     await sleep(220);
 }

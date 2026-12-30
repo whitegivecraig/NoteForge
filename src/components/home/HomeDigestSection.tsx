@@ -43,7 +43,7 @@ export function HomeQuickBar({
 }: HomeQuickBarProps) {
   return (
     <section
-      className={`min-w-0 rounded-2xl px-3 py-2 shadow-soft ring-1 xl:col-span-12 ${
+      className={`min-w-0 rounded-2xl px-3 py-2 shadow-soft ring-1 lg:col-span-12 ${
         examBanner
           ? "bg-amber-400/15 ring-amber-500/40"
           : "bg-paper-50/95 ring-ink-900/[0.05]"
@@ -77,7 +77,7 @@ export function HomeQuickBar({
 
         <div
           data-testid="home-web-card"
-          className="flex w-full min-w-0 flex-wrap items-center gap-1.5 xl:w-auto xl:flex-1"
+          className="flex w-full min-w-0 flex-wrap items-center gap-1.5 lg:w-auto lg:flex-1"
         >
           <span className="inline-flex shrink-0 items-center gap-1.5 text-meta font-bold text-ink-700">
             <MonitorIcon className="h-4 w-4 text-ocean-700" />
@@ -113,7 +113,7 @@ export function HomeQuickBar({
 
         <div
           data-testid="home-digest-card"
-          className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 xl:w-auto xl:shrink-0"
+          className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 lg:w-auto lg:shrink-0"
         >
           <span className="inline-flex shrink-0 items-center gap-1 text-meta text-ink-500">
             <SparkleIcon className="h-3.5 w-3.5 text-amber-700" />
@@ -124,7 +124,7 @@ export function HomeQuickBar({
             type="button"
             data-testid="home-digest-weekly"
             onClick={() => onGenerateDigestLocal("weekly")}
-            className="btn-ghost !min-h-[44px] xl:!min-h-[32px] !px-2.5 !py-1 text-meta whitespace-nowrap"
+            className="btn-ghost !min-h-[44px] [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:!min-h-[32px] !px-2.5 !py-1 text-meta whitespace-nowrap"
           >
             本周复盘
           </button>
@@ -134,7 +134,7 @@ export function HomeQuickBar({
             onClick={() => onGenerateDigestLocal("sprint")}
             className={`${
               examBanner ? "btn-primary" : "btn-secondary"
-            } !min-h-[44px] xl:!min-h-[32px] !px-2.5 !py-1 text-meta whitespace-nowrap`}
+            } !min-h-[44px] [@media(min-width:1024px)_and_(hover:hover)_and_(pointer:fine)]:!min-h-[32px] !px-2.5 !py-1 text-meta whitespace-nowrap`}
           >
             考前冲刺
           </button>

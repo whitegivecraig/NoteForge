@@ -234,9 +234,9 @@ export function DeadlineStrip({
     <section
       aria-label="截止事项清单"
       data-testid="deadline-strip"
-      className="card mb-3 p-0"
+      className="nf-deadline-strip card mb-3 p-0"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 sm:px-4">
+      <div className="nf-deadline-head flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 sm:px-4">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-vermilion-500/10 text-vermilion-600">
             <CalendarIcon className="h-4 w-4" />
@@ -250,7 +250,7 @@ export function DeadlineStrip({
                 </span>
               )}
             </p>
-            <p className="truncate text-meta text-ink-400">
+            <p className="nf-deadline-sub truncate text-meta text-ink-400">
               作业、小测、考试日期，临近 3 天内会标黄，逾期标红
             </p>
           </div>

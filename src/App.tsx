@@ -92,6 +92,7 @@ import {
 } from "./lib/theme";
 import { readFontScale, saveFontScale, type FontScale } from "./lib/fontScale";
 import { isOnboardingDone, markOnboardingDone } from "./lib/onboarding";
+import { shouldOverlaySidebar } from "./lib/layoutMode";
 import {
   dismissReminderForDay,
   isReminderDismissedForDay,
@@ -105,10 +106,15 @@ import {
 // key built when fetching flashcards so the review queue never opens stale/empty.
 const reviewScopeKey = (dueOnlyMode: boolean): string => `*:${dueOnlyMode ? "1" : "0"}`;
 
-// 触控平板（含 1280+ 横屏）也把课程栏当浮层抽屉用，避免静态侧栏挤压主区。
+// v2.1 Batch 1：触控平板横屏（width >= 1024 且 width >= height）启用常驻左课程栏；
+// 仅手机、窄屏与触屏竖屏退化为浮层抽屉。纯函数与 qa/pure 共用同一规则。
 function sidebarShouldOverlay(): boolean {
   if (typeof window === "undefined") return false;
-  return window.innerWidth < 1280 || window.matchMedia("(pointer: coarse)").matches;
+  return shouldOverlaySidebar(
+    window.innerWidth,
+    window.innerHeight,
+    window.matchMedia("(pointer: coarse)").matches,
+  );
 }
 
 export default function App() {
@@ -505,18 +511,34 @@ export default function App() {
     [courses, showToast],
   );
 
-  // 跟随窗口宽度 / 指针类型切换侧栏形态（平板横屏触控始终为浮层）。
+  // 跟随窗口尺寸 / 横竖屏 / 指针类型切换侧栏形态（见 shouldOverlaySidebar）。
   useEffect(() => {
     const sync = () => setSidebarOverlay(sidebarShouldOverlay());
     sync();
     window.addEventListener("resize", sync);
+    window.addEventListener("orientationchange", sync);
     const coarse = window.matchMedia("(pointer: coarse)");
     coarse.addEventListener("change", sync);
     return () => {
       window.removeEventListener("resize", sync);
+      window.removeEventListener("orientationchange", sync);
       coarse.removeEventListener("change", sync);
     };
   }, []);
+
+  // 旋转联动：竖屏转横屏（overlay true → false）自动展开常驻左课程栏（分屏态除外）；
+  // 横屏转竖屏（false → true）自动收起抽屉，避免切回竖屏突然盖住内容。
+  const prevSidebarOverlayRef = useRef(sidebarOverlay);
+  useEffect(() => {
+    const previous = prevSidebarOverlayRef.current;
+    if (previous === sidebarOverlay) return;
+    prevSidebarOverlayRef.current = sidebarOverlay;
+    if (previous && !sidebarOverlay) {
+      if (!splitMode) setSidebarOpen(true);
+    } else if (!previous && sidebarOverlay) {
+      setSidebarOpen(false);
+    }
+  }, [sidebarOverlay, splitMode]);
 
   // Auto-dismiss toasts (errors and undoable actions stay a little longer).
   useEffect(() => {
@@ -570,8 +592,9 @@ export default function App() {
         setCourses(list);
         if (!platformInitRef.current && sys.platform === "android") {
           platformInitRef.current = true;
-          // Android 首屏保持默认「首页」，仅收起默认展开的侧栏。
-          setSidebarOpen(false);
+          // Android 首屏保持默认「首页」；仅浮层抽屉形态（竖屏 / 窄屏）才收起侧栏，
+          // 平板横屏启动默认保留常驻左课程栏。
+          if (sidebarShouldOverlay()) setSidebarOpen(false);
         }
         setBooting(false);
       } catch (error) {
@@ -2607,7 +2630,7 @@ export default function App() {
               className={
                 sidebarOverlay
                   ? "nf-no-scrollbar fixed inset-y-0 left-0 z-40 w-80 max-w-[85vw] shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/95 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl backdrop-blur-md"
-                  : "nf-no-scrollbar w-80 shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/70 p-4"
+                  : "nf-no-scrollbar w-60 shrink-0 overflow-y-auto border-r border-ink-900/10 bg-paper-100/70 p-4 xl:w-72"
               }
             >
               <CoursePanel
@@ -2627,7 +2650,7 @@ export default function App() {
           </>
         )}
 
-        <main className="min-w-0 flex-1 overflow-y-auto p-3 sm:p-5 lg:p-6">
+        <main className="nf-main min-w-0 flex-1 overflow-y-auto p-3 sm:p-5 lg:p-6">
           <div
             className={`mx-auto ${
               viewMode === "home"
@@ -2636,7 +2659,7 @@ export default function App() {
                   ? "max-w-6xl"
                   : splitMode
                     ? "max-w-[1440px]"
-                    : "max-w-5xl"
+                    : "max-w-6xl"
             }`}
           >
             {viewMode === "course" && !splitMode && activeTab === "notes" && (
@@ -2892,6 +2915,7 @@ export default function App() {
                       onStartFeynman={handleStartFeynman}
                       onOpenExtraHit={handleOpenExtraHit}
                       onOpenDocPage={handleOpenDocPage}
+                      splitMode
                       onToast={showToast}
                     />
                   ) : (

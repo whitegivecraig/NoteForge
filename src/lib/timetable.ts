@@ -799,18 +799,28 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&amp;/gi, "&");
 }
 
-/** 把一段 HTML 片段转成按行组织的纯文本（保留 <br> / 块级换行）。 */
+/** 把一段 HTML 片段转成按行组织的纯文本（保留 <br> / 块级换行，并保留 <br><br> 空行分隔以支持同格多课）。 */
 function htmlFragmentToText(html: string): string {
   const withBreaks = html
+    // 连续两个及以上 <br> 视为同格多课的空行分隔符
+    .replace(/(?:<\s*br\s*\/?\s*>\s*){2,}/gi, "\n\n")
     .replace(/<\s*br\s*\/?\s*>/gi, "\n")
     .replace(/<\s*(p|div|li|tr|h[1-6]|section)\b[^>]*>/gi, "\n")
     .replace(/<\s*\/\s*(p|div|li|tr|h[1-6]|section)\s*>/gi, "\n");
   const noTags = withBreaks.replace(/<[^>]*>/g, " ");
-  return decodeHtmlEntities(noTags)
+  const lines = decodeHtmlEntities(noTags)
     .split(/\r?\n/)
-    .map((line) => line.replace(/[\t\u00a0\u3000 ]+/g, " ").trim())
-    .filter((line) => line.length > 0)
-    .join("\n");
+    .map((line) => line.replace(/[\t\u00a0\u3000 ]+/g, " ").trim());
+  const out: string[] = [];
+  for (const line of lines) {
+    if (line.length === 0) {
+      if (out.length > 0 && out[out.length - 1] !== "") out.push("");
+    } else {
+      out.push(line);
+    }
+  }
+  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  return out.join("\n");
 }
 
 function findTableEnd(html: string, start: number): number {
@@ -1102,7 +1112,7 @@ function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot
   const yearPart = "\\d{1,2}(?:\\s*[-–—~～至到]\\s*\\d{1,2})?";
   const modPart = "\\(\\s*(?:单|双|单周|双周|odd|even)\\s*周?\\s*\\)";
   const weekRe = new RegExp(
-    `(?<![\\d\\-－A-Za-z])第?\\s*(${yearPart}(?:\\s*${modPart})?(?:\\s*周?\\s*[,，、]\\s*${yearPart}(?:\\s*${modPart})?)*)\\s*周\\s*(?:\\(\\s*(单|双|单周|双周|odd|even)\\s*周?\\s*\\)|(单周|双周))?`,
+    `(?<![\\d\\-－A-Za-z])第?\\s*(${yearPart}(?:\\s*${modPart})?(?:\\s*周?\\s*[,，、]\\s*${yearPart}(?:\\s*${modPart})?)*)\\s*(?:周|\\(\\s*周\\s*\\))\\s*(?:\\(\\s*(单|双|单周|双周|odd|even)\\s*周?\\s*\\)|(单周|双周))?`,
     "i",
   );
   const weekMatch = weekRe.exec(text);
@@ -1224,14 +1234,98 @@ function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot
   });
 }
 
-function dedupeSlots(slots: TimetableSlot[]): TimetableSlot[] {
+export function timetableSlotDedupeKey(s: TimetableSlot): string {
+  return `${s.courseName}|${s.weekday}|${s.startPeriod}|${s.endPeriod}|${s.startWeek}|${s.endWeek}|${s.weekType}`;
+}
+
+export function dedupeSlots(slots: TimetableSlot[]): TimetableSlot[] {
   const seen = new Set<string>();
   const out: TimetableSlot[] = [];
   for (const s of slots) {
-    const key = `${s.courseName}|${s.weekday}|${s.startPeriod}|${s.endPeriod}|${s.startWeek}|${s.endWeek}|${s.weekType}`;
+    const key = timetableSlotDedupeKey(s);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(s);
+  }
+  return out;
+}
+
+/** 将新导入的课表时段合并到已有课表，自动跳过重复时段。 */
+export function mergeTimetableSlots(
+  existing: ReadonlyArray<TimetableSlot>,
+  incoming: ReadonlyArray<TimetableSlot>,
+): { slots: TimetableSlot[]; added: number; skipped: number } {
+  const seen = new Set(existing.map(timetableSlotDedupeKey));
+  const merged = [...existing];
+  let added = 0;
+  let skipped = 0;
+  for (const s of incoming) {
+    const key = timetableSlotDedupeKey(s);
+    if (seen.has(key)) {
+      skipped += 1;
+      continue;
+    }
+    seen.add(key);
+    merged.push(s);
+    added += 1;
+  }
+  return { slots: merged, added, skipped };
+}
+
+export interface PositionedTimetableSlot {
+  slot: TimetableSlot;
+  col: number;
+  totalCols: number;
+}
+
+/**
+ * 为同一天内节次重叠的课程时段计算并排分列位置，避免卡片互相遮挡。
+ * 无冲突时段保持整列宽度（col=0, totalCols=1）。
+ */
+export function layoutOverlappingSlots(
+  daySlots: ReadonlyArray<TimetableSlot>,
+): PositionedTimetableSlot[] {
+  if (daySlots.length === 0) return [];
+  const sorted = [...daySlots].sort((a, b) => {
+    if (a.startPeriod !== b.startPeriod) return a.startPeriod - b.startPeriod;
+    if (a.endPeriod !== b.endPeriod) return b.endPeriod - a.endPeriod;
+    return a.id.localeCompare(b.id);
+  });
+
+  // 按重叠连通分量分组
+  const clusters: TimetableSlot[][] = [];
+  let current: TimetableSlot[] = [];
+  let clusterEnd = -1;
+  for (const slot of sorted) {
+    if (current.length === 0 || slot.startPeriod <= clusterEnd) {
+      current.push(slot);
+      clusterEnd = Math.max(clusterEnd, slot.endPeriod);
+    } else {
+      clusters.push(current);
+      current = [slot];
+      clusterEnd = slot.endPeriod;
+    }
+  }
+  if (current.length > 0) clusters.push(current);
+
+  const out: PositionedTimetableSlot[] = [];
+  for (const cluster of clusters) {
+    const colEnds: number[] = [];
+    const assigned: Array<{ slot: TimetableSlot; col: number }> = [];
+    for (const slot of cluster) {
+      let col = colEnds.findIndex((endP) => endP < slot.startPeriod);
+      if (col === -1) {
+        col = colEnds.length;
+        colEnds.push(slot.endPeriod);
+      } else {
+        colEnds[col] = slot.endPeriod;
+      }
+      assigned.push({ slot, col });
+    }
+    const totalCols = colEnds.length;
+    for (const item of assigned) {
+      out.push({ slot: item.slot, col: item.col, totalCols });
+    }
   }
   return out;
 }

@@ -108,7 +108,7 @@ export function TopBar({
     "flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.06]";
 
   return (
-    <header className="relative z-30 shrink-0 border-b border-ink-900/10 bg-paper-100/95 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
+    <header className="nf-topbar relative z-30 shrink-0 border-b border-ink-900/10 bg-paper-100/95 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
       <div
         className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 md:flex-nowrap ${
           isHome ? "mx-auto w-full max-w-[1688px] sm:px-5 lg:px-6" : "sm:px-4"
@@ -141,7 +141,7 @@ export function TopBar({
                 aria-label={sidebarOpen ? "收起课程栏" : "展开课程栏"}
                 aria-expanded={sidebarOpen}
                 title={sidebarOpen ? "收起课程栏" : "展开课程栏"}
-                className={`inline-flex h-9 min-w-0 max-w-[110px] shrink items-center gap-1 rounded-full border px-2.5 text-xs font-semibold transition sm:max-w-[200px] lg:max-w-[260px] ${
+                className={`inline-flex h-9 min-w-0 max-w-[110px] shrink items-center gap-1 rounded-full border px-2.5 text-xs font-semibold transition sm:max-w-[200px] xl:max-w-[260px] ${
                   sidebarOpen
                     ? "border-ink-900/20 bg-ink-900 text-paper-50"
                     : "border-ink-900/15 bg-paper-50 text-ink-800 hover:bg-ink-900/[0.06]"
@@ -193,7 +193,7 @@ export function TopBar({
                   type="button"
                   aria-current={active ? "page" : undefined}
                   onClick={() => onTabChange(tab.id)}
-                  className={`min-h-[36px] flex-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold transition md:flex-none lg:px-3 ${
+                  className={`min-h-[36px] flex-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold transition md:flex-none lg:px-2 xl:px-3 ${
                     active
                       ? "bg-ink-900 text-paper-50 shadow-sm"
                       : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
@@ -207,9 +207,9 @@ export function TopBar({
           </nav>
         )}
 
-        <div className="order-2 flex shrink-0 items-center gap-1.5 md:order-3">
-          {/* 桌面宽屏（xl+）：常用工具直接展开 */}
-          <div className="hidden items-center gap-1.5 xl:flex">
+        <div className="order-2 flex shrink-0 items-center gap-1 md:order-3 xl:gap-1.5">
+          {/* 宽屏（lg+）：常用工具直接展开（1024~1279 用紧凑间距 / 图标+tooltip） */}
+          <div className="hidden items-center gap-1 lg:flex xl:gap-1.5">
             {onToggleTheme && (
               <button
                 type="button"
@@ -233,7 +233,7 @@ export function TopBar({
                 title="左右分屏：左侧阅读/手写，右侧记笔记或 AI 助教"
                 aria-label={splitMode ? "退出分屏" : "分屏"}
                 aria-pressed={splitMode}
-                className={`inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition ${
+                className={`inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition lg:gap-1 lg:px-2 xl:gap-1.5 xl:px-2.5 ${
                   splitMode
                     ? "border-ocean-500/40 bg-ocean-500/10 text-ocean-700"
                     : "border-ink-900/10 bg-paper-50 text-ink-600 hover:bg-ink-900/[0.04]"
@@ -249,11 +249,11 @@ export function TopBar({
               onClick={onQuickSearch}
               title="快速检索笔记 (Ctrl+K)"
               aria-label="快速检索笔记"
-              className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-medium text-ink-600 transition hover:bg-ink-900/[0.04]"
+              className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-medium text-ink-600 transition hover:bg-ink-900/[0.04] lg:w-10 lg:gap-0 lg:px-0 xl:w-auto xl:gap-1.5 xl:px-3"
             >
               <SearchIcon className="h-4 w-4 shrink-0" />
-              <span>检索</span>
-              <kbd className="kbd-hint rounded bg-ink-900/[0.06] px-1 text-meta font-mono text-ink-400">
+              <span className="hidden xl:inline">检索</span>
+              <kbd className="kbd-hint hidden rounded bg-ink-900/[0.06] px-1 text-meta font-mono text-ink-400 xl:inline">
                 Ctrl+K
               </kbd>
             </button>
@@ -265,10 +265,10 @@ export function TopBar({
                 onClick={onOpenWeb}
                 title="学习 Web：内置网课、网盘与学术导航"
                 aria-label="学习 Web"
-                className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+                className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] lg:w-10 lg:gap-0 lg:px-0 xl:w-auto xl:gap-1.5 xl:px-3"
               >
                 <MonitorIcon className="h-4 w-4 shrink-0 text-ocean-600" />
-                <span>学习 Web</span>
+                <span className="hidden xl:inline">学习 Web</span>
               </button>
             )}
 
@@ -279,7 +279,7 @@ export function TopBar({
                 onClick={onOpenTimetable}
                 title="学期课表中枢：周课表、导入导出与今日下节课"
                 aria-label="课表"
-                className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+                className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] lg:gap-1 lg:px-2 xl:gap-1.5 xl:px-3"
               >
                 <CalendarIcon className="h-4 w-4 shrink-0 text-ocean-600" />
                 <span>课表</span>
@@ -293,10 +293,10 @@ export function TopBar({
                 onClick={onOpenHarness}
                 title="交给 Harness 整理：待整理队列与 MCP 接入"
                 aria-label="交给 Harness 整理"
-                className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+                className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] lg:gap-1 lg:px-2 xl:gap-1.5 xl:px-3"
               >
                 <SparkleIcon className="h-4 w-4 shrink-0 text-ocean-600" />
-                <span>Harness</span>
+                <span className="hidden xl:inline">Harness</span>
                 {harnessOpenCount > 0 && (
                   <span
                     data-testid="harness-badge"
@@ -313,15 +313,15 @@ export function TopBar({
               onClick={onOpenTools}
               title={online ? "设置：同步、备份与导出、回收站与存储诊断" : "本地数据库初始化中"}
               aria-label="设置"
-              className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+              className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] lg:gap-1 lg:px-2 xl:gap-1.5 xl:px-3"
             >
               <DatabaseIcon className="h-4 w-4 shrink-0 text-ink-500" />
               <span>设置</span>
             </button>
           </div>
 
-          {/* 平板 / 中小屏（< xl）：只露出 检索 + 更多，其余收进轻量下拉菜单 */}
-          <div ref={moreRef} className="relative flex items-center gap-1.5 xl:hidden">
+          {/* 平板 / 中小屏（< lg）：只露出 检索 + 更多，其余收进轻量下拉菜单 */}
+          <div ref={moreRef} className="relative flex items-center gap-1.5 lg:hidden">
             <button
               type="button"
               onClick={onQuickSearch}

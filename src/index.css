@@ -437,6 +437,65 @@
   color: transparent;
 }
 
+/* v2.1 Batch 1：矮屏横版（平板横屏 1024~1279 × ≤900，如 1238×826）纵向瘦身。
+   只压缩顶栏 / <main> / TodayBar / DeadlineStrip / Bento 卡片的垂直留白与次要说明行，
+   不缩小任何字号（全部保持 ≥12px，不触发最小字号可读性断言）。 */
+@media (min-width: 1024px) and (max-height: 900px) {
+  .nf-topbar > div:first-child {
+    padding-top: 0.125rem;
+    padding-bottom: 0.125rem;
+  }
+
+  .nf-main {
+    padding-top: 0.5rem;
+    padding-bottom: 0.5rem;
+  }
+
+  .card-soft {
+    padding: 0.75rem !important;
+  }
+
+  .nf-today-bar {
+    margin-bottom: 0.5rem;
+  }
+
+  .nf-today-bar > div:first-child {
+    padding-top: 0.375rem;
+    padding-bottom: 0.375rem;
+    row-gap: 0.25rem;
+  }
+
+  .nf-today-date,
+  .nf-deadline-sub {
+    display: none !important;
+  }
+
+  .nf-today-bar [data-testid="today-next-class"] {
+    padding-top: 0.125rem;
+    padding-bottom: 0.125rem;
+  }
+
+  .nf-today-plan,
+  .nf-today-heat {
+    padding-top: 0.125rem;
+    padding-bottom: 0.125rem;
+  }
+
+  .nf-deadline-strip {
+    margin-bottom: 0.5rem;
+  }
+
+  .nf-deadline-head {
+    padding-top: 0.25rem;
+    padding-bottom: 0.25rem;
+  }
+
+  .nf-deadline-strip [data-testid="deadline-item"] {
+    padding-top: 0.25rem;
+    padding-bottom: 0.25rem;
+  }
+}
+
 /* SG-11: Clean A4 printing / Save-as-PDF when NotePrintModal is open. */
 @media print {
   @page {

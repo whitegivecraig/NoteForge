@@ -794,10 +794,10 @@ export function KnowledgeMapPanel({
         </div>
       ) : (
         <div data-testid="knowledge-graph-view" className="space-y-2">
-          <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_15rem]">
+          <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_15rem] lg:grid-cols-[minmax(0,1fr)_18rem]">
             <div className="min-w-0">
               <div
-                className={`relative h-[360px] overflow-hidden rounded-2xl border border-ink-900/10 bg-paper-100/60 sm:h-[460px] ${
+                className={`relative h-[360px] overflow-hidden rounded-2xl border border-ink-900/10 bg-paper-100/60 sm:h-[460px] lg:h-[clamp(340px,calc(100dvh-22rem),600px)] ${
                   dragging ? "cursor-grabbing" : "cursor-grab"
                 }`}
               >
@@ -1006,7 +1006,7 @@ export function KnowledgeMapPanel({
               </div>
             </div>
 
-            <div className="min-w-0">
+            <div className="min-w-0 lg:sticky lg:top-2 lg:max-h-[calc(100dvh-14rem)] lg:overflow-y-auto">
               {selectedNode ? (
                 <KnowledgeNodeDetail
                   node={selectedNode}

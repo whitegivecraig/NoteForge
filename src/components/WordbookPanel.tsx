@@ -115,6 +115,8 @@ interface WordbookPanelProps {
   courseName: (id: string) => string;
   showCourse: boolean;
   onRate: (card: Flashcard, rating: 1 | 2 | 3 | 4) => Promise<boolean>;
+  /** 点击右侧词单速览时跳转到对应词卡（同卡重复点击也能重新定位）。 */
+  jumpRequest?: { cardId: string; nonce: number } | null;
   /** 点击生词来源链接，直接回跳到原 PDF / 文档对应页码。 */
   onOpenDocPage?: (docId: string, page?: number) => void;
 }
@@ -127,6 +129,7 @@ export function WordbookPanel({
   showCourse,
   onRate,
   onOpenDocPage,
+  jumpRequest,
 }: WordbookPanelProps) {
   const [mode, setMode] = useState<PracticeMode>(readMode);
   const [autoSpeak, setAutoSpeak] = useState<boolean>(readAutoSpeak);
@@ -193,6 +196,20 @@ export function WordbookPanel({
     setAttempts(0);
     setNotice(null);
   }, [currentId, mode]);
+
+  const lastJumpNonceRef = useRef(0);
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.nonce === lastJumpNonceRef.current) return;
+    lastJumpNonceRef.current = jumpRequest.nonce;
+    const targetId = jumpRequest.cardId;
+    const found = queue.indexOf(targetId);
+    if (found >= 0) {
+      setIndex(found);
+    } else {
+      setQueue((prev) => [targetId, ...prev.filter((id) => id !== targetId)]);
+      setIndex(0);
+    }
+  }, [jumpRequest, queue]);
 
   useEffect(() => {
     if (mode !== "spell") return;

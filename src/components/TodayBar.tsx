@@ -116,7 +116,7 @@ export function TodayBar({
     <section
       aria-label="今日学习反馈"
       data-testid="today-bar"
-      className="card mb-3 p-0"
+      className="nf-today-bar card mb-3 p-0"
     >
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5 px-3.5 py-3 sm:px-4">
         <div className="flex shrink-0 items-center gap-2.5">
@@ -135,7 +135,7 @@ export function TodayBar({
                 </span>
               )}
             </p>
-            <p className="text-xs text-ink-500">{todayLabel(new Date())}</p>
+            <p className="nf-today-date text-xs text-ink-500">{todayLabel(new Date())}</p>
           </div>
         </div>
 
@@ -246,7 +246,7 @@ export function TodayBar({
       )}
 
       {showPlan && (
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-ink-900/[0.06] px-3.5 py-2.5 sm:px-4">
+        <div className="nf-today-plan flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-ink-900/[0.06] px-3.5 py-2.5 sm:px-4">
           <div
             data-testid="today-goal"
             className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-600"
@@ -366,7 +366,7 @@ export function TodayBar({
       {showPlan && heat && (
         <div
           data-testid="today-heatmap"
-          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-ink-900/[0.06] px-3.5 py-2 sm:px-4"
+          className="nf-today-heat flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-ink-900/[0.06] px-3.5 py-2 sm:px-4"
         >
           <span className="text-meta font-semibold uppercase tracking-[0.12em] text-ink-400">
             近 4 周

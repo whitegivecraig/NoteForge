@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -58,8 +59,10 @@ class StudyWebActivity : Activity() {
     }
 
     private lateinit var webView: WebView
+    private lateinit var titleBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var urlView: TextView
+    private lateinit var toolbarTitleView: TextView
     private lateinit var uaToggle: Button
     private var mobileUserAgent: String = ""
     private var desktopMode = false
@@ -104,8 +107,9 @@ class StudyWebActivity : Activity() {
         }
 
         root.addView(buildToolbar())
+        titleBar = buildTitleBar()
         root.addView(
-            buildTitleBar(),
+            titleBar,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -123,7 +127,40 @@ class StudyWebActivity : Activity() {
         )
         setupWebView()
         setContentView(root)
+        // v2.1 Batch 1：横屏把标题并入工具栏单行、隐藏第二行 titleBar，给网页多留 ~36dp 纵向视野。
+        applyTitleBarMode(resources.configuration)
         webView.loadUrl(initialUrl)
+    }
+
+    /**
+     * v2.1 Batch 1：横屏（orientation == LANDSCAPE，或宽屏横置 width > height 且 screenWidthDp >= 720）
+     * 启用单行工具栏标题；竖屏仍保持「标题 + URL」两行，避免平板上竖屏丢失完整标题与链接。
+     */
+    private fun isLandscapeWide(config: Configuration = resources.configuration): Boolean {
+        val orientationLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val wideLandscape = config.screenWidthDp > config.screenHeightDp && config.screenWidthDp >= 720
+        return orientationLandscape || wideLandscape
+    }
+
+    private fun applyTitleBarMode(config: Configuration = resources.configuration) {
+        if (!::titleBar.isInitialized || !::toolbarTitleView.isInitialized) return
+        val inlineTitle = isLandscapeWide(config)
+        titleBar.visibility = if (inlineTitle) View.GONE else View.VISIBLE
+        toolbarTitleView.visibility = if (inlineTitle) View.VISIBLE else View.GONE
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyTitleBarMode(newConfig)
+    }
+
+    private fun showFullTitleToast() {
+        val fullTitle = (if (::titleView.isInitialized) titleView.text?.toString() else null)
+            ?.trim().orEmpty().ifBlank { initialTitle.ifBlank { "学习 Web" } }
+        val liveUrl = if (::webView.isInitialized) webView.url else null
+        val fullUrl = (if (::urlView.isInitialized) urlView.text?.toString() else null)
+            ?.trim().orEmpty().ifBlank { liveUrl ?: initialUrl }
+        Toast.makeText(this, "$fullTitle\n$fullUrl", Toast.LENGTH_LONG).show()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -158,6 +195,23 @@ class StudyWebActivity : Activity() {
         bar.addView(uaToggle)
         bar.addView(toolbarButton("截屏入课程") { showScreenshotDialog() })
         bar.addView(toolbarButton("抓取文字") { capturePageText() })
+
+        // 横屏单行顶栏标题：weight = 1f 吃掉剩余宽度，单行截断；点击 Toast 展示完整标题与 URL。
+        toolbarTitleView = TextView(this).apply {
+            text = initialTitle.ifBlank { "学习 Web" }
+            textSize = 12f
+            setTextColor(Color.parseColor("#142238"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(6), 0)
+            visibility = View.GONE
+            setOnClickListener { showFullTitleToast() }
+        }
+        bar.addView(
+            toolbarTitleView,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
 
         if (courseName.isNotBlank()) {
             val pill = TextView(this).apply {
@@ -242,6 +296,7 @@ class StudyWebActivity : Activity() {
                 val pageTitle = view?.title?.trim().orEmpty()
                 if (pageTitle.isNotBlank()) {
                     titleView.text = pageTitle
+                    toolbarTitleView.text = pageTitle
                 }
                 urlView.text = url ?: initialUrl
             }
@@ -250,6 +305,7 @@ class StudyWebActivity : Activity() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 if (!title.isNullOrBlank()) {
                     titleView.text = title
+                    toolbarTitleView.text = title
                 }
             }
         }

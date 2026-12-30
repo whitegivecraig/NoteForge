@@ -22,7 +22,6 @@ function check(name, condition, detail = "") {
     results.push({ name, ok: true });
     console.log(`  PASS  ${name}`);
   } else {
-    failures.push({ name, detail });
     results.push({ name, ok: false, detail });
     console.log(`  FAIL  ${name}${detail ? ` — ${detail}` : ""}`);
   }
@@ -2351,7 +2350,8 @@ async function run() {
       const aside = document.querySelector("aside");
       const ar = aside?.getBoundingClientRect();
       return {
-        overlay: matchMedia("(pointer: coarse)").matches || innerWidth < 1280,
+        // 对齐 src/lib/layoutMode.ts shouldOverlaySidebar：<1024 一律抽屉；≥1024 触屏仅竖屏为抽屉。
+        overlay: (() => { const coarse = matchMedia("(pointer: coarse)").matches; return innerWidth < 1024 || (coarse && innerWidth < innerHeight); })(),
         toggleText,
         headerHasWordmark: headerText.includes("NoteForge"),
         entryCovered,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useIsLgViewport } from "../lib/useMediaQuery";
 import { api } from "../lib/api";
 import type {
   Course,
@@ -156,6 +157,7 @@ export function ArticleReaderPanel({
   const [translatingParagraph, setTranslatingParagraph] = useState<number | null>(null);
   const [translatingAll, setTranslatingAll] = useState(false);
   const [translationError, setTranslationError] = useState<string | null>(null);
+  const isLgViewport = useIsLgViewport();
   const [selectedWord, setSelectedWord] = useState<{
     word: string;
     display: string;
@@ -1297,6 +1299,222 @@ export function ArticleReaderPanel({
   const selectedChinese = selectedWord?.result?.chineseMeaning ?? "";
   const selectedDefinitions = selectedWord?.result?.definitions ?? [];
 
+  // v2.1 Batch 2：lg+ 横屏右栏常驻「词典与生词侧栏」，替代遮挡正文的悬浮查词层。
+  const sideInspector = isLgViewport ? (
+    <div
+      ref={popoverRef}
+      role="complementary"
+      data-testid="article-side-inspector"
+      aria-label="词典与生词侧栏"
+      className="min-w-0 rounded-2xl border border-ink-900/10 bg-paper-50/80 p-3.5 lg:sticky lg:top-2 lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto"
+    >
+      {selectedWord ? (
+        <div data-testid="article-side-word">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="font-display text-xl font-bold text-ink-900" data-testid="article-popover-word">
+                  {selectedWord.result?.word || selectedWord.word}
+                </span>
+                {selectedWord.result?.phonetic && (
+                  <span className="font-mono text-xs text-ink-500" data-testid="article-popover-phonetic">
+                    {selectedWord.result.phonetic}
+                  </span>
+                )}
+                <SpeakButton
+                  text={selectedWord.result?.word || selectedWord.word}
+                  lang="en-US"
+                  label={`朗读单词 ${selectedWord.result?.word || selectedWord.word}`}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
+                />
+                {selectedWord.highFreqCount >= 2 && (
+                  <span
+                    data-testid="article-popover-highfreq"
+                    className="rounded bg-amber-400/25 px-1.5 py-0.5 text-meta font-semibold text-amber-900"
+                  >
+                    高频生词 ×{selectedWord.highFreqCount}
+                  </span>
+                )}
+              </div>
+              {selectedWord.result?.source && (
+                <span className="mt-0.5 inline-block text-meta text-ink-400">
+                  {selectedWord.result.source === "local"
+                    ? "来自生词本"
+                    : selectedWord.result.source === "offline"
+                      ? "离线词典 · 本地秒查"
+                      : selectedWord.result.source === "cache"
+                        ? "本地词典缓存"
+                        : selectedWord.result.source === "online"
+                          ? selectedWord.result.aiEnhanced
+                            ? "在线词典 + AI 语境"
+                            : "在线词典"
+                          : "AI 语境释义"}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedWord(null)}
+              aria-label="清空查词"
+              title="清空当前查词"
+              className="rounded-lg p-1 text-ink-400 transition hover:bg-ink-900/[0.06] hover:text-ink-700"
+            >
+              <XIcon className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-2.5 min-h-[52px]">
+            {selectedWord.loading && (
+              <p className="flex items-center gap-1.5 text-xs text-ink-400">
+                <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                正在查询释义…
+              </p>
+            )}
+            {selectedWord.error && !selectedWord.loading && (
+              <p className="text-xs leading-relaxed text-vermilion-600" data-testid="article-popover-error">
+                {selectedWord.error}
+              </p>
+            )}
+            {selectedWord.result && !selectedWord.loading && (
+              <>
+                {selectedChinese && (
+                  <p className="text-sm font-semibold leading-relaxed text-ink-900" data-testid="article-popover-chinese">
+                    {selectedChinese}
+                  </p>
+                )}
+                {selectedDefinitions.length > 0 && (
+                  <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-ink-600">
+                    {selectedDefinitions.slice(0, 4).map((def, idx) => (
+                      <li key={`${def.partOfSpeech}-${idx}`} data-testid={`article-popover-def-${idx}`}>
+                        {def.partOfSpeech && (
+                          <span className="mr-1 rounded bg-ocean-500/10 px-1 py-0.5 font-mono text-meta font-semibold text-ocean-700">
+                            {def.partOfSpeech}
+                          </span>
+                        )}
+                        {def.meanings.filter(Boolean).join("; ")}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {selectedWord.result.notice && (
+                  <p className="mt-1.5 rounded-lg bg-amber-400/15 px-2 py-1 text-meta leading-relaxed text-amber-900">
+                    {selectedWord.result.notice}
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+
+          {selectedWord.sentence && (
+            <p className="mt-2 rounded-lg border border-ink-900/[0.07] bg-paper-100/60 px-2.5 py-1.5 text-meta leading-relaxed text-ink-500">
+              原句：{selectedWord.sentence}
+            </p>
+          )}
+
+          {vocabError && (
+            <p className="mt-1.5 text-meta text-vermilion-600" data-testid="article-popover-vocab-error">
+              {vocabError}
+            </p>
+          )}
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="article-add-vocab"
+              disabled={savingWord || selectedAlreadyInVocab}
+              onClick={() => void handleAddVocab()}
+              className={
+                selectedAlreadyInVocab
+                  ? "inline-flex items-center gap-1 rounded-lg border border-emerald-600/25 bg-emerald-600/10 px-2.5 py-1.5 text-meta font-semibold text-emerald-800"
+                  : "btn-primary !min-h-[34px] !px-3 !py-1.5 text-meta"
+              }
+            >
+              {selectedAlreadyInVocab ? (
+                <>
+                  <CheckIcon className="h-3.5 w-3.5" />
+                  已在生词本
+                </>
+              ) : (
+                <>
+                  <PlusIcon className="h-3.5 w-3.5" />
+                  {savingWord ? "加入中…" : "加入生词本"}
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              data-testid="article-ai-context"
+              disabled={selectedWord.aiLoading || selectedWord.loading}
+              onClick={() => void handleAiContext()}
+              className="btn-secondary !min-h-[34px] !px-3 !py-1.5 text-meta"
+            >
+              <SparkleIcon className="h-3.5 w-3.5 text-ocean-600" />
+              {selectedWord.aiLoading ? "AI 解释中…" : "AI 语境详解"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div data-testid="article-side-empty" className="space-y-3">
+          <div>
+            <p className="text-xs font-bold text-ink-800">词典与生词</p>
+            <p data-testid="article-side-hint" className="mt-1 rounded-lg border border-dashed border-ocean-500/25 bg-ocean-500/[0.04] px-2.5 py-2 text-meta leading-relaxed text-ink-500">
+              点击左侧任意英文单词即可在此秒查释义
+            </p>
+          </div>
+          <div>
+            <p className="text-meta font-semibold text-ink-500">
+              本文已收录生词（{[...highlightedWords].length}）
+            </p>
+            {highlightedWords.size > 0 ? (
+              <div className="mt-1.5 flex flex-wrap gap-1.5" data-testid="article-side-vocab-list">
+                {[...highlightedWords].slice(0, 12).map((word) => (
+                  <span
+                    key={word}
+                    className="rounded-md border border-amber-500/30 bg-amber-400/15 px-1.5 py-0.5 font-mono text-meta text-amber-900"
+                  >
+                    {word}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-1 text-meta text-ink-400">本文暂无已收录生词，点词后可一键加入单词本。</p>
+            )}
+          </div>
+          <div>
+            <p className="text-meta font-semibold text-ink-500">
+              高频生词速览（{highFreqList.length}）
+            </p>
+            {highFreqList.length > 0 ? (
+              <ul className="mt-1.5 space-y-1" data-testid="article-side-highfreq-list">
+                {highFreqList.slice(0, 8).map((item) => (
+                  <li key={item.word} className="flex items-center justify-between gap-2 text-meta text-ink-600">
+                    <span className="truncate font-mono">{item.word}</span>
+                    <span className="shrink-0 text-ink-400">×{item.count}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-1 text-meta text-ink-400">查词 ≥ 2 次的词会自动汇总到这里。</p>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid="article-side-dict-open"
+            onClick={() => {
+              setDictOpen(true);
+              setDictError(null);
+              setDictNotice(null);
+              void refreshDictStats();
+            }}
+            className="btn-secondary w-full justify-center !min-h-[34px] !px-2.5 !py-1.5 text-meta"
+          >
+            {dictStats && dictStats.count > 0 ? `离线词典 · ${dictStats.count} 词` : "离线词典 · 导入词表"}
+          </button>
+        </div>
+      )}
+    </div>
+  ) : null;
+
   return (
     <section className="card overflow-hidden" data-testid="article-reader">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-900/[0.07] px-4 py-3">
@@ -1604,7 +1822,15 @@ export function ArticleReaderPanel({
       )}
 
       {studyMode === "reading" && (
-      <div className="mx-auto max-w-3xl px-4 py-5 sm:px-6">
+      <div
+        data-testid="article-reading-layout"
+        className={
+          isLgViewport
+            ? "mx-auto grid max-w-[1360px] grid-cols-[minmax(0,1fr)_20rem] items-start gap-4 px-4 py-5 sm:px-6 xl:grid-cols-[minmax(0,1fr)_22rem]"
+            : "mx-auto max-w-3xl px-4 py-5 sm:px-6"
+        }
+      >
+        <div className="min-w-0">
         <article className="space-y-5 font-serif text-[17px] leading-[1.95] text-ink-800 sm:text-[18px]">
           {paragraphs.map((para, index) => {
             const key = translationKey(article.id, index, para.text);
@@ -1671,11 +1897,21 @@ export function ArticleReaderPanel({
             );
           })}
         </article>
+        </div>
+        {sideInspector}
       </div>
       )}
 
       {studyMode === "listening" && (
-        <div className="mx-auto max-w-3xl px-4 py-5 sm:px-6" data-testid="article-listening-panel">
+        <div
+          data-testid="article-listening-panel"
+          className={
+            isLgViewport
+              ? "mx-auto grid max-w-[1360px] grid-cols-[minmax(0,1fr)_19rem] items-start gap-4 px-4 py-5 sm:px-6"
+              : "mx-auto max-w-3xl px-4 py-5 sm:px-6"
+          }
+        >
+          <div className="min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-xs font-semibold text-ink-700">倍速</span>
@@ -1899,12 +2135,44 @@ export function ArticleReaderPanel({
               })}
             </div>
           )}
+          </div>
+          {isLgViewport && (
+            <aside
+              data-testid="article-listening-side"
+              className="sticky top-2 min-w-0 space-y-2.5 rounded-2xl border border-ink-900/10 bg-paper-50/70 p-3.5 lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto"
+            >
+              <p className="text-xs font-bold text-ink-800">精听辅助栏</p>
+              <p className="text-meta leading-relaxed text-ink-500">
+                共 {sentences.length} 句 · 默认遮盖原文；先听再写，核对时逐字标出漏写 / 多写 / 拼写错误。
+              </p>
+              <div className="space-y-1.5" data-testid="article-listening-side-sentences">
+                {sentences.map((sentence, index) => (
+                  <div
+                    key={`side-${article.id}-sentence-${index}`}
+                    className="rounded-xl border border-ink-900/10 bg-paper-50 px-2.5 py-1.5"
+                  >
+                    <p className="text-meta font-semibold text-ink-500">第 {index + 1} 句</p>
+                    <p className="mt-0.5 break-words text-meta leading-relaxed text-ink-700">
+                      {revealOriginal || dictationChecked[index] ? sentence : "•••• ••••• ••••"}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </aside>
+          )}
         </div>
       )}
 
       {studyMode === "writing" && (
-        <div className="mx-auto max-w-3xl space-y-3 px-4 py-5 sm:px-6" data-testid="article-writing-panel">
-          <div className="rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5">
+        <div
+          data-testid="article-writing-panel"
+          className={
+            isLgViewport
+              ? "mx-auto grid max-w-[1360px] grid-cols-[minmax(0,1fr)_20rem] items-start gap-4 px-4 py-5 sm:px-6 xl:grid-cols-[minmax(0,1fr)_22rem]"
+              : "mx-auto max-w-3xl space-y-3 px-4 py-5 sm:px-6"
+          }
+        >
+          <div className="min-w-0 rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5 lg:col-start-1 lg:row-start-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold text-ink-700">英文写作 / 翻译批改</p>
               <label className="flex items-center gap-1.5 text-meta text-ink-500">
@@ -1973,7 +2241,7 @@ export function ArticleReaderPanel({
           {writingError && (
             <p
               data-testid="article-writing-error"
-              className="rounded-xl border border-amber-500/35 bg-amber-400/15 px-3 py-2 text-meta text-amber-900"
+              className="rounded-xl border border-amber-500/35 bg-amber-400/15 px-3 py-2 text-meta text-amber-900 lg:col-start-2 lg:row-start-1"
             >
               {writingError}
             </p>
@@ -1982,7 +2250,7 @@ export function ArticleReaderPanel({
           {writingReply && (
             <div
               data-testid="article-writing-result"
-              className="rounded-2xl border border-ink-900/[0.08] bg-paper-50 p-3.5"
+              className="rounded-2xl border border-ink-900/[0.08] bg-paper-50 p-3.5 lg:col-start-2 lg:row-start-2"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-semibold text-ink-700">批改结果</p>
@@ -2035,7 +2303,7 @@ export function ArticleReaderPanel({
             </div>
           )}
 
-          <div className="rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5">
+          <div className="min-w-0 rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5 lg:col-start-1 lg:row-start-2">
             <p className="text-xs font-semibold text-ink-700">粘贴网页 AI 回复写回</p>
             <textarea
               data-testid="article-writing-paste"
@@ -2712,7 +2980,7 @@ export function ArticleReaderPanel({
         </div>
       )}
 
-      {selectedWord && (
+      {selectedWord && !isLgViewport && (
         <div
           ref={popoverRef}
           data-testid="article-word-popover"

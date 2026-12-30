@@ -11,6 +11,8 @@ import {
   getCurrentSemesterWeek,
   hhmmToMinutes,
   isSlotActiveInWeek,
+  layoutOverlappingSlots,
+  mergeTimetableSlots,
   minutesToHhmm,
   normalizeHhmm,
   normalizePeriods,
@@ -278,16 +280,28 @@ export function TimetableModal({
         ...s,
         courseId: courseMap.get(s.courseName) ?? courses.find((c) => c.name === s.courseName)?.id ?? null,
       }));
-      const baseSlots = replaceExisting ? [] : config.slots;
+      let nextSlots: TimetableSlot[];
+      let noticeText: string;
+      if (replaceExisting) {
+        nextSlots = linked;
+        noticeText = `已覆盖导入 ${linked.length} 条课程时段`;
+      } else {
+        const merged = mergeTimetableSlots(config.slots, linked);
+        nextSlots = merged.slots;
+        noticeText =
+          merged.skipped > 0
+            ? `已导入 ${merged.added} 条课程时段（已自动跳过 ${merged.skipped} 条重复时段）`
+            : `已导入 ${merged.added} 条课程时段`;
+      }
       await onSaveConfig({
         ...config,
         semesterStart: importSemesterStart ?? config.semesterStart,
-        slots: [...baseSlots, ...linked],
+        slots: nextSlots,
       });
       setImportPreview([]);
       setImportText("");
       setMode("grid");
-      setNotice({ ok: true, text: `已导入 ${linked.length} 条课程时段` });
+      setNotice({ ok: true, text: noticeText });
     } catch (err) {
       setNotice({ ok: false, text: `导入失败：${errorMessage(err)}` });
     } finally {
@@ -779,9 +793,17 @@ export function TimetableModal({
                               className="block h-12 w-full border-b border-ink-900/[0.06] text-left transition hover:bg-ocean-500/[0.06]"
                             />
                           ))}
-                          {daySlots.map((slot) => {
+                          {layoutOverlappingSlots(daySlots).map(({ slot, col, totalCols }) => {
                             const topPx = (slot.startPeriod - 1) * 48 + 2;
                             const heightPx = (slot.endPeriod - slot.startPeriod + 1) * 48 - 4;
+                            const widthPct = 100 / totalCols;
+                            const leftStyle =
+                              totalCols === 1
+                                ? { left: "4px", right: "4px" }
+                                : {
+                                    left: `calc(${col * widthPct}% + 2px)`,
+                                    width: `calc(${widthPct}% - 4px)`,
+                                  };
                             return (
                               <div
                                 key={slot.id}
@@ -789,10 +811,11 @@ export function TimetableModal({
                                 style={{
                                   top: `${topPx}px`,
                                   height: `${heightPx}px`,
+                                  ...leftStyle,
                                   backgroundColor: `${slot.color}1a`,
                                   borderColor: `${slot.color}55`,
                                 }}
-                                className="absolute inset-x-1 z-10 flex flex-col justify-between overflow-hidden rounded-lg border p-1.5 text-left shadow-sm"
+                                className="absolute z-10 flex flex-col justify-between overflow-hidden rounded-lg border p-1.5 text-left shadow-sm"
                               >
                                 <button
                                   type="button"

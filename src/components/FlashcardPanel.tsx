@@ -11,6 +11,7 @@ import {
 } from "../lib/api";
 import { errorMessage, formatRelativeTime } from "../lib/format";
 import { parseDocWikilink } from "../lib/harness";
+import { useIsLgViewport } from "../lib/useMediaQuery";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import {
   VOCAB_IMPORT_LIMIT,
@@ -190,7 +191,9 @@ export function FlashcardPanel({
   // v1.2 单词本：课程工作区固定为学科闪卡轨道；独立单词本由 forceVocabTrack 强制。
   // 不再读取旧 localStorage「noteforge:flashcard-track」残留值。
   const track: FlashcardTrack = forceVocabTrack ? "vocab" : "cards";
+  const isLgViewport = useIsLgViewport();
   const isVocabTrack = track === "vocab";
+  const [wordJump, setWordJump] = useState<{ cardId: string; nonce: number } | null>(null);
   const [vocabQuery, setVocabQuery] = useState("");
   const [vocabBookTag, setVocabBookTag] = useState("");
   const [vocabBookFilter, setVocabBookFilter] = useState("");
@@ -423,6 +426,8 @@ export function FlashcardPanel({
     [vocabCards, vocabGoal],
   );
 
+  const isVocabWorkbench =
+    isLgViewport && isVocabTrack && !studyMode && cards.length > 0;
   const selectedCourse = courses.find((course) => course.id === selectedCourseId) ?? null;
   const dueCount = cards.filter(isDue).length;
   // Total cards in this scope ignoring the "due only" filter (NF-060): tells a
@@ -1893,17 +1898,190 @@ export function FlashcardPanel({
 
       {/* v1.2 单词本练习台：速刷 / 例句挖空 / 拼写默写，三种模式共用同一套 FSRS 评分 */}
       {isVocabTrack && !studyMode && cards.length > 0 && (
-        <div className="mt-3">
-          <WordbookPanel
-            cards={cards}
-            busy={Boolean(reviewingId)}
-            dueOnly={dueOnly}
-            courseName={courseName}
-            showCourse={false}
-            onRate={handlePracticeRate}
-            onOpenDocPage={onOpenDocPage}
-          />
-        </div>
+        isVocabWorkbench ? (
+          <div
+            data-testid="wordbook-workbench"
+            className="mt-3 grid grid-cols-[minmax(0,1fr)_20rem] items-start gap-4 xl:grid-cols-[minmax(0,1fr)_21rem]"
+          >
+            <div data-testid="wordbook-main" className="min-w-0">
+              <WordbookPanel
+                cards={cards}
+                busy={Boolean(reviewingId)}
+                dueOnly={dueOnly}
+                courseName={courseName}
+                showCourse={false}
+                onRate={handlePracticeRate}
+                onOpenDocPage={onOpenDocPage}
+                jumpRequest={wordJump}
+              />
+            </div>
+            <aside
+              data-testid="wordbook-side"
+              aria-label="单词本进度与词单速览"
+              className="min-w-0 space-y-2.5 rounded-2xl border border-ink-900/10 bg-paper-50/70 p-3 lg:sticky lg:top-2 lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto"
+            >
+              <div
+                data-testid="wordbook-side-progress"
+                className="rounded-xl border border-ink-900/10 bg-paper-50 p-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-ink-800">今日背词进度</p>
+                  <span className="text-meta font-semibold text-ink-700">
+                    {vocabToday.reviewedToday} / {vocabToday.todayPlan} 词
+                    {vocabToday.todayPlan > 0 && vocabToday.remaining === 0 && (
+                      <span className="ml-1 text-emerald-700">已达标</span>
+                    )}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-ink-900/[0.07]">
+                  <div
+                    className="h-full rounded-full bg-emerald-600 transition-all duration-300"
+                    style={{ width: `${vocabToday.progress}%` }}
+                  />
+                </div>
+                <div className="mt-2 grid grid-cols-2 gap-1.5">
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-400/10 px-2 py-1.5">
+                    <p className="text-meta text-ink-500">待复习</p>
+                    <p className="font-display text-base font-bold text-amber-800">{vocabToday.due}</p>
+                  </div>
+                  <div className="rounded-lg border border-ocean-500/25 bg-ocean-500/[0.06] px-2 py-1.5">
+                    <p className="text-meta text-ink-500">新词</p>
+                    <p className="font-display text-base font-bold text-ocean-800">{vocabToday.newWords}</p>
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center justify-between gap-2 text-meta text-ink-500">
+                  <span>每日目标</span>
+                  <span className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      aria-label="减少每日词量目标（侧栏）"
+                      disabled={vocabGoal <= MIN_VOCAB_DAILY_GOAL}
+                      onClick={() => changeVocabGoal(-5)}
+                      className="grid h-6 w-6 place-items-center rounded-md border border-ink-900/10 bg-paper-50 text-sm font-semibold text-ink-600 transition hover:bg-ink-900/[0.04] disabled:opacity-40"
+                    >
+                      −
+                    </button>
+                    <span className="min-w-[2rem] text-center font-semibold text-ink-700">{vocabGoal}</span>
+                    <button
+                      type="button"
+                      aria-label="增加每日词量目标（侧栏）"
+                      disabled={vocabGoal >= MAX_VOCAB_DAILY_GOAL}
+                      onClick={() => changeVocabGoal(5)}
+                      className="grid h-6 w-6 place-items-center rounded-md border border-ink-900/10 bg-paper-50 text-sm font-semibold text-ink-600 transition hover:bg-ink-900/[0.04] disabled:opacity-40"
+                    >
+                      ＋
+                    </button>
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-ink-800">词单速览</p>
+                  <span className="text-meta text-ink-400">
+                    {visibleCards.length} / {cards.length} 词
+                  </span>
+                </div>
+                <div className="mt-1.5 space-y-1.5">
+                  <div className="relative">
+                    <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-400" />
+                    <input
+                      type="search"
+                      value={vocabQuery}
+                      onChange={(event) => setVocabQuery(event.target.value)}
+                      placeholder="搜索单词、释义或标签…"
+                      aria-label="搜索单词本"
+                      data-testid="vocab-search-input"
+                      className="field !py-1.5 !pl-8 !pr-7 text-xs"
+                    />
+                    {vocabQuery && (
+                      <button
+                        type="button"
+                        aria-label="清空搜索"
+                        onClick={() => setVocabQuery("")}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-ink-400 transition hover:bg-ink-900/[0.06] hover:text-ink-700"
+                      >
+                        <XIcon className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {vocabBookOptions.length > 0 && (
+                    <select
+                      data-testid="vocab-book-filter"
+                      aria-label="按词书筛选"
+                      value={vocabBookFilter}
+                      onChange={(event) => setVocabBookFilter(event.target.value)}
+                      className="field !py-1.5 text-xs"
+                    >
+                      <option value="">全部词书（{cards.length}）</option>
+                      {vocabBookOptions.map(({ tag, count }) => (
+                        <option key={tag} value={tag}>
+                          {tag}（{count}）
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {(vocabQuery.trim() || vocabBookFilter) && (
+                    <p className="text-meta text-ink-500" data-testid="vocab-search-count">
+                      {vocabBookFilter ? `${vocabBookFilter} · ` : ""}命中 {visibleCards.length} / {cards.length} 词
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div data-testid="wordbook-quick-list" className="space-y-1">
+                {visibleCards.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-ink-900/15 px-2.5 py-3 text-center text-meta text-ink-400">
+                    没有匹配「{vocabQuery.trim()}」的单词
+                  </p>
+                ) : (
+                  visibleCards.slice(0, 40).map((card) => {
+                    const entry = vocabEntryById.get(card.id) ?? null;
+                    const due = dueBadge(card);
+                    return (
+                      <button
+                        key={card.id}
+                        type="button"
+                        data-testid={`wordbook-quick-item-${card.id}`}
+                        onClick={() => setWordJump({ cardId: card.id, nonce: Date.now() })}
+                        className="block w-full rounded-lg border border-ink-900/[0.08] bg-paper-50 px-2.5 py-1.5 text-left transition hover:border-ocean-500/35 hover:bg-ocean-500/[0.05]"
+                      >
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="truncate font-mono text-xs font-bold text-ink-800">
+                            {entry?.word || card.frontMd}
+                          </span>
+                          <span className={`chip shrink-0 !px-1.5 !py-0 text-meta ${due.pill}`}>
+                            {due.label}
+                          </span>
+                        </span>
+                        <span className="mt-0.5 block truncate text-meta text-ink-500">
+                          {(entry?.meanings ?? []).join("；") || card.backMd}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+              {visibleCards.length > 40 && (
+                <p className="text-meta text-ink-400">
+                  还有 {visibleCards.length - 40} 词，输入关键词继续筛选。
+                </p>
+              )}
+            </aside>
+          </div>
+        ) : (
+          <div className="mt-3">
+            <WordbookPanel
+              cards={cards}
+              busy={Boolean(reviewingId)}
+              dueOnly={dueOnly}
+              courseName={courseName}
+              showCourse={false}
+              onRate={handlePracticeRate}
+              onOpenDocPage={onOpenDocPage}
+            />
+          </div>
+        )
       )}
 
       <div className="mt-4">
@@ -2214,8 +2392,14 @@ export function FlashcardPanel({
               )}
             </div>
           </div>
-        ) : (
-          <div className="space-y-2.5">
+        ) : isVocabWorkbench ? null : (
+          <div
+            className={
+              isVocabTrack
+                ? "space-y-2.5"
+                : "grid grid-cols-1 items-start gap-2.5 lg:grid-cols-2"
+            }
+          >
             {isVocabTrack && cards.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative min-w-0 flex-1">

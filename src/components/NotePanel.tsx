@@ -1,10 +1,12 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
+import { useIsCoarsePointer, useIsLgViewport } from "../lib/useMediaQuery";
 import { api } from "../lib/api";
 import type {
   Course,
@@ -86,6 +88,8 @@ interface NotePanelProps {
   onStartFeynman?: (seed: FeynmanSeed) => void;
   /** Opens the reader at a document page (used by [[doc:<id>#<page>]] source links). */
   onOpenDocPage?: (docId: string, page?: number) => void;
+  /** 窄分屏右侧栏：强制单列卡片流，不启用 lg 横屏双栏 Master-Detail。 */
+  splitMode?: boolean;
   onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
@@ -131,9 +135,14 @@ export function NotePanel({
   documents = [],
   onStartFeynman,
   onOpenDocPage,
+  splitMode = false,
   onToast,
 }: NotePanelProps) {
+  const isLgViewport = useIsLgViewport();
+  const isCoarsePointer = useIsCoarsePointer();
   const [noteView, setNoteView] = useState<"list" | "map">("list");
+  const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
+  const prevNoteIdsRef = useRef<Set<string> | null>(null);
   const [mapExcerpts, setMapExcerpts] = useState<ExcerptItem[]>([]);
   const [mapExcerptsLoading, setMapExcerptsLoading] = useState(false);
   const [mapExcerptsError, setMapExcerptsError] = useState<string | null>(null);
@@ -260,6 +269,22 @@ export function NotePanel({
     });
   }, [notes, typeFilter, tagFilter, unmasteredOnly, flashcards]);
 
+  // v2.1 Batch 2：lg+ 且非分屏 / 非搜索态 / 非知识地图时，启用左目录右详情的 Master-Detail。
+  const isMasterDetail =
+    isLgViewport && isCoarsePointer && !splitMode && noteView === "list" && !searchActive && notes.length > 0;
+  const selectedNote = useMemo(() => {
+    if (filteredNotes.length === 0) return null;
+    return filteredNotes.find((note) => note.id === selectedNoteId) ?? filteredNotes[0];
+  }, [filteredNotes, selectedNoteId]);
+
+  useEffect(() => {
+    if (!isMasterDetail) return;
+    if (filteredNotes.length === 0) return;
+    if (!selectedNoteId || !filteredNotes.some((note) => note.id === selectedNoteId)) {
+      setSelectedNoteId(filteredNotes[0].id);
+    }
+  }, [isMasterDetail, filteredNotes, selectedNoteId]);
+
   // 错题重刷 / 导出错题卷的范围：跟随当前错题筛选（错因、只看未掌握），未掌握优先。
   const mistakeNotesForPractice = useMemo(() => {
     const base = typeFilter === "mistake" ? filteredNotes : notes;
@@ -315,6 +340,7 @@ export function NotePanel({
     if (match) {
       setTypeFilter("all");
       setTagFilter(null);
+      setSelectedNoteId(match.id);
       setHighlightedNoteId(match.id);
       window.setTimeout(() => {
         document.getElementById(`note-card-${match.id}`)?.scrollIntoView({
@@ -378,6 +404,7 @@ export function NotePanel({
     setUnmasteredOnly(false);
     onSearchQueryChange("");
     setEditingId(null);
+    setSelectedNoteId(noteId);
     setFormOpen(false);
     setExpandedNoteIds((prev) => {
       const next = new Set(prev);
@@ -502,6 +529,20 @@ export function NotePanel({
     if (note) void handleDelete(note);
   });
 
+  // 新建 / 费曼复盘回流的新笔记：lg+ Master-Detail 自动选中它，右侧立即展示全文。
+  useEffect(() => {
+    const ids = new Set(notes.map((note) => note.id));
+    const prev = prevNoteIdsRef.current;
+    prevNoteIdsRef.current = ids;
+    if (!isLgViewport || !prev) return;
+    const added = notes.find((note) => !prev.has(note.id));
+    if (added) {
+      setSelectedNoteId(added.id);
+      setEditingId(null);
+      setConfirmingId(null);
+    }
+  }, [notes, isLgViewport, setConfirmingId]);
+
   const handleUpdate = async (input: UpdateNoteInput): Promise<boolean> => {
     try {
       const ok = await onUpdateNote(input);
@@ -515,6 +556,239 @@ export function NotePanel({
   };
 
   const historyNote = historyNoteId ? notes.find((n) => n.id === historyNoteId) ?? null : null;
+  const showCreateForm = formOpen && courses.length > 0;
+
+  const renderMasterDetail = (note: Note) => {
+    const typeMeta = NOTE_TYPE_META[note.noteType] ?? NOTE_TYPE_META.note;
+    const isMistake = note.noteType === "mistake";
+    const mistakeTags = isMistake ? splitMistakeTags(note.tags) : { reasons: [], other: note.tags };
+    const mastery = isMistake ? mistakeMastery(note.id, flashcards) : null;
+    const confirming = confirmingId === note.id;
+    const deleting = deletingId === note.id;
+    const backlinks = backlinksByNoteId.get(note.id) ?? [];
+    const highlighted = highlightedNoteId === note.id;
+    return (
+      <article
+        id={`note-card-${note.id}`}
+        data-testid="note-detail-pane"
+        data-note-id={note.id}
+        data-highlighted={highlighted ? "true" : "false"}
+        data-expanded={expandedNoteIds.has(note.id) ? "true" : "false"}
+        className={`min-w-0 rounded-2xl border p-4 transition duration-200 ${
+          highlighted
+            ? "border-ocean-500 bg-ocean-500/[0.06] ring-2 ring-ocean-500/30"
+            : "border-ink-900/10 bg-paper-50/70"
+        }`}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={`chip ${typeMeta.pill}`}>{typeMeta.label}</span>
+              {isMistake && mastery && (
+                <span
+                  data-testid="mistake-mastery"
+                  data-state={mastery.state}
+                  className={`chip ${
+                    mastery.state === "mastered"
+                      ? "border-emerald-600/25 bg-emerald-500/10 text-emerald-700"
+                      : mastery.state === "learning"
+                        ? "border-amber-500/30 bg-amber-400/15 text-amber-700"
+                        : "border-vermilion-500/30 bg-vermilion-500/10 text-vermilion-600"
+                  }`}
+                >
+                  {mastery.state === "mastered"
+                    ? `已掌握 · ${mastery.cardCount} 张闪卡`
+                    : mastery.state === "learning"
+                      ? `未掌握 · 复习中 ${mastery.cardCount} 张`
+                      : "未掌握 · 尚无闪卡"}
+                </span>
+              )}
+              {mistakeTags.reasons.map((reason) => (
+                <span
+                  key={reason}
+                  className="chip border-vermilion-500/25 bg-vermilion-500/[0.07] text-vermilion-600"
+                >
+                  错因：{reason}
+                </span>
+              ))}
+              {!selectedCourseId && (
+                <span className="chip border-ink-900/10 bg-paper-50/70 text-ink-500">
+                  {courseName(note.courseId)}
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1 text-meta text-ink-400">
+                <ClockIcon className="h-3 w-3" />
+                {formatRelativeTime(note.updatedAt)}
+              </span>
+            </div>
+            <h3 className="mt-2 font-display text-card-title font-bold leading-snug text-ink-900">
+              {note.title}
+            </h3>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <SpeakButton text={`${note.title}。\n${note.contentMd}`} label={`朗读笔记「${note.title}」`} />
+            {onCreateFlashcard && (
+              <button
+                type="button"
+                data-testid={`note-to-flashcard-${note.id}`}
+                aria-label={`把笔记「${note.title}」生成闪卡`}
+                title="生成闪卡"
+                disabled={deleting}
+                onClick={() => {
+                  setFlashcardSourceNote(note);
+                  setEditingId(null);
+                  setConfirmingId(null);
+                }}
+                className="icon-btn hover:!text-amber-600"
+              >
+                <SparkleIcon className="h-4 w-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label={`版本历史 ${note.title}`}
+              title="查看版本历史"
+              disabled={deleting}
+              onClick={() => {
+                setHistoryNoteId(note.id);
+                setEditingId(null);
+                setConfirmingId(null);
+              }}
+              className="icon-btn hover:!text-ocean-600"
+            >
+              <ClockIcon className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              aria-label={`编辑笔记 ${note.title}`}
+              aria-expanded={editingId === note.id}
+              disabled={deleting}
+              onClick={() => {
+                setEditInitialView("split");
+                setEditingId(editingId === note.id ? null : note.id);
+                setConfirmingId(null);
+              }}
+              className={`icon-btn ${editingId === note.id ? "bg-ocean-500/10 !text-ocean-600" : "hover:!text-ocean-600"}`}
+            >
+              <PenLineIcon className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              aria-label={`删除笔记 ${note.title}`}
+              aria-expanded={confirming}
+              title={confirming ? "2 秒内再点一次直接删除" : "删除笔记"}
+              disabled={deleting}
+              onClick={() => {
+                setEditingId(null);
+                requestDelete(note.id);
+              }}
+              className={`icon-btn ${confirming ? "bg-vermilion-500/10 !text-vermilion-600" : "hover:!text-vermilion-600"}`}
+            >
+              <TrashIcon className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {editingId === note.id ? (
+          <NoteEditForm
+            key={note.id}
+            note={note}
+            initialView={editInitialView}
+            onCancel={() => setEditingId(null)}
+            onSave={handleUpdate}
+          />
+        ) : (
+          <>
+            {note.contentMd.trim() ? (
+              <NoteMarkdownPreview
+                markdown={note.contentMd}
+                onWikilinkClick={jumpToWikilink}
+                reciteMode={reciteMode}
+                expanded={expandedNoteIds.has(note.id)}
+                onToggleChecklist={(lineIndex) => {
+                  const next = toggleChecklistLine(note.contentMd, lineIndex);
+                  if (next !== note.contentMd) {
+                    void onUpdateNote({ id: note.id, contentMd: next });
+                  }
+                }}
+                onToggle={() =>
+                  setExpandedNoteIds((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(note.id)) next.delete(note.id);
+                    else next.add(note.id);
+                    return next;
+                  })
+                }
+              />
+            ) : (
+              <p className="mt-2 text-sm italic text-ink-300">（暂无正文）</p>
+            )}
+
+            {backlinks.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-meta text-ink-400">
+                <span>被 {backlinks.length} 篇引用：</span>
+                {backlinks.map((refNote) => (
+                  <button
+                    key={refNote.id}
+                    type="button"
+                    onClick={() => jumpToWikilink(refNote.title)}
+                    className="rounded-md border border-ocean-500/20 bg-ocean-500/[0.06] px-1.5 py-0.5 text-meta font-medium text-ocean-700 hover:bg-ocean-500/15"
+                  >
+                    {refNote.title}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                {mistakeTags.other.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => setTagFilter(tagFilter === tag ? null : tag)}
+                    className="rounded-md bg-ink-900/[0.045] px-2 py-0.5 text-meta font-medium text-ink-500 transition hover:bg-ink-900/10 hover:text-ink-800"
+                  >
+                    #{tag}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
+
+        {confirming && (
+          <div className="mt-3 flex animate-fade-up flex-wrap items-center justify-between gap-2 rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-xs">
+            <span className="leading-relaxed text-ink-600">
+              确认删除「{note.title}」？删除后可通过提示栏撤销恢复。
+              <span className="block text-meta text-ink-400">
+                提示：2 秒内再点一次右上角删除按钮可直接删除。
+              </span>
+            </span>
+            <span className="ml-auto flex shrink-0 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmingId(null)}
+                disabled={deleting}
+                className="min-h-[36px] rounded-lg px-3 py-1.5 font-semibold text-ink-500 transition hover:bg-paper-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDelete(note)}
+                disabled={deleting}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-vermilion-500 px-3 py-1.5 font-semibold text-white transition hover:bg-vermilion-600 disabled:opacity-60"
+              >
+                {deleting && <LoaderIcon className="h-3.5 w-3.5 animate-spin" />}
+                {deleting ? "删除中…" : "确认删除"}
+              </button>
+            </span>
+          </div>
+        )}
+      </article>
+    );
+  };
 
   return (
     <>
@@ -673,11 +947,21 @@ export function NotePanel({
         />
       ) : (
         <>
-      {formOpen && courses.length > 0 && (
+      <div
+        data-testid={isMasterDetail ? "note-master-detail" : undefined}
+        className={
+          isMasterDetail
+            ? "mt-4 grid grid-cols-[17.5rem_minmax(0,1fr)] items-start gap-4 xl:grid-cols-[19rem_minmax(0,1fr)]"
+            : ""
+        }
+      >
+      {showCreateForm && (
         <form
           id="create-note-form"
           onSubmit={handleSubmit}
-          className="mt-4 animate-fade-up rounded-2xl border border-ink-900/10 bg-paper-50/65 p-3.5 sm:p-4"
+          className={`${
+            isMasterDetail ? "col-start-2 row-start-1 min-w-0" : "mt-4"
+          } animate-fade-up rounded-2xl border border-ink-900/10 bg-paper-50/65 p-3.5 sm:p-4`}
         >
           {!selectedCourseId && (
             <p className="mb-3 rounded-xl border border-amber-500/30 bg-amber-400/10 px-3 py-2 text-meta font-medium text-amber-800">
@@ -828,7 +1112,15 @@ export function NotePanel({
         </form>
       )}
 
-      <div className="relative mt-4">
+      <div
+        data-testid={isMasterDetail ? "note-master-list-column" : undefined}
+        className={
+          isMasterDetail
+            ? "col-start-1 row-start-1 min-w-0 space-y-3 lg:sticky lg:top-2 lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto lg:pr-1"
+            : ""
+        }
+      >
+      <div className={isMasterDetail ? "relative" : "relative mt-4"}>
         <SearchIcon className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
         <input
           id="note-search-input"
@@ -934,8 +1226,98 @@ export function NotePanel({
         </p>
       )}
 
-      <div className="mt-4">
-        {searchActive ? (
+      <div className={isMasterDetail ? "" : "mt-4"}>
+        {isMasterDetail ? (
+          filteredNotes.length === 0 ? (
+            <div
+              data-testid="note-master-empty"
+              className="rounded-2xl border border-dashed border-ink-900/[0.16] bg-paper-50/40 px-3 py-5 text-center"
+            >
+              <p className="text-xs font-semibold text-ink-800">当前筛选条件下没有笔记</p>
+              <p className="mt-1 text-meta leading-relaxed text-ink-400">可清除类型或标签筛选查看全部笔记。</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setTypeFilter("all");
+                  setTagFilter(null);
+                }}
+                className="btn-secondary mx-auto mt-2.5 !px-3 !py-1.5 text-xs"
+              >
+                清除筛选
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1.5" data-testid="note-master-list">
+              {filteredNotes.map((note) => {
+                const typeMeta = NOTE_TYPE_META[note.noteType] ?? NOTE_TYPE_META.note;
+                const isMistake = note.noteType === "mistake";
+                const mastery = isMistake ? mistakeMastery(note.id, flashcards) : null;
+                const active = selectedNote?.id === note.id;
+                const summary = note.contentMd.replace(/\s+/g, " ").trim().slice(0, 72);
+                return (
+                  <button
+                    key={note.id}
+                    type="button"
+                    data-testid={`note-list-item-${note.id}`}
+                    data-note-id={note.id}
+                    data-active={active ? "true" : "false"}
+                    onClick={() => {
+                      setSelectedNoteId(note.id);
+                      setEditingId(null);
+                      setConfirmingId(null);
+                      setFormOpen(false);
+                    }}
+                    className={`block w-full rounded-xl border px-2.5 py-2 text-left transition ${
+                      active
+                        ? "border-ocean-500 bg-ocean-500/[0.08] ring-1 ring-ocean-500/30"
+                        : "border-ink-900/10 bg-paper-50/70 hover:border-ink-900/20 hover:bg-paper-50"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <span className={`chip ${typeMeta.pill}`}>{typeMeta.label}</span>
+                      {isMistake && mastery && (
+                        <span
+                          data-testid="note-list-mistake-state"
+                          data-state={mastery.state}
+                          className={`chip ${
+                            mastery.state === "mastered"
+                              ? "border-emerald-600/25 bg-emerald-500/10 text-emerald-700"
+                              : mastery.state === "learning"
+                                ? "border-amber-500/30 bg-amber-400/15 text-amber-700"
+                                : "border-vermilion-500/30 bg-vermilion-500/10 text-vermilion-600"
+                          }`}
+                        >
+                          {mastery.state === "mastered" ? "已掌握" : mastery.state === "learning" ? "复习中" : "未掌握"}
+                        </span>
+                      )}
+                      <span className="ml-auto shrink-0 text-meta text-ink-400">
+                        {formatRelativeTime(note.updatedAt)}
+                      </span>
+                    </span>
+                    <span className={`mt-1 block truncate text-xs font-bold ${active ? "text-ocean-800" : "text-ink-900"}`}>
+                      {note.title}
+                    </span>
+                    <span className="mt-0.5 block line-clamp-1 text-meta text-ink-500">
+                      {summary || "（暂无正文）"}
+                    </span>
+                    {note.tags.length > 0 && (
+                      <span className="mt-1 flex flex-wrap gap-1">
+                        {note.tags.slice(0, 3).map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded bg-ink-900/[0.045] px-1.5 py-0.5 text-meta font-medium text-ink-500"
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )
+        ) : searchActive ? (
           searchLoading && searchHits.length === 0 ? (
             <div className="space-y-2.5">
               <CardSkeleton />
@@ -1383,6 +1765,22 @@ export function NotePanel({
             })}
           </div>
         )}
+      </div>
+      </div>
+      {isMasterDetail && !showCreateForm && (
+        selectedNote ? (
+          <div data-testid="note-detail-column" className="col-start-2 row-start-1 min-w-0">
+            {renderMasterDetail(selectedNote)}
+          </div>
+        ) : (
+          <div
+            data-testid="note-detail-column"
+            className="col-start-2 row-start-1 min-w-0 rounded-2xl border border-dashed border-ink-900/[0.16] bg-paper-50/40 px-4 py-10 text-center text-xs text-ink-400"
+          >
+            选择左侧任意一篇笔记查看全文
+          </div>
+        )
+      )}
       </div>
         </>
       )}
