@@ -11,7 +11,13 @@ import {
   type McpHttpStatus,
   type McpSelfTestReport,
 } from "../lib/api";
-import { buildMcpHttpBlocks } from "../lib/harness";
+import {
+  MAX_HARNESS_TASK_RETRIES,
+  buildMcpHttpBlocks,
+  describeLease,
+  failureCategoryAdvice,
+  failureCategoryLabel,
+} from "../lib/harness";
 import { errorDetail } from "../lib/format";
 import { isVocabCard } from "../lib/vocab";
 import { useDeveloperMode } from "../lib/useDeveloperMode";
@@ -156,6 +162,15 @@ export function HarnessPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // v2.5.0：运行中任务的租约倒计时（每秒刷新一次；无运行中任务时不建定时器）
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const hasRunningLease = tasks.some((task) => task.status === "running");
+  useEffect(() => {
+    if (!hasRunningLease) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningLease]);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [cardFilter, setCardFilter] = useState<"all" | "vocab">("all");
@@ -371,6 +386,21 @@ export function HarnessPanel({
     }
   };
 
+  const handleRetry = async (task: HarnessTaskSummary) => {
+    if (busyId) return;
+    setBusyId(task.id);
+    try {
+      await api.retryHarnessTask(task.id);
+      onToast("success", developer ? `已重新入队：${task.title}` : `已重新发给电脑整理「${task.title}」`);
+      await onRefresh();
+      onChanged();
+    } catch (error) {
+      onToast("error", `重试失败：${errorDetail(error)}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleDelete = async (task: HarnessTaskSummary) => {
     if (busyId) return;
     if (confirmDeleteId !== task.id) {
@@ -549,12 +579,65 @@ export function HarnessPanel({
                     </div>
                   )}
                   {task.status === "failed" && task.error && (
-                    <p className="mt-1.5 rounded-lg border border-vermilion-500/20 bg-vermilion-500/10 px-2 py-1 text-meta text-vermilion-700">
-                      {task.error}
+                    <div
+                      className="mt-1.5 rounded-lg border border-vermilion-500/20 bg-vermilion-500/10 px-2 py-1 text-meta text-vermilion-700"
+                      data-testid="harness-task-failure"
+                      data-category={task.failureCategory ?? "other"}
+                    >
+                      <p className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          data-testid="harness-task-failure-category"
+                          className="inline-flex items-center rounded-full border border-vermilion-500/30 bg-paper-50 px-1.5 py-0.5 text-[11px] font-semibold"
+                        >
+                          {failureCategoryLabel(task.failureCategory, developer)}
+                        </span>
+                        <span data-testid="harness-task-error">{task.error}</span>
+                      </p>
+                      <p className="mt-1 text-vermilion-600" data-testid="harness-task-failure-advice">
+                        {failureCategoryAdvice(task.failureCategory, developer)}
+                      </p>
+                    </div>
+                  )}
+                  {task.status === "running" &&
+                    (() => {
+                      const lease = describeLease(task.leaseExpiresAt, nowTick, developer);
+                      if (!lease.text) return null;
+                      return (
+                        <p
+                          data-testid="harness-task-lease"
+                          data-expired={lease.expired ? "true" : "false"}
+                          className={`mt-1 text-meta ${lease.expired ? "font-semibold text-amber-700" : "text-ink-500"}`}
+                        >
+                          {lease.text}
+                        </p>
+                      );
+                    })()}
+                  {(task.retryCount ?? 0) > 0 && (
+                    <p className="mt-1 text-meta text-ink-400" data-testid="harness-task-retry-count">
+                      已重试 {task.retryCount} / {MAX_HARNESS_TASK_RETRIES} 次
                     </p>
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
+                  {(task.status === "failed" || task.status === "canceled") && (
+                    <button
+                      type="button"
+                      data-testid="harness-task-retry"
+                      disabled={
+                        busyId === task.id ||
+                        (task.retryCount ?? 0) >= MAX_HARNESS_TASK_RETRIES
+                      }
+                      onClick={() => void handleRetry(task)}
+                      title={
+                        (task.retryCount ?? 0) >= MAX_HARNESS_TASK_RETRIES
+                          ? `已重试 ${MAX_HARNESS_TASK_RETRIES} 次，请重新发送`
+                          : "重新发给电脑整理"
+                      }
+                      className="rounded-lg border border-ocean-500/30 bg-ocean-500/[0.06] px-2 py-1 text-meta font-semibold text-ocean-700 hover:bg-ocean-500/[0.12] disabled:opacity-40"
+                    >
+                      重试
+                    </button>
+                  )}
                   {open && (
                     <button
                       type="button"

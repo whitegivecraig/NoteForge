@@ -265,6 +265,7 @@ pub fn run() {
             commands::harness::list_harness_tasks,
             commands::harness::get_harness_task,
             commands::harness::complete_harness_task,
+        commands::harness::retry_harness_task,
             commands::harness::fail_harness_task,
             commands::harness::cancel_harness_task,
             commands::harness::update_harness_task_question,

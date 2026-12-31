@@ -86,6 +86,120 @@ export function describeHarnessCompletion(
   return `已整理好「${task.title}」`;
 }
 
+export const MAX_HARNESS_TASK_RETRIES = 3;
+
+export type HarnessFailureCategory = "offline" | "computer_off" | "quota" | "parse" | "other";
+
+/** Normalizes an unknown category from the backend into a known bucket. */
+export function normalizeFailureCategory(category?: string | null): HarnessFailureCategory {
+  switch ((category ?? "").trim()) {
+    case "offline":
+    case "computer_off":
+    case "quota":
+    case "parse":
+      return category as HarnessFailureCategory;
+    default:
+      return "other";
+  }
+}
+
+/** Short plain-language label for a structured failure category. */
+export function failureCategoryLabel(category?: string | null, developer = false): string {
+  const key = normalizeFailureCategory(category);
+  if (developer) {
+    if (key === "other") return "other";
+    return key;
+  }
+  switch (key) {
+    case "computer_off":
+      return "电脑没开";
+    case "offline":
+      return "网络不通";
+    case "quota":
+      return "额度不足";
+    case "parse":
+      return "题目没看清";
+    default:
+      return "没整理成功";
+  }
+}
+
+/** One-sentence next step shown under a failed task. */
+export function failureCategoryAdvice(category?: string | null, developer = false): string {
+  const key = normalizeFailureCategory(category);
+  if (developer) {
+    switch (key) {
+      case "computer_off":
+        return "目标电脑未开机或整理工具未运行；启动后点「重试」。";
+      case "offline":
+        return "网络/服务连接异常；检查网络或代理后重试。";
+      case "quota":
+        return "模型额度或限流问题；稍后重试或切换整理工具。";
+      case "parse":
+        return "图片/题干解析失败；检查截图或补充文字后重试。";
+      default:
+        return "未归类错误；查看 error 字段后重试或重新发送。";
+    }
+  }
+  switch (key) {
+    case "computer_off":
+      return "电脑可能没开机或整理工具没在运行，开好后再点重试。";
+    case "offline":
+      return "网络好像断了，检查网络后再点重试。";
+    case "quota":
+      return "AI 额度不够或太忙，稍等一会儿再试，或换一种整理方式。";
+    case "parse":
+      return "题目没看清，可以重拍一张更清楚的，或补几句文字再重试。";
+    default:
+      return "可以先点重试；还不行就重新发送一次。";
+  }
+}
+
+/** Remaining seconds for a running task lease (negative = expired), or null when absent/invalid. */
+export function leaseRemainingSeconds(
+  leaseExpiresAt?: string | null,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!leaseExpiresAt) return null;
+  const parsed = Date.parse(leaseExpiresAt);
+  if (Number.isNaN(parsed)) return null;
+  return Math.floor((parsed - nowMs) / 1000);
+}
+
+/** mm:ss countdown text for a non-negative duration. */
+export function formatLeaseCountdown(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/** Plain-language lease status for a running task (countdown or overdue hint). */
+export function describeLease(
+  leaseExpiresAt?: string | null,
+  nowMs: number = Date.now(),
+  developer = false,
+): { expired: boolean; remainingSeconds: number | null; text: string } {
+  const remaining = leaseRemainingSeconds(leaseExpiresAt, nowMs);
+  if (remaining == null) {
+    return { expired: false, remainingSeconds: null, text: "" };
+  }
+  if (remaining <= 0) {
+    return {
+      expired: true,
+      remainingSeconds: remaining,
+      text: developer ? "lease expired（可被重新领取）" : "处理超时了，会被重新领取",
+    };
+  }
+  return {
+    expired: false,
+    remainingSeconds: remaining,
+    text: developer
+      ? `lease 剩余 ${formatLeaseCountdown(remaining)}`
+      : `正在整理，约 ${formatLeaseCountdown(remaining)} 后超时`,
+  };
+}
+
 export interface McpHttpEndpointInfo {
   running: boolean;
   url: string;

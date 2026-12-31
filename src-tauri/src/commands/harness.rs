@@ -71,6 +71,13 @@ pub fn cancel_harness_task(state: State<'_, AppState>, id: String) -> AppResult<
 }
 
 #[tauri::command]
+pub fn retry_harness_task(state: State<'_, AppState>, id: String) -> AppResult<HarnessTask> {
+    state
+        .db
+        .with_conn(|conn| harness::retry_task(conn, &id))
+}
+
+#[tauri::command]
 pub fn update_harness_task_question(
     state: State<'_, AppState>,
     id: String,

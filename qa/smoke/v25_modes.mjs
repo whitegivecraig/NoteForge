@@ -295,4 +295,65 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
     restoredTopbar.aria === "待整理",
     JSON.stringify({ restoredTopbar }),
   );
+
+  // ---------------------------------------------------------------------
+  // D v2.5.0 Batch 4：任务可靠性（结构化失败原因 / 重试上限 / 租约倒计时）
+  // ---------------------------------------------------------------------
+  await evaluate(`(() => {
+    const now = Date.now();
+    const lease = new Date(now + 125000).toISOString();
+    const created = new Date(now - 60000).toISOString();
+    window.__qaState.harnessTasks.unshift(
+      { id: "ht-running", courseId: "c1", title: "正在整理的长题", questionMd: "求特征值", sourceDocId: null, sourcePage: null, capturePath: null, status: "running", flashcardCount: 0, error: null, failureCategory: null, retryCount: 0, noteId: null, result: null, claimedBy: "claude_code", leaseExpiresAt: lease, createdAt: created, updatedAt: created, completedAt: null },
+      { id: "ht-failed", courseId: "c1", title: "电脑没开时发的题", questionMd: "求导数", sourceDocId: null, sourcePage: null, capturePath: null, status: "failed", flashcardCount: 0, error: "电脑未开机，连接失败", failureCategory: "computer_off", retryCount: 0, noteId: null, result: null, createdAt: created, updatedAt: created, completedAt: null },
+    );
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="harness-open-btn"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="harness-panel"]') && document.querySelector('[data-testid="harness-task-failure"]')`, "v2.5 reliability rows rendered");
+  await sleep(250);
+  const reliabilityBefore = await evaluate(`(() => {
+    const rows = [...document.querySelectorAll('[data-testid="harness-task-row"]')];
+    const failedRow = rows.find((r) => r.getAttribute("data-status") === "failed");
+    const runningRow = rows.find((r) => r.getAttribute("data-status") === "running");
+    const btn = failedRow?.querySelector('[data-testid="harness-task-retry"]');
+    return {
+      category: failedRow?.querySelector('[data-testid="harness-task-failure-category"]')?.textContent?.trim() || "",
+      advice: failedRow?.querySelector('[data-testid="harness-task-failure-advice"]')?.textContent?.trim() || "",
+      error: failedRow?.querySelector('[data-testid="harness-task-error"]')?.textContent?.trim() || "",
+      retryLabel: btn?.textContent?.trim() || "",
+      retryDisabled: Boolean(btn?.disabled),
+      lease: runningRow?.querySelector('[data-testid="harness-task-lease"]')?.textContent?.trim() || "",
+      leaseExpired: runningRow?.querySelector('[data-testid="harness-task-lease"]')?.getAttribute("data-expired") || "",
+      panelText: (document.querySelector('[data-testid="harness-panel"]')?.innerText || "").replace(/\\s+/g, " "),
+    };
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="harness-task-retry"]')?.click()`);
+  await waitFor(`Boolean([...document.querySelectorAll('[data-testid="harness-task-row"]')].find((r) => (r.innerText || "").includes("电脑没开时发的题") && r.getAttribute("data-status") === "pending"))`, "v2.5 retried task back to pending");
+  const reliabilityAfter = await evaluate(`(() => {
+    const row = [...document.querySelectorAll('[data-testid="harness-task-row"]')].find((r) => (r.innerText || "").includes("电脑没开时发的题"));
+    return {
+      status: row?.getAttribute("data-status") || "",
+      retryCountText: row?.querySelector('[data-testid="harness-task-retry-count"]')?.textContent?.trim() || "",
+      calledRetry: (window.__qaCalls || []).includes("retry_harness_task"),
+      hasFailureBlock: Boolean(row?.querySelector('[data-testid="harness-task-failure"]')),
+    };
+  })()`);
+  check(
+    "v2.5.0 D 任务可靠性：失败任务显示白话类别「电脑没开」与下一步建议，运行中任务显示租约倒计时；点「重试」后回到待整理并计数 1/3",
+    reliabilityBefore.category === "电脑没开"
+      && reliabilityBefore.advice.includes("开机")
+      && reliabilityBefore.error.includes("电脑未开机")
+      && reliabilityBefore.retryLabel === "重试"
+      && !reliabilityBefore.retryDisabled
+      && /正在整理/.test(reliabilityBefore.lease)
+      && reliabilityBefore.leaseExpired === "false"
+      && !/Harness|MCP|lease/.test(reliabilityBefore.panelText)
+      && reliabilityAfter.status === "pending"
+      && reliabilityAfter.retryCountText === "已重试 1 / 3 次"
+      && reliabilityAfter.calledRetry
+      && !reliabilityAfter.hasFailureBlock,
+    JSON.stringify({ reliabilityBefore, reliabilityAfter }),
+  );
+  await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
+  await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel closed after reliability");
 }

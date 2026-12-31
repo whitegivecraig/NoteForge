@@ -1134,6 +1134,12 @@ pub struct HarnessTaskSummary {
     pub claimed_by: Option<String>,
     #[serde(default)]
     pub target_worker: Option<String>,
+    #[serde(default)]
+    pub retry_count: i64,
+    #[serde(default)]
+    pub failure_category: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
@@ -1162,6 +1168,10 @@ pub struct HarnessTask {
     pub lease_expires_at: Option<String>,
     #[serde(default)]
     pub target_worker: Option<String>,
+    #[serde(default)]
+    pub retry_count: i64,
+    #[serde(default)]
+    pub failure_category: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,

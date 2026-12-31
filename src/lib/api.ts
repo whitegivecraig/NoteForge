@@ -1229,6 +1229,8 @@ export const api = {
   failHarnessTask: (id: string, reason: string) =>
     invoke<HarnessTask>("fail_harness_task", { id, reason }),
   cancelHarnessTask: (id: string) => invoke<HarnessTask>("cancel_harness_task", { id }),
+  /** v2.5.0：把失败/已取消的任务重新放回队列（最多重试 3 次）。 */
+  retryHarnessTask: (id: string) => invoke<HarnessTask>("retry_harness_task", { id }),
   /** v2.5.0 拍题：OCR 在提交之后才完成时，回填待整理任务的题面文字（仅 pending 状态生效）。 */
   updateHarnessTaskQuestion: (id: string, questionMd: string) =>
     invoke<HarnessTask>("update_harness_task_question", { id, questionMd }),
@@ -1285,6 +1287,10 @@ export interface HarnessTaskSummary {
   result: HarnessTaskResult | null;
   claimedBy?: string | null;
   targetWorker?: string | null;
+  /** v2.5.0：手动重试次数（上限 3）与结构化失败类别。 */
+  retryCount?: number;
+  failureCategory?: string | null;
+  leaseExpiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -1307,6 +1313,9 @@ export interface HarnessTask {
   result: HarnessTaskResult | null;
   claimedBy?: string | null;
   leaseExpiresAt?: string | null;
+  targetWorker?: string | null;
+  retryCount?: number;
+  failureCategory?: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;

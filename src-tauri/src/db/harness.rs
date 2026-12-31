@@ -19,9 +19,47 @@ const TASK_SELECT: &str = "
     SELECT t.id, t.course_id, t.title, t.question_md, t.source_doc_id, t.source_page,
            t.capture_path, t.status, t.payload_json, t.result_json, t.error, t.note_id,
            t.claimed_by, t.target_worker,
-           t.created_at, t.updated_at, t.completed_at
+           t.created_at, t.updated_at, t.completed_at,
+           t.retry_count, t.failure_category, t.lease_expires_at
       FROM harness_tasks t
 ";
+
+/// Maximum number of manual retries allowed for a failed/canceled task.
+pub const MAX_TASK_RETRIES: i64 = 3;
+
+/// Structured failure categories used by the queue UI (plain-language labels)
+/// and by retry decisions. Order matters: more specific causes win over generic
+/// keywords (e.g. "电脑未开机" is not just "network offline").
+pub fn classify_failure_reason(reason: &str) -> &'static str {
+    let lower = reason.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if has(&[
+        "电脑未开", "电脑没开", "电脑未启动", "电脑没启动", "电脑关机", "电脑睡眠", "电脑休眠",
+        "未连接电脑", "电脑不在线", "电脑离线", "computer off", "computer_off", "pc offline",
+        "pc not running", "device offline", "device not connected",
+    ]) {
+        return "computer_off";
+    }
+    if has(&[
+        "额度不足", "余额不足", "配额", "限流", "超出限额", "欠费", "quota", "rate limit",
+        "too many requests", "429", "insufficient balance", "billing", "token 不足", "额度用完",
+    ]) {
+        return "quota";
+    }
+    if has(&[
+        "离线", "断网", "无网络", "网络不可用", "网络错误", "网络超时", "连接失败", "连接超时",
+        "offline", "network", "econnrefused", "econnreset", "timeout", "timed out", "dns",
+    ]) {
+        return "offline";
+    }
+    if has(&[
+        "解析失败", "解析题目", "无法解析", "看不清", "模糊", "截图不清", "识别失败", "ocr",
+        "无法识别", "缺少必要信息", "题目缺失", "parse", "unreadable", "blurry", "invalid image",
+    ]) {
+        return "parse";
+    }
+    "other"
+}
 
 fn parse_flashcards(payload_json: &str) -> Vec<HarnessFlashcardItem> {
     serde_json::from_str(payload_json).unwrap_or_default()
@@ -70,6 +108,9 @@ fn row_to_summary(row: &Row) -> rusqlite::Result<HarnessTaskSummary> {
         note_id: row.get(11)?,
         claimed_by: row.get(12)?,
         target_worker: row.get(13)?,
+        retry_count: row.get(17)?,
+        failure_category: row.get(18)?,
+        lease_expires_at: row.get(19)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         completed_at: row.get(16)?,
@@ -115,6 +156,8 @@ fn task_by_id(conn: &Connection, id: &str) -> AppResult<Option<HarnessTask>> {
         claimed_by,
         lease_expires_at,
         target_worker: summary.target_worker,
+        retry_count: summary.retry_count,
+        failure_category: summary.failure_category,
         created_at: summary.created_at,
         updated_at: summary.updated_at,
         completed_at: summary.completed_at,
@@ -914,7 +957,7 @@ pub fn complete_task(conn: &Connection, id: &str, summary: Option<&str>) -> AppR
     let now = now_iso();
     conn.execute(
         "UPDATE harness_tasks
-            SET status = 'done', error = NULL, completed_at = ?1, updated_at = ?1,
+            SET status = 'done', error = NULL, failure_category = NULL, completed_at = ?1, updated_at = ?1,
                 lease_expires_at = NULL
           WHERE id = ?2",
         params![now, id],
@@ -929,12 +972,13 @@ pub fn complete_task(conn: &Connection, id: &str, summary: Option<&str>) -> AppR
 
 pub fn fail_task(conn: &Connection, id: &str, reason: &str) -> AppResult<HarnessTask> {
     let reason = reason.trim();
+    let category = classify_failure_reason(reason);
     let now = now_iso();
     let changed = conn.execute(
         "UPDATE harness_tasks
-            SET status = 'failed', error = ?1, updated_at = ?2, lease_expires_at = NULL
-          WHERE id = ?3 AND status NOT IN ('done', 'canceled')",
-        params![reason, now, id],
+            SET status = 'failed', error = ?1, failure_category = ?2, updated_at = ?3, lease_expires_at = NULL
+          WHERE id = ?4 AND status NOT IN ('done', 'canceled')",
+        params![reason, category, now, id],
     )?;
     if changed == 0 {
         let exists: Option<String> = conn
@@ -960,6 +1004,35 @@ pub fn cancel_task(conn: &Connection, id: &str) -> AppResult<HarnessTask> {
     conn.execute(
         "UPDATE harness_tasks SET status = 'canceled', updated_at = ?1, lease_expires_at = NULL WHERE id = ?2",
         params![now_iso(), id],
+    )?;
+    task_by_id(conn, id)?.ok_or_else(|| AppError::NotFound(format!("任务 {id} 不存在")))
+}
+
+/// Re-queues a failed (or canceled) task so it can be claimed again. Retries
+/// are bounded by `MAX_TASK_RETRIES`; the previous error/category is cleared
+/// but `retry_count` keeps growing so the UI can show "已重试 N 次".
+pub fn retry_task(conn: &Connection, id: &str) -> AppResult<HarnessTask> {
+    let task = task_by_id(conn, id)?
+        .ok_or_else(|| AppError::NotFound(format!("任务 {id} 不存在")))?;
+    if task.status != "failed" && task.status != "canceled" {
+        return Err(AppError::Validation(
+            "只有失败或已取消的任务可以重试".into(),
+        ));
+    }
+    if task.retry_count >= MAX_TASK_RETRIES {
+        return Err(AppError::Validation(format!(
+            "该任务已重试 {} 次，仍未成功；请检查题目/截图后重新发送，或切换到其他整理方式",
+            MAX_TASK_RETRIES
+        )));
+    }
+    let now = now_iso();
+    conn.execute(
+        "UPDATE harness_tasks
+            SET status = 'pending', error = NULL, failure_category = NULL,
+                claimed_by = NULL, lease_expires_at = NULL, completed_at = NULL,
+                retry_count = retry_count + 1, updated_at = ?1
+          WHERE id = ?2",
+        params![now, id],
     )?;
     task_by_id(conn, id)?.ok_or_else(|| AppError::NotFound(format!("任务 {id} 不存在")))
 }
@@ -1828,5 +1901,55 @@ mod tests {
         assert_eq!(summary.title, "第 7 页解答");
         assert_eq!(summary.note_type, "summary");
         assert!(!summary.updated_at.is_empty());
+    }
+
+    #[test]
+    fn failure_category_is_structured_and_retry_is_bounded() {
+        assert_eq!(classify_failure_reason("电脑未开机，请先启动电脑"), "computer_off");
+        assert_eq!(classify_failure_reason("API 额度不足"), "quota");
+        assert_eq!(classify_failure_reason("network timeout while calling model"), "offline");
+        assert_eq!(classify_failure_reason("截图模糊，无法解析题目"), "parse");
+        assert_eq!(classify_failure_reason("未知错误"), "other");
+
+        let db = Database::open_in_memory().unwrap();
+        let (course_id, _, _) = seed(&db);
+        let task = db
+            .with_conn(|conn| {
+                create_task(
+                    conn,
+                    &CreateHarnessTaskInput {
+                        course_id: Some(course_id.clone()),
+                        title: "错题重试".into(),
+                        question_md: "求导".into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let failed = db
+            .with_conn(|conn| fail_task(conn, &task.id, "电脑未开机"))
+            .unwrap();
+        assert_eq!(failed.failure_category.as_deref(), Some("computer_off"));
+
+        // Retry resets state, increments counter, clears error/category.
+        let retried = db.with_conn(|conn| retry_task(conn, &task.id)).unwrap();
+        assert_eq!(retried.status, "pending");
+        assert_eq!(retried.retry_count, 1);
+        assert!(retried.error.is_none());
+        assert!(retried.failure_category.is_none());
+        assert!(db.with_conn(pending_tasks).unwrap().iter().any(|t| t.id == task.id));
+
+        // Pending/running tasks cannot be retried.
+        let err = db.with_conn(|conn| retry_task(conn, &task.id)).unwrap_err();
+        assert!(err.to_string().contains("失败或已取消"));
+
+        // Bounded by MAX_TASK_RETRIES.
+        for _ in 0..2 {
+            db.with_conn(|conn| fail_task(conn, &task.id, "网络超时")).unwrap();
+            db.with_conn(|conn| retry_task(conn, &task.id)).unwrap();
+        }
+        db.with_conn(|conn| fail_task(conn, &task.id, "额度不足")).unwrap();
+        let err = db.with_conn(|conn| retry_task(conn, &task.id)).unwrap_err();
+        assert!(err.to_string().contains("3 次"));
     }
 }

@@ -38,6 +38,9 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "search_notes",
     "read_note",
     "get_learning_digest",
+    "get_mistakes",
+    "list_due_flashcards",
+    "create_deadline",
     "get_pending_study_tasks",
     "claim_study_task",
     "render_pdf_page",
@@ -58,7 +61,9 @@ const INSTRUCTIONS: &str = "NoteForge（知枢）本地学习 MCP 服务。学�
    -【专题讲课】（要求讲概念/从头教）：禁止一上来甩教科书定义；按「痛点引入 → 最小直觉/类比（说明类比失效边界）→ 正式定义与拆件（删掉某条件会出什么反例）→ 易混对比与反例 → 1 道入门微练习与下一节钩子」组织。\
    -【单词本近义词与相近词例句对比】（flashcards 含单词本词卡，或任务要求近义词/相近词/形近词例句对比、补全文章生词）：先调用 get_course_context(folder=\"单词本\") 读取学生真实单词本学习记录（重点关注 lapses 遗忘次数高、difficulty 高、或仍标「待补充释义」的词），按「易混词群分组 → 细微差别对比表（核心义项 / 语域与感情色彩 / 常见搭配 / 误用雷区）→ 同场景对比例句（用 2 组真实语境说明为何此处用 A 而不用 B）→ 词根词缀助记」写回辨析笔记（save_markdown_note），并用 create_flashcards 生成配套语境辨析卡（正面给出带语境的二选一/填空，背面精炼写明区分点与例句，标签带 vocab）。\
    用 create_flashcards 生成闪卡时，正面问“看到什么信号/卡在哪一步该怎么办”，背面精炼写出触发条件、依据方法与核心步骤，而不是只贴结论；\
-5) 最后调用 complete_study_task 标记完成（失败则 fail_study_task）。写回的笔记/闪卡与任务状态会同步回学生的设备。";
+5) 最后调用 complete_study_task 标记完成（失败则 fail_study_task）。写回的笔记/闪卡与任务状态会同步回学生的设备。\
+需要精准学情时：get_course_context 返回的 recentNotes / weakOrDueFlashcards 支持 note_offset/card_offset 翻页；\
+get_mistakes(folder, include_mastered, limit, offset) 分页查错题；list_due_flashcards(folder, limit, offset) 分页查到期闪卡；create_deadline(title, due_date, folder?) 可替学生记下作业/考试截止提醒（due_date 为 YYYY-MM-DD）。";
 
 pub struct McpServer {
     pub db: Arc<Database>,
@@ -662,13 +667,19 @@ impl McpServer {
             args,
             &["folder", "course", "course_name", "courseName", "course_id", "courseId"],
         );
+        let note_limit = int_arg(args, &["note_limit", "noteLimit"]).unwrap_or(12).clamp(1, 50) as usize;
+        let note_offset = int_arg(args, &["note_offset", "noteOffset"]).unwrap_or(0).max(0) as usize;
+        let card_limit = int_arg(args, &["card_limit", "cardLimit"]).unwrap_or(20).clamp(1, 50) as usize;
+        let card_offset = int_arg(args, &["card_offset", "cardOffset"]).unwrap_or(0).max(0) as usize;
         let result: AppResult<Value> = self.db.with_conn(|conn| {
             let course_id = Self::resolve_optional_course_id(conn, folder.as_deref())?;
             let summary_text = ai::build_study_profile_text(conn, course_id.as_deref())?;
             let notes = repo::list_notes(conn, course_id.as_deref(), None)?;
+            let notes_total = notes.len();
             let recent_notes: Vec<Value> = notes
                 .iter()
-                .take(12)
+                .skip(note_offset)
+                .take(note_limit)
                 .map(|n| {
                     json!({
                         "id": n.id,
@@ -680,17 +691,17 @@ impl McpServer {
                     })
                 })
                 .collect();
-            let weak_cards: Vec<Value> = {
+            let weak_cards_all: Vec<Value> = {
                 let sql = if course_id.is_some() {
                     "SELECT id, front_md, back_md, state, due, reps, lapses, difficulty, tags
                        FROM flashcards
                       WHERE course_id = ?1 AND deleted_at IS NULL
-                      ORDER BY lapses DESC, difficulty DESC, due ASC LIMIT 20"
+                      ORDER BY lapses DESC, difficulty DESC, due ASC LIMIT 500"
                 } else {
                     "SELECT id, front_md, back_md, state, due, reps, lapses, difficulty, tags
                        FROM flashcards
                       WHERE deleted_at IS NULL
-                      ORDER BY lapses DESC, difficulty DESC, due ASC LIMIT 20"
+                      ORDER BY lapses DESC, difficulty DESC, due ASC LIMIT 500"
                 };
                 let mut stmt = conn.prepare(sql)?;
                 let mapper = |row: &rusqlite::Row<'_>| {
@@ -726,11 +737,28 @@ impl McpServer {
                 };
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let cards_total = weak_cards_all.len();
+            let weak_cards: Vec<Value> = weak_cards_all
+                .into_iter()
+                .skip(card_offset)
+                .take(card_limit)
+                .collect();
             Ok(json!({
                 "courseId": course_id,
                 "summaryText": summary_text,
                 "recentNotes": recent_notes,
+                "recentNotesTotal": notes_total,
+                "recentNotesHasMore": note_offset + recent_notes.len() < notes_total,
                 "weakOrDueFlashcards": weak_cards,
+                "weakOrDueFlashcardsTotal": cards_total,
+                "weakOrDueFlashcardsHasMore": card_offset + weak_cards.len() < cards_total,
+                "paging": {
+                    "noteLimit": note_limit,
+                    "noteOffset": note_offset,
+                    "cardLimit": card_limit,
+                    "cardOffset": card_offset,
+                    "hint": "列表过长时用 note_offset / card_offset 翻页；完整错题/到期闪卡分别用 get_mistakes / list_due_flashcards。"
+                },
                 "hint": "可用 search_notes(query=…) 按关键词检索笔记，或 read_note(note_id=…) 读取完整正文。",
             }))
         });
@@ -999,6 +1027,184 @@ impl McpServer {
         }
     }
 
+    fn tool_get_mistakes(&self, args: &Value) -> ToolOutput {
+        let folder = str_arg(
+            args,
+            &["folder", "course", "course_name", "courseName", "course_id", "courseId"],
+        );
+        let include_mastered = args
+            .get("include_mastered")
+            .or_else(|| args.get("includeMastered"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let limit = int_arg(args, &["limit"]).unwrap_or(20).clamp(1, 50) as usize;
+        let offset = int_arg(args, &["offset"]).unwrap_or(0).max(0) as usize;
+        let result: AppResult<Value> = self.db.with_conn(|conn| {
+            let course_id = Self::resolve_optional_course_id(conn, folder.as_deref())?;
+            let courses = repo::list_courses(conn)?;
+            let mut course_names: HashMap<String, String> = HashMap::new();
+            for course in &courses {
+                course_names.insert(course.id.clone(), course.name.clone());
+            }
+            let notes = repo::list_notes(conn, course_id.as_deref(), Some(1000))?;
+            let cards = flashcards::list_flashcards(conn, course_id.as_deref(), false, Some(20_000))?;
+            let mut note_card_states: HashMap<String, Vec<i64>> = HashMap::new();
+            for card in &cards {
+                if let Some(note_id) = &card.note_id {
+                    note_card_states
+                        .entry(note_id.clone())
+                        .or_default()
+                        .push(card.state);
+                }
+            }
+            let mut items: Vec<Value> = Vec::new();
+            for note in notes.iter().filter(|n| n.note_type == "mistake") {
+                let mastered = note_card_states
+                    .get(&note.id)
+                    .map(|states| !states.is_empty() && states.iter().all(|state| *state == 2))
+                    .unwrap_or(false);
+                if mastered && !include_mastered {
+                    continue;
+                }
+                let reasons: Vec<String> = note
+                    .tags
+                    .iter()
+                    .filter_map(|tag| {
+                        let trimmed = tag.trim();
+                        trimmed
+                            .strip_prefix("错因：")
+                            .or_else(|| trimmed.strip_prefix("错因:"))
+                            .map(|value| value.trim().to_string())
+                            .filter(|value| !value.is_empty())
+                    })
+                    .collect();
+                items.push(json!({
+                    "id": note.id,
+                    "title": note.title,
+                    "courseId": note.course_id,
+                    "courseName": course_names.get(&note.course_id).cloned().unwrap_or_default(),
+                    "tags": note.tags,
+                    "reasons": reasons,
+                    "mastered": mastered,
+                    "snippet": note.content_md.chars().take(300).collect::<String>(),
+                    "updatedAt": note.updated_at,
+                }));
+            }
+            let total = items.len();
+            let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+            Ok(json!({
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "hasMore": offset + page.len() < total,
+                "mistakes": page,
+                "hint": "用 read_note(note_id=…) 查看完整错题；用 search_notes 检索同类题。",
+            }))
+        });
+        match result {
+            Ok(value) => ToolOutput::json(&value),
+            Err(err) => ToolOutput::error(format!("读取错题失败：{err}")),
+        }
+    }
+
+    fn tool_list_due_flashcards(&self, args: &Value) -> ToolOutput {
+        let folder = str_arg(
+            args,
+            &["folder", "course", "course_name", "courseName", "course_id", "courseId"],
+        );
+        let limit = int_arg(args, &["limit"]).unwrap_or(20).clamp(1, 50) as usize;
+        let offset = int_arg(args, &["offset"]).unwrap_or(0).max(0) as usize;
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let result: AppResult<Value> = self.db.with_conn(|conn| {
+            let course_id = Self::resolve_optional_course_id(conn, folder.as_deref())?;
+            let cards = flashcards::list_flashcards(conn, course_id.as_deref(), true, Some(20_000))?;
+            let total = cards.len();
+            let state_label = |state: i64| match state {
+                0 => "new",
+                1 => "learning",
+                2 => "review",
+                3 => "relearning",
+                _ => "review",
+            };
+            let page: Vec<Value> = cards
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|card| {
+                    json!({
+                        "id": card.id,
+                        "courseId": card.course_id,
+                        "noteId": card.note_id,
+                        "front": card.front_md.chars().take(160).collect::<String>(),
+                        "back": card.back_md.chars().take(240).collect::<String>(),
+                        "state": card.state,
+                        "stateLabel": state_label(card.state),
+                        "due": card.due,
+                        "reps": card.reps,
+                        "lapses": card.lapses,
+                        "difficulty": card.difficulty,
+                        "tags": card.tags,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "asOf": now_iso,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "hasMore": offset + page.len() < total,
+                "flashcards": page,
+                "hint": "可用 create_flashcards 为高频遗忘卡补充变式/辨析卡（自动进入复习队列）。",
+            }))
+        });
+        match result {
+            Ok(value) => ToolOutput::json(&value),
+            Err(err) => ToolOutput::error(format!("读取到期闪卡失败：{err}")),
+        }
+    }
+
+    fn tool_create_deadline(&self, args: &Value) -> ToolOutput {
+        let Some(title) = str_arg(args, &["title", "name"]).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+            return ToolOutput::error("缺少必需参数 title（截止事项名称）".to_string());
+        };
+        let Some(due_date) = str_arg(args, &["due_date", "dueDate"]).map(|v| v.trim().to_string()) else {
+            return ToolOutput::error("缺少必需参数 due_date（格式 YYYY-MM-DD）".to_string());
+        };
+        if chrono::NaiveDate::parse_from_str(&due_date, "%Y-%m-%d").is_err() {
+            return ToolOutput::error(format!("due_date 格式应为 YYYY-MM-DD，收到：{due_date}"));
+        }
+        let folder = str_arg(
+            args,
+            &["folder", "course", "course_name", "courseName", "course_id", "courseId"],
+        );
+        let result: AppResult<Value> = self.db.with_conn(|conn| {
+            let course_id = Self::resolve_optional_course_id(conn, folder.as_deref())?;
+            let deadline = deadlines::create_deadline(
+                conn,
+                &crate::models::CreateDeadlineInput {
+                    title: title.clone(),
+                    due_date: due_date.clone(),
+                    course_id,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "deadline": {
+                    "id": deadline.id,
+                    "title": deadline.title,
+                    "dueDate": deadline.due_date,
+                    "courseId": deadline.course_id,
+                    "done": deadline.done,
+                },
+                "message": "截止提醒已加入知枢，首页与学习摘要会同步显示。",
+            }))
+        });
+        match result {
+            Ok(value) => ToolOutput::json(&value),
+            Err(err) => ToolOutput::error(format!("创建截止提醒失败：{err}")),
+        }
+    }
+
     fn call_tool(&self, name: &str, args: &Value) -> ToolOutput {
         let empty = json!({});
         let args = if args.is_object() { args } else { &empty };
@@ -1008,6 +1214,9 @@ impl McpServer {
             "search_notes" => self.tool_search_notes(args),
             "read_note" => self.tool_read_note(args),
             "get_learning_digest" => self.tool_get_learning_digest(args),
+            "get_mistakes" => self.tool_get_mistakes(args),
+            "list_due_flashcards" => self.tool_list_due_flashcards(args),
+            "create_deadline" => self.tool_create_deadline(args),
             "get_pending_study_tasks" => self.tool_get_pending_study_tasks(args),
             "claim_study_task" => self.tool_claim_study_task(args),
             "render_pdf_page" => self.tool_render_pdf_page(args),
@@ -1198,14 +1407,18 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_course_context",
-            "description": "只读获取某课程（或全部课程）的学情快照：近期笔记标题与类型、错题数、薄弱/待复习闪卡（含错误次数与练习次数）、近 7 天复习活跃度、文档清单。解题、总结闪卡或讲课前优先调用，避免不知道学生学过什么。",
+            "description": "只读获取某课程（或全部课程）的学情快照：近期笔记标题与类型（分页，默认 12 条）、错题数、薄弱/待复习闪卡（含错误次数与练习次数，分页，默认 20 条）、近 7 天复习活跃度、文档清单。解题、总结闪卡或讲课前优先调用，避免不知道学生学过什么。列表过长时用 note_offset/card_offset 翻页，返回中含 *Total 与 *HasMore。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "folder": {
                         "type": "string",
                         "description": "可选：科目文件夹（课程 id 或名称）；省略则返回全部课程汇总"
-                    }
+                    },
+                    "note_limit": { "type": "integer", "description": "可选：近期笔记每页条数（1–50），默认 12" },
+                    "note_offset": { "type": "integer", "description": "可选：近期笔记分页偏移，默认 0" },
+                    "card_limit": { "type": "integer", "description": "可选：薄弱/待复习闪卡每页条数（1–50），默认 20" },
+                    "card_offset": { "type": "integer", "description": "可选：薄弱/待复习闪卡分页偏移，默认 0" }
                 }
             }
         },
@@ -1256,6 +1469,44 @@ fn tool_definitions() -> Value {
                         "description": "可选：统计窗口天数（1–30），默认 7；用于筛选最近更新的笔记与临近 DDL / 考试"
                     }
                 }
+            }
+        },
+        {
+            "name": "get_mistakes",
+            "description": "只读分页查看学生的错题笔记（noteType=mistake）：标题、错因标签、是否已掌握（关联闪卡全部进入复习状态视为已掌握）与正文摘要。默认只返回未掌握错题；可用 folder 限定课程，limit（1–50，默认 20）与 offset 翻页。配合 read_note 读取完整题干与解答。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "description": "可选：科目文件夹（课程 id 或名称）" },
+                    "include_mastered": { "type": "boolean", "description": "可选：是否包含已掌握错题，默认 false" },
+                    "limit": { "type": "integer", "description": "每页条数（1–50），默认 20" },
+                    "offset": { "type": "integer", "description": "可选：分页偏移，默认 0" }
+                }
+            }
+        },
+        {
+            "name": "list_due_flashcards",
+            "description": "只读分页查看当前到期的闪卡（按到期时间从早到晚）：正面/背面摘要、状态、到期时间、错误次数与难度。可用 folder 限定课程，limit（1–50，默认 20）与 offset 翻页。用于考前复习规划或生成变式卡。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "description": "可选：科目文件夹（课程 id 或名称）" },
+                    "limit": { "type": "integer", "description": "每页条数（1–50），默认 20" },
+                    "offset": { "type": "integer", "description": "可选：分页偏移，默认 0" }
+                }
+            }
+        },
+        {
+            "name": "create_deadline",
+            "description": "在知枢里创建一条截止提醒（作业/论文/考试等），会出现在首页与学习摘要中。due_date 格式必须为 YYYY-MM-DD；可选 folder/course 关联课程。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "截止事项名称" },
+                    "due_date": { "type": "string", "description": "截止日期，格式 YYYY-MM-DD" },
+                    "folder": { "type": "string", "description": "可选：关联的科目文件夹（课程 id 或名称）" }
+                },
+                "required": ["title", "due_date"]
             }
         },
         {
@@ -2073,6 +2324,87 @@ mod tests {
         assert_eq!(digest["flashcards"]["total"], 1);
         assert_eq!(digest["deadlines"]["upcoming"][0]["title"], "高数期中");
         assert_eq!(digest["recentNotes"][0]["title"], "极限错题");
+    }
+
+    #[test]
+    fn mistakes_due_flashcards_deadline_and_pagination_tools() {
+        let server = test_server();
+        let course_id = seed_course(&server, "线性代数");
+        server
+            .db
+            .with_conn(|conn| {
+                let mistake = repo::create_note(
+                    conn,
+                    &crate::models::CreateNoteInput {
+                        course_id: course_id.clone(),
+                        title: "特征值错题".into(),
+                        content_md: "## 题干\n\n求特征值".into(),
+                        note_type: Some("mistake".into()),
+                        tags: Some(vec!["错因：计算失误".into()]),
+                        document_id: None,
+                        parent_id: None,
+                    },
+                )?;
+                for i in 0..2 {
+                    repo::create_note(
+                        conn,
+                        &crate::models::CreateNoteInput {
+                            course_id: course_id.clone(),
+                            title: format!("笔记 {i}"),
+                            content_md: "普通笔记".into(),
+                            note_type: Some("note".into()),
+                            tags: None,
+                            document_id: None,
+                            parent_id: None,
+                        },
+                    )?;
+                }
+                flashcards::create_flashcard(
+                    conn,
+                    &crate::models::CreateFlashcardInput {
+                        course_id: course_id.clone(),
+                        note_id: Some(mistake.id.clone()),
+                        excerpt_id: None,
+                        front_md: "特征值怎么求".into(),
+                        back_md: "解特征方程".into(),
+                        source_type: None,
+                        tags: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .expect("seed study data");
+
+        let (mistakes, err) = call(&server, "get_mistakes", json!({ "folder": "线性代数", "limit": 1 }));
+        assert!(!err, "{mistakes}");
+        assert_eq!(mistakes["total"], 1);
+        assert_eq!(mistakes["hasMore"], false);
+        assert_eq!(mistakes["mistakes"][0]["title"], "特征值错题");
+        assert_eq!(mistakes["mistakes"][0]["reasons"][0], "计算失误");
+        assert_eq!(mistakes["mistakes"][0]["mastered"], false);
+
+        let (cards, err) = call(&server, "list_due_flashcards", json!({ "folder": "线性代数", "limit": 1 }));
+        assert!(!err, "{cards}");
+        assert!(cards["total"].as_i64().unwrap() >= 1);
+        assert_eq!(cards["flashcards"][0]["front"], "特征值怎么求");
+        assert_eq!(cards["flashcards"].as_array().unwrap().len(), 1);
+
+        // Course context pagination reports totals and hasMore.
+        let (ctx, err) = call(&server, "get_course_context", json!({ "folder": "线性代数", "note_limit": 1, "note_offset": 1 }));
+        assert!(!err, "{ctx}");
+        assert_eq!(ctx["recentNotesTotal"], 3);
+        assert_eq!(ctx["recentNotes"].as_array().unwrap().len(), 1);
+        assert_eq!(ctx["recentNotesHasMore"], true);
+        assert!(ctx["weakOrDueFlashcardsTotal"].as_i64().unwrap() >= 1);
+
+        // create_deadline validates date and writes a real deadline.
+        let (_, bad) = call(&server, "create_deadline", json!({ "title": "线代作业", "due_date": "2027/01/05" }));
+        assert!(bad);
+        let (created, err) = call(&server, "create_deadline", json!({ "title": "线代作业", "due_date": "2027-01-05", "folder": "线性代数" }));
+        assert!(!err, "{created}");
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["deadline"]["title"], "线代作业");
+        assert_eq!(created["deadline"]["courseId"], course_id);
     }
 
     #[test]

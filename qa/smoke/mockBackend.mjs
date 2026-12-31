@@ -509,8 +509,20 @@ export const MOCK_BACKEND = `
       }
       case "create_harness_task": {
         const input = args?.input || {};
-        const task = { id: "ht-" + (state.harnessTasks.length + 1), courseId: input.courseId || "c1", title: input.title || "新任务", questionMd: input.questionMd || "", sourceDocId: input.sourceDocId || null, sourcePage: input.sourcePage ?? null, capturePath: input.capturePath || null, status: "pending", flashcardCount: (input.flashcardIds || []).length, error: null, noteId: null, result: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: null };
+        const task = { id: "ht-" + (state.harnessTasks.length + 1), courseId: input.courseId || "c1", title: input.title || "新任务", questionMd: input.questionMd || "", sourceDocId: input.sourceDocId || null, sourcePage: input.sourcePage ?? null, capturePath: input.capturePath || null, status: "pending", flashcardCount: (input.flashcardIds || []).length, error: null, failureCategory: null, retryCount: 0, noteId: null, result: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: null };
         state.harnessTasks.unshift(task);
+        return task;
+      }
+      case "retry_harness_task": {
+        const task = state.harnessTasks.find((t) => t.id === args?.id);
+        if (!task) throw new Error("任务不存在");
+        if (task.status !== "failed" && task.status !== "canceled") throw new Error("只有失败或已取消的任务可以重试");
+        if ((task.retryCount || 0) >= 3) throw new Error("该任务已重试 3 次，仍未成功");
+        task.status = "pending";
+        task.error = null;
+        task.failureCategory = null;
+        task.retryCount = (task.retryCount || 0) + 1;
+        task.updatedAt = new Date().toISOString();
         return task;
       }
       case "cancel_harness_task": {

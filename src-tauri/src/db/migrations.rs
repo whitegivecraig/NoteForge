@@ -70,6 +70,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0011_sync_ai_providers",
         sql: include_str!("../../migrations/0011_sync_ai_providers.sql"),
     },
+    Migration {
+        version: 12,
+        name: "0012_harness_reliability",
+        sql: include_str!("../../migrations/0012_harness_reliability.sql"),
+    },
 ];
 
 /// Applies all migrations that are not yet recorded in `schema_migrations`.

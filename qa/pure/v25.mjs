@@ -5,6 +5,13 @@ import { pureEnv } from "./env.mjs";
 const {
   assert,
   check,
+  MAX_HARNESS_TASK_RETRIES,
+  normalizeFailureCategory,
+  failureCategoryLabel,
+  failureCategoryAdvice,
+  leaseRemainingSeconds,
+  formatLeaseCountdown,
+  describeLease,
   vocabFakeStore,
   DEVELOPER_MODE_STORAGE_KEY,
   normalizeDeveloperMode,
@@ -538,5 +545,60 @@ export function runV25() {
     // YAML 只检测 noteforge 关键字
     assert.equal(configHasNoteforge("yaml", "- insert:\n    serverName: noteforge\n"), true);
     assert.equal(configHasNoteforge("yaml", "- insert:\n    serverName: other\n"), false);
+  });
+
+  // -------------------------------------------------------------------------
+  // F v2.5.0 Batch 4：任务可靠性纯函数（失败分类白话 / 租约倒计时）
+  // -------------------------------------------------------------------------
+  check("v2.5.0 F1 失败类别归一化与双模式白话标签/下一步建议", () => {
+    assert.equal(MAX_HARNESS_TASK_RETRIES, 3);
+    for (const key of ["computer_off", "offline", "quota", "parse"]) {
+      assert.equal(normalizeFailureCategory(key), key);
+    }
+    assert.equal(normalizeFailureCategory("random"), "other");
+    assert.equal(normalizeFailureCategory(null), "other");
+    assert.equal(normalizeFailureCategory(""), "other");
+
+    assert.equal(failureCategoryLabel("computer_off", false), "电脑没开");
+    assert.equal(failureCategoryLabel("offline", false), "网络不通");
+    assert.equal(failureCategoryLabel("quota", false), "额度不足");
+    assert.equal(failureCategoryLabel("parse", false), "题目没看清");
+    assert.equal(failureCategoryLabel("other", false), "没整理成功");
+    assert.equal(failureCategoryLabel("computer_off", true), "computer_off");
+    assert.equal(failureCategoryLabel("weird", true), "other");
+
+    assert.ok(failureCategoryAdvice("computer_off", false).includes("开机"));
+    assert.ok(failureCategoryAdvice("parse", false).includes("重拍"));
+    assert.ok(failureCategoryAdvice("quota", false).includes("额度"));
+    assert.ok(failureCategoryAdvice("offline", false).includes("网络"));
+    assert.ok(failureCategoryAdvice("other", false).includes("重试"));
+    assert.ok(!/Harness|MCP|lease/.test(failureCategoryAdvice("computer_off", false)));
+    assert.ok(failureCategoryAdvice("computer_off", true).includes("重试"));
+  });
+
+  check("v2.5.0 F2 租约倒计时：剩余秒数 / mm:ss / 超时提醒双模式文案", () => {
+    const now = Date.parse("2027-01-01T10:00:00.000Z");
+    assert.equal(leaseRemainingSeconds(null, now), null);
+    assert.equal(leaseRemainingSeconds("not-a-date", now), null);
+    assert.equal(leaseRemainingSeconds("2027-01-01T10:02:05.000Z", now), 125);
+    assert.equal(leaseRemainingSeconds("2027-01-01T09:59:00.000Z", now), -60);
+    assert.equal(formatLeaseCountdown(125), "02:05");
+    assert.equal(formatLeaseCountdown(0), "00:00");
+    assert.equal(formatLeaseCountdown(-5), "00:00");
+    assert.equal(formatLeaseCountdown(3600), "60:00");
+
+    const active = describeLease("2027-01-01T10:02:05.000Z", now, false);
+    assert.equal(active.expired, false);
+    assert.ok(active.text.includes("正在整理") && active.text.includes("02:05"));
+    const activeDev = describeLease("2027-01-01T10:02:05.000Z", now, true);
+    assert.ok(activeDev.text.includes("lease") && activeDev.text.includes("02:05"));
+
+    const expired = describeLease("2027-01-01T09:59:00.000Z", now, false);
+    assert.equal(expired.expired, true);
+    assert.ok(expired.text.includes("超时") && expired.text.includes("重新领取"));
+    const expiredDev = describeLease("2027-01-01T09:59:00.000Z", now, true);
+    assert.ok(expiredDev.expired && expiredDev.text.includes("expired"));
+
+    assert.equal(describeLease(null, now, false).text, "");
   });
 }
