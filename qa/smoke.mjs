@@ -243,13 +243,13 @@ async function run() {
       stored: localStorage.getItem("noteforge:onboarding:v1"),
     })`);
     check(
-      "v1.1.1 首屏新手引导：首次启动展示 4 步卡片（建课导入 → 划词截图手写 → 闪卡 FSRS → AI 与 Harness），可前进/后退/跳步/跳过",
+      "v1.1.1 首屏新手引导：首次启动展示 4 步卡片（30 秒拍题结果 → 划词截图手写 → 闪卡 FSRS → AI 助教三选一），可前进/后退/跳步/跳过",
       onboardingStep1.isDialog && onboardingStep1.indicator === "第 1 / 4 步"
-        && onboardingStep1.title === "新建课程与导入 PDF" && onboardingStep1.hasSkip && onboardingStep1.hasNext
+        && onboardingStep1.title === "30 秒上手：手机一拍，变成带原题跳链的错题与闪卡" && onboardingStep1.hasSkip && onboardingStep1.hasNext
         && !onboardingStep1.hasPrev && onboardingStep1.dots === 4 && onboardingStep1.fontSmall >= 12
-        && onboardingStep2.indicator === "第 2 / 4 步" && onboardingStep2.title === "划词 / 截图 / 手写记笔记" && onboardingStep2.hasPrev
+        && onboardingStep2.indicator === "第 2 / 4 步" && onboardingStep2.title === "读 PDF、划词、手写与截图记笔记" && onboardingStep2.hasPrev
         && onboardingBackTitle === onboardingStep1.title
-        && onboardingLast.indicator === "第 4 / 4 步" && onboardingLast.title === "AI 助教与整理方式（三选一）" && onboardingLast.nextText === "开始使用"
+        && onboardingLast.indicator === "第 4 / 4 步" && onboardingLast.title === "0 API 费也能用的 AI 助教（三种上手方式任选其一）" && onboardingLast.nextText === "开始使用"
         && onboardingClosed.gone && onboardingClosed.stored === "1",
       JSON.stringify({ onboardingStep1, onboardingStep2, onboardingBackTitle, onboardingLast, onboardingClosed }),
     );
@@ -2193,7 +2193,7 @@ async function run() {
     check(
       "v1.1.1 新手引导可重新打开：设置 → 偏好入口关闭设置并回到第 1 步，「开始使用」完成并保持已读标记",
       replayEntry.hasPanel && replayEntry.hasReplay
-        && replayOpened.settingsClosed && replayOpened.indicator === "第 1 / 4 步" && replayOpened.title === "新建课程与导入 PDF"
+        && replayOpened.settingsClosed && replayOpened.indicator === "第 1 / 4 步" && replayOpened.title === "30 秒上手：手机一拍，变成带原题跳链的错题与闪卡"
         && replayOpened.storedBeforeFinish === "1" && replayLastNext === "开始使用"
         && replayFinished.gone && replayFinished.stored === "1",
       JSON.stringify({ replayEntry, replayOpened, replayLastNext, replayFinished }),
