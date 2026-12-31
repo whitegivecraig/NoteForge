@@ -702,6 +702,45 @@ async function run() {
       lanRunning.chip.includes("需配对码") && lanRunning.chip.includes("已开启") && /^\d{6}$/.test(lanRunning.code) && lanRunning.hasStop && lanRunning.hasCopyUrl && lanRunning.hasCopyCode && lanRunning.riskGone,
       JSON.stringify(lanRunning),
     );
+    // 3b-3b v2.5.0 NF-037：配对二维码与「连不上？一键自检」
+    const lanQr = await evaluate(`(() => {
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      const card = dialog?.querySelector('[data-testid="lan-pairing-qr-card"]');
+      const svg = card?.querySelector('[data-testid="lan-pairing-qr"] svg');
+      const payload = card?.querySelector('[data-testid="lan-pairing-qr-payload"]')?.textContent?.trim() || "";
+      return {
+        hasCard: Boolean(card),
+        hasSvg: Boolean(svg),
+        viewBox: svg?.getAttribute("viewBox") || "",
+        darkRects: svg ? (svg.querySelector("path")?.getAttribute("d") || "").split("z").length - 1 : 0,
+        payload,
+        qrSize: svg?.getBoundingClientRect().width || 0,
+      };
+    })()`);
+    check(
+      "v2.5.0 NF-037 局域网配对二维码：显示含电脑地址与 6 位配对码的 QR 码与可读配对内容",
+      lanQr.hasCard && lanQr.hasSvg && lanQr.viewBox === "0 0 33 33" && lanQr.darkRects > 100 && lanQr.qrSize >= 100
+        && lanQr.payload.startsWith("noteforge://lan?u=192.168.1.20") && lanQr.payload.includes("c=482913"),
+      JSON.stringify(lanQr),
+    );
+    await evaluate(`document.querySelector('[data-testid="lan-desktop-self-check-button"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="lan-self-check-result"]')`, "lan self check result");
+    const lanSelfCheck = await evaluate(`(() => {
+      const box = document.querySelector('[data-testid="lan-self-check-result"]');
+      const text = (box?.innerText || "").replace(/\\s+/g, " ");
+      return {
+        summary: text.slice(0, 80),
+        steps: [...(box?.querySelectorAll("[data-self-check-step]") || [])].map((el) => el.getAttribute("data-self-check-step")),
+        passed: text.includes("自检通过"),
+        mentionsAddress: text.includes("http://192.168.1.20:8765"),
+      };
+    })()`);
+    check(
+      "v2.5.0 NF-037 局域网「连不上？一键自检」：逐项检查运行状态 / 同 Wi-Fi 地址 / 配对码 / 防火墙并给出通过结论",
+      lanSelfCheck.passed && lanSelfCheck.mentionsAddress
+        && lanSelfCheck.steps.join(",") === "running,lan-address,pairing-code,firewall",
+      JSON.stringify(lanSelfCheck),
+    );
     await evaluate(`document.querySelector('[data-testid="lan-stop-button"]')?.click()`);
     await waitFor(
       `document.querySelector('[data-testid="lan-start-button"]')`,

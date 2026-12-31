@@ -9,6 +9,7 @@ import { runV25 } from "./pure/v25.mjs";
 import { runVisualEffects } from "./pure/visual_effects.mjs";
 import "./pure/v25_language.mjs";
 import "./pure/v25_narrative.mjs";
+import "./pure/v25_qr.mjs";
 
 await runV1Core();
 await runV1Vocab();

@@ -11,6 +11,8 @@ import {
 } from "../lib/api";
 import { errorDetail, errorMessage, formatBytes } from "../lib/format";
 import { runCloudSyncNow, runLanSyncNow } from "../lib/webdavSync";
+import { buildLanQrPayload, qrSvgPath } from "../lib/qrCode";
+import { diagnoseLanPairing, type LanSelfCheckResult } from "../lib/lanDiagnose";
 
 /** 后端 `nf-sync-progress` 事件载荷（Rust 侧 SyncProgress，camelCase） */
 interface SyncProgressPayload {
@@ -620,6 +622,9 @@ export function SyncSettingsPanel({
   const [lanClientSaving, setLanClientSaving] = useState(false);
   const [lanClientSyncing, setLanClientSyncing] = useState(false);
   const [lanClientNotice, setLanClientNotice] = useState<string | null>(null);
+  // v2.5.0 NF-037：局域网配对自检结果（null = 尚未点开）
+  const [lanSelfCheck, setLanSelfCheck] = useState<LanSelfCheckResult | null>(null);
+  const [lanClientSelfCheck, setLanClientSelfCheck] = useState<LanSelfCheckResult | null>(null);
 
   // 订阅后端同步进度（上传/下载第几个附件、已传字节），没打开本面板时无人监听，事件自动丢弃。
   useEffect(() => {
@@ -1107,6 +1112,91 @@ export function SyncSettingsPanel({
                     </button>
                   </div>
                 </div>
+                {(() => {
+                  const qrUrl = lanInfo.urls[0] ?? `http://127.0.0.1:${lanInfo.port}`;
+                  const qrPayload = buildLanQrPayload(qrUrl, lanInfo.pairingCode ?? "");
+                  const qr = qrSvgPath(qrPayload);
+                  return (
+                    <div
+                      data-testid="lan-pairing-qr-card"
+                      className="mt-2 flex flex-wrap items-center gap-3 rounded-lg border border-ocean-500/25 bg-paper-50/85 px-2.5 py-2"
+                    >
+                      <div
+                        data-testid="lan-pairing-qr"
+                        className="shrink-0 rounded-lg border border-ink-900/10 bg-white p-1.5"
+                        aria-label="局域网配对二维码"
+                      >
+                        <svg
+                          width={112}
+                          height={112}
+                          viewBox={`0 0 ${qr.size} ${qr.size}`}
+                          shapeRendering="crispEdges"
+                          role="img"
+                          aria-label="含电脑地址与配对码的二维码"
+                        >
+                          <rect width={qr.size} height={qr.size} fill="#ffffff" />
+                          <path d={qr.path} fill="#111827" />
+                        </svg>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-meta font-bold text-ink-800">扫码配对（含电脑地址 + 6 位配对码）</p>
+                        <p className="mt-0.5 text-meta leading-relaxed text-ink-500">
+                          手机 / 平板用相机或「扫一扫」识别右侧二维码即可读出配对信息；也可以在同步设置里手动填写上面的地址和配对码。
+                        </p>
+                        <code
+                          data-testid="lan-pairing-qr-payload"
+                          className="mt-1 block break-all rounded bg-ink-900/[0.05] px-1.5 py-1 font-mono text-meta text-ink-600"
+                        >
+                          {qrPayload}
+                        </code>
+                      </div>
+                    </div>
+                  );
+                })()}
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="lan-desktop-self-check-button"
+                    onClick={() =>
+                      setLanSelfCheck(
+                        diagnoseLanPairing({
+                          side: "desktop",
+                          running: Boolean(lanInfo.running),
+                          urls: lanInfo.urls,
+                          port: lanInfo.port,
+                          pairingCode: lanInfo.pairingCode,
+                          error: lanInfo.error,
+                        }),
+                      )
+                    }
+                    className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+                  >
+                    连不上？一键自检
+                  </button>
+                </div>
+                {lanSelfCheck && (
+                  <div
+                    data-testid="lan-self-check-result"
+                    className="mt-2 rounded-lg border border-ink-900/[0.08] bg-paper-50/85 px-2.5 py-2 text-meta leading-relaxed"
+                  >
+                    <p className={`font-semibold ${lanSelfCheck.ok ? "text-emerald-700" : "text-vermilion-700"}`}>
+                      {lanSelfCheck.summary}
+                    </p>
+                    <ul className="mt-1 space-y-1">
+                      {lanSelfCheck.steps.map((step) => (
+                        <li key={step.id} data-self-check-step={step.id} className="flex items-start gap-1.5">
+                          <span className={step.ok ? "text-emerald-600" : "text-vermilion-600"}>
+                            {step.ok ? "✓" : "!"}
+                          </span>
+                          <span className="min-w-0">
+                            <span className="font-semibold text-ink-700">{step.title}</span>
+                            <span className="block text-ink-500">{step.detail}</span>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 <p className="mt-1.5">
                   在平板同步设置的地址栏填上面的地址，把配对码填进「密码 / 配对码」栏。没有配对码的设备读不到、也改不了你的笔记；同步内容走明文 HTTP，仅限可信 Wi-Fi。同步内容除课程、笔记、闪卡、PDF 与手写笔迹外，还包含「AI 助教」的模型配置（Base URL、模型名与 API Key）——在电脑上配好一次，平板同步后即可直接使用，无需两端重复输入；API Key 会经此通道传给配对的设备，请只在可信 Wi-Fi 下开启。若平板连不上，请检查 Windows 防火墙是否允许 NoteForge 的专用网络入站，以及本卡片是否显示「已开启」。
                 </p>
@@ -1240,7 +1330,23 @@ export function SyncSettingsPanel({
                   </span>
                 </span>
               </label>
-              <div className="mt-2 flex items-center justify-between gap-2">
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-testid="lan-self-check-button"
+                  onClick={() =>
+                    setLanClientSelfCheck(
+                      diagnoseLanPairing({
+                        side: "mobile",
+                        clientUrl: lanClientUrl,
+                        hasClientCode: lanClientHasPass || Boolean(lanClientPass.trim()),
+                      }),
+                    )
+                  }
+                  className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+                >
+                  连不上？一键自检
+                </button>
                 <p className="text-meta text-ink-400">
                   配对码持久化，电脑重启后无需重输；与下方 WebDAV 云存储独立保存
                 </p>
@@ -1253,6 +1359,29 @@ export function SyncSettingsPanel({
                   {lanClientSyncing ? "局域网同步中…" : "立即局域网同步"}
                 </button>
               </div>
+              {lanClientSelfCheck && (
+                <div
+                  data-testid="lan-self-check-result"
+                  className="mt-2 rounded-lg border border-ink-900/[0.08] bg-paper-50/85 px-2.5 py-2 text-meta leading-relaxed"
+                >
+                  <p className={`font-semibold ${lanClientSelfCheck.ok ? "text-emerald-700" : "text-vermilion-700"}`}>
+                    {lanClientSelfCheck.summary}
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {lanClientSelfCheck.steps.map((step) => (
+                      <li key={step.id} data-self-check-step={step.id} className="flex items-start gap-1.5">
+                        <span className={step.ok ? "text-emerald-600" : "text-vermilion-600"}>
+                          {step.ok ? "✓" : "!"}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="font-semibold text-ink-700">{step.title}</span>
+                          <span className="block text-ink-500">{step.detail}</span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {lanClientNotice && (
                 <p className="mt-1.5 text-meta font-medium text-ink-700">{lanClientNotice}</p>
               )}
