@@ -160,3 +160,8 @@ location /noteforge/ {
   ```
 
 桌面版默认数据目录同样位于 `~/.local/share/com.noteforge.zhishu`。
+
+> 提示：若在精简 Linux 或 WSL 环境中中文显示为方块，请先安装中文字体：
+> ```bash
+> sudo apt install fonts-noto-cjk
+> ```

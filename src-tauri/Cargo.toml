@@ -1,6 +1,6 @@
 [package]
 name = "noteforge"
-version = "2.1.0"
+version = "2.2.0"
 description = "NoteForge / 知枢 — local-first study workbench for students"
 authors = ["NoteForge"]
 edition = "2021"

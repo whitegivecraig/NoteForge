@@ -130,6 +130,7 @@ pub fn run() {
             lan_sync::stop_lan_sync,
             lan_sync::reset_lan_pairing_code,
             commands::system::get_system_info,
+            commands::system::webview_engine_version,
             commands::system::run_db_self_test,
             commands::system::backup_database,
             commands::system::list_backups,

@@ -30,6 +30,16 @@ fn curl_errors_and_http_codes_are_humanized() {
 }
 
 #[test]
+fn stored_sync_urls_are_sanitized_before_use() {
+    assert_eq!(sanitize_webdav_url(" https://dav.example.com/remote.php/dav/ "), "https://dav.example.com/remote.php/dav");
+    assert_eq!(sanitize_webdav_url("http://192.168.2.105:8765"), "http://192.168.2.105:8765");
+    // 非 http(s)：视为未配置，避免把主机名当 URL 用后抛出技术化 curl 报错
+    assert_eq!(sanitize_webdav_url("dav.example.com/remote.php"), "");
+    assert_eq!(sanitize_webdav_url("   "), "");
+    assert_eq!(sanitize_webdav_url("ftp://dav.example.com"), "");
+}
+
+#[test]
 fn peer_label_and_part_path_are_safe() {
     assert_eq!(
         feed_peer_label("https://dav.example.com/noteforge/sync-v2/0123456789abcdef0123456789abcdef.json"),

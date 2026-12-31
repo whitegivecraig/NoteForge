@@ -78,6 +78,9 @@ export default {
           '"Microsoft YaHei"',
           '"Noto Sans SC"',
           "system-ui",
+          '"Segoe UI Emoji"',
+          '"Noto Color Emoji"',
+          '"Apple Color Emoji"',
           "sans-serif",
         ],
         display: [

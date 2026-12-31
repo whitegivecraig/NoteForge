@@ -11,6 +11,7 @@ import {
 } from "../lib/api";
 import { errorMessage, formatRelativeTime } from "../lib/format";
 import { parseDocWikilink } from "../lib/harness";
+import { cardHasTag, rankWeakTags } from "../lib/weakTags";
 import { useIsLgViewport } from "../lib/useMediaQuery";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import {
@@ -197,6 +198,8 @@ export function FlashcardPanel({
   const [vocabQuery, setVocabQuery] = useState("");
   const [vocabBookTag, setVocabBookTag] = useState("");
   const [vocabBookFilter, setVocabBookFilter] = useState("");
+  // NF-033：薄弱标签 Top3 chip 的选中态，只作用于学科闪卡列表。
+  const [weakTagFilter, setWeakTagFilter] = useState("");
   const [vocabVisibleCount, setVocabVisibleCount] = useState(VOCAB_PAGE_SIZE);
   const [importOpen, setImportOpen] = useState(false);
   const [importMode, setImportMode] = useState<"file" | "paste" | "article" | "url">("file");
@@ -382,6 +385,11 @@ export function FlashcardPanel({
     [flashcards],
   );
   const cards = isVocabTrack ? vocabCards : deckCards;
+  // NF-033：学科闪卡的「薄弱标签 Top3」——难度高、逾期久、lapses 多的标签排在前面。
+  const weakTags = useMemo(
+    () => (isVocabTrack ? [] : rankWeakTags(deckCards)),
+    [isVocabTrack, deckCards],
+  );
   // 顶部搜索框与词书筛选始终对全量词库生效，分页只影响下方实际渲染的 DOM 数量。
   const vocabMatchedByBook = useMemo(
     () =>
@@ -396,8 +404,10 @@ export function FlashcardPanel({
     () =>
       isVocabTrack && vocabQuery.trim()
         ? filterVocabCards(vocabMatchedByBook, vocabQuery)
-        : vocabMatchedByBook,
-    [isVocabTrack, vocabQuery, vocabMatchedByBook],
+        : weakTagFilter
+          ? vocabMatchedByBook.filter((card) => cardHasTag(card, weakTagFilter))
+          : vocabMatchedByBook,
+    [isVocabTrack, vocabQuery, vocabMatchedByBook, weakTagFilter],
   );
   const renderedCards = useMemo(
     () => (isVocabTrack ? visibleCards.slice(0, vocabVisibleCount) : visibleCards),
@@ -413,6 +423,13 @@ export function FlashcardPanel({
       setVocabBookFilter("");
     }
   }, [vocabBookFilter, vocabBookTags]);
+  // 薄弱标签 chip 只在学科闪卡生效；切到单词本或标签消失时清掉过滤，避免看空列表。
+  useEffect(() => {
+    if (!weakTagFilter) return;
+    if (isVocabTrack || !weakTags.some((item) => item.tag === weakTagFilter)) {
+      setWeakTagFilter("");
+    }
+  }, [isVocabTrack, weakTagFilter, weakTags]);
   const jumpToDocWikilink = (target: string) => {
     const docLink = parseDocWikilink(target);
     if (docLink && onOpenDocPage) {
@@ -1889,6 +1906,56 @@ export function FlashcardPanel({
           </button>
         )}
       </div>
+
+      {/* NF-033：薄弱标签 Top3 —— 闪卡页直接给出「先补哪一块知识」，点 chip 只看该标签 */}
+      {!isVocabTrack && weakTags.length > 0 && (
+        <div
+          data-testid="flashcards-weak-tags"
+          className="mt-2 flex flex-wrap items-center gap-1.5 rounded-xl border border-ink-900/[0.08] bg-paper-50/60 px-3 py-2"
+        >
+          <span className="flex items-center gap-1 text-meta font-semibold text-ink-500">
+            <LayersIcon className="h-3.5 w-3.5" />
+            薄弱标签 Top{weakTags.length}
+          </span>
+          {weakTags.map((item, index) => {
+            const active = weakTagFilter === item.tag;
+            return (
+              <button
+                key={item.tag}
+                type="button"
+                data-testid={`flashcards-weak-tag-${index + 1}`}
+                aria-pressed={active}
+                title={`${item.cardCount} 张卡，其中 ${item.overdueCount} 张已逾期`}
+                onClick={() => setWeakTagFilter(active ? "" : item.tag)}
+                className={`inline-flex min-h-[28px] items-center gap-1 rounded-full border px-2 py-0.5 text-meta font-medium transition ${
+                  active
+                    ? "border-vermilion-500/40 bg-vermilion-500/12 text-vermilion-600"
+                    : "border-ink-900/10 bg-paper-50 text-ink-500 hover:border-vermilion-500/30 hover:text-vermilion-600"
+                }`}
+              >
+                #{item.tag}
+                <span className="text-ink-400">{item.cardCount} 张</span>
+                {item.overdueCount > 0 && (
+                  <span className="text-vermilion-600">逾期 {item.overdueCount}</span>
+                )}
+              </button>
+            );
+          })}
+          {weakTagFilter ? (
+            <button
+              type="button"
+              data-testid="flashcards-weak-tag-clear"
+              onClick={() => setWeakTagFilter("")}
+              className="btn-secondary !min-h-[28px] !px-2 !py-0.5 text-meta"
+            >
+              <XIcon className="h-3 w-3" />
+              只看全部
+            </button>
+          ) : (
+            <span className="text-meta text-ink-400">点标签只看这一块</span>
+          )}
+        </div>
+      )}
 
       {reviewError && (
         <p className="mt-2 rounded-xl border border-vermilion-500/20 bg-vermilion-500/[0.06] px-3 py-2 text-meta font-medium text-vermilion-600">

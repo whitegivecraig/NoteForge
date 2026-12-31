@@ -2,6 +2,26 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v2.2.0（2026-12-31）— Linux 桌面版首发：毛玻璃按引擎版本判定 + 字体兜底（次版本）
+
+- **毛玻璃改为按 WebKitGTK 运行时版本判定（`src-tauri/src/commands/system.rs`、`src-tauri/src/lib.rs`、`src/lib/visualEffects.ts`、`src/main.tsx`）**：
+  - 新增 Tauri 命令 `webview_engine_version()`，Linux 侧 `#[link(name = "webkit2gtk-4.1")] extern "C"` 直接读 `webkit_get_major/minor/micro_version()`，**不新增任何 crate**；非 Linux 平台返回 `None`。
+  - 此前的判定按 UA 猜「Linux → 一律兜底」，会把 2.52+ 真能糊的引擎误降级：WSLg（webkit2gtk **2.52.6**）实测弹层背景真模糊（像素渐变锐度 1.99 / meanRGB 146.4,151.2,157.9），强制兜底时为 10.19 / 100.0,108.0,121.2；云主机 2.50.4 则确实不绘制。
+  - 新判定链：`localStorage 覆盖开关 > 引擎自报不支持 > Android/非 Linux 直接 on > Linux 比版本（≥2.52.0 → on，<2.52 或拿不到版本 → off）`；`main.tsx` 首帧先按保守值落地，`invoke("webview_engine_version")` 返回后二次应用，老引擎首帧不会出现半糊状态。
+  - 调试覆盖：`localStorage['noteforge:backdrop-blur'] = 'on' | 'off'`，清空即回到自动判定。
+- **emoji / 中文字体兜底（`tailwind.config.js`）**：`sans` 字体栈尾部补 `"Segoe UI Emoji" / "Noto Color Emoji" / "Apple Color Emoji"`。根因是 Linux（尤其 WSL 最小安装）`fc-list` 里**没有任何彩色 emoji 字体**（119 个字体 0 个 emoji），应用本身渲染正常；装 `fonts-noto-color-emoji` 后知识地图 chips（🔴🟡🟢📘）立即彩色。Linux 侧同时建议装 `fonts-noto-cjk` 保证中文字形完整。
+- **跨平台测试修复（`src-tauri/src/offline_dict.rs`）**：`offline_dict_path_is_isolated_from_main_db` 原先用 Windows 路径字面量，Linux 上 `Path::parent()` 返回空导致失败；改为 `cfg!(windows)` 分支构造 `PathBuf` 并断言 `file_name` / `parent` 关系，双端通过。
+- **Linux 桌面版实机验收（WSLg · Ubuntu 26.04.1 · kernel 6.18 · webkit2gtk 2.52.6）**：GUI 全流程点选核对（首页 / 课程书架 / 笔记 / 知识地图 / 闪卡 / 学期课表 / 弹层毛玻璃）；设置 → 诊断「运行自检」**7 项全过 5 ms**（SQLite 3.55.0 / WAL / FTS5 / trigram）；局域网同步 `8765` + 6 位配对码，重启后自动恢复；Harness 接入页「一键自检 MCP」**stdio 正常 3 ms、12 工具、协议 2025-06-18、书架 20 课程**；跨 OS 双向真实同步（Windows peer → WSL `changedRows 3 / notesInserted 1`，WSL → Windows peer `changedRows 3 / notesInserted 1`，Windows `search_notes` 命中双向写入的两条笔记）。
+- **校验**：`npx tsc -p tsconfig.json --noEmit` 0 错；`qa/pure` **140/140**（新增版本门槛 / 优先级 / `isVersionAtLeast` 断言）；`qa/smoke` **186/186**；`cargo test --offline --lib` **70 passed**（Windows）/ **69 passed**（Linux lib 测试集）。Linux 产物 `.deb` / `.AppImage` 由 `npx tauri build --bundles deb,appimage` 生成。
+
+## v2.1.1（2026-12-31）— 桌面 CSP 收紧 + 闪卡薄弱标签 + 欠账收口（补丁版）
+
+- **「今日下节课 / 课表上课」回到上次阅读的教材（roadmap T5）**：新增纯模块 `src/lib/readerMemory.ts`（`rememberLastReadDoc` / `loadLastReadDocId` / `forgetLastReadDoc`，按课程存 `noteforge:last-doc:<courseId>`，localStorage 失败静默降级）；`DocumentPanel.openDoc` 在真正打开文档时写入记忆；`App.handleJumpToTimetableCourse` 进入课程后若命中该课上次读的书，直接带 `readerRequest` 打开并沿用阅读器自带的页码记忆回到原页，文档已删 / 无记录时只停课程书架。
+- **WebDAV 地址与错误文案清洗（roadmap T11）**：新增 `sanitize_webdav_url`，`load_webdav_settings` 与 `get_lan_client_config` 读取时把非 `http(s)` 地址（只剩主机名、`ftp://`、历史遗留片段）视为未配置，避免把主机名当 URL 拼进 curl 后抛出技术化报错；「仅云端」文档下载失败时 toast 补一句可操作指引（检查 WebDAV 地址与网络，或在存有该 PDF 的设备上点「传云」后再下载）。
+- **桌面端 CSP 收紧（roadmap T10）**：`src-tauri/tauri.conf.json` 由 `"csp": null` 改为白名单——`script-src 'self'`（**不带 `unsafe-eval`**）、`style-src 'self' 'unsafe-inline'`、`img-src 'self' data: blob: https: http:`、`font-src 'self' data:`、`connect-src 'self' ipc: http://ipc.localhost https: http: ws: wss:`、`worker-src 'self' blob:`、`object-src 'none'`；配套 `src/lib/pdfResources.ts` 的 `pdfjsDocumentOptions` 加 `isEvalSupported: false`，让 pdf.js 遇到字体/CMap 时走解释器而非 `new Function`。安装版实测：IPC `list_courses` 正常、CSP 违规 0 条、控制台 0 错误、《27张宇强化36讲》第 11 / 87 页画布深色像素 2.1% 正常出图。
+- **闪卡「薄弱标签 Top3」（NF-033，roadmap T9 的一半）**：新增纯模块 `src/lib/weakTags.ts`（`weakCardScore` = difficulty 1–10 + 逾期天数×0.3（封顶 30 天）+ lapses×0.5；`rankWeakTags` 按标签聚合，排除单词本标签/空标签/同卡重复标签，取前 3；`cardHasTag` 供 chip 过滤）；闪卡页统计条下方新增 chip 区（`#标签 N 张 / 逾期 M`），点 chip 只看该标签、`只看全部` 一键清除，切到单词本轨道或标签消失自动清过滤。
+- **校验**：`npx tsc -p tsconfig.json --noEmit` 0 错；`qa/pure` **140/140**（新增「上次阅读教材」「薄弱标签 Top3」）；`qa/smoke` **186/186**（新增 NF-033 chip 交互断言）；`cargo test --offline --lib` **70 passed**（含新增 `stored_sync_urls_are_sanitized_before_use`）；Windows MSI 9.21 MiB + NSIS 6.58 MiB 已构建并静默安装到本机，验收记录见 `docs/verify-v2.1.1-20261231/report.md`。
+
 ## v2.1.0（2026-12-30）— Linux 云端无头 MCP 服务与桌面客户端（次版本）
 
 - **纯 Rust 无头 `noteforge-mcp`（零 GTK / WebKit2GTK 依赖，`src-tauri/Cargo.toml`、`src-tauri/build.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/db/system.rs`）**：

@@ -1258,6 +1258,43 @@ async function run() {
     );
     await evaluate(`localStorage.removeItem("noteforge:flashcard-track")`);
 
+    // NF-033：闪卡页「薄弱标签 Top3」——c1 的四张卡带「泰勒 / 中值定理 / 导数」标签，
+    // 判断它是按 difficulty + 逾期 + lapses 聚合，而不是简单按卡片数排名。
+    const weakTag = await evaluate(`(() => {
+      const block = document.querySelector('[data-testid="flashcards-weak-tags"]');
+      if (!block) return { present: false };
+      const chips = Array.from(block.querySelectorAll('[data-testid^="flashcards-weak-tag-"]'))
+        .filter((el) => el.dataset.testid !== "flashcards-weak-tag-clear");
+      const before = document.querySelectorAll("article[data-card-id]").length;
+      chips[0]?.click();
+      return {
+        present: true,
+        chipCount: chips.length,
+        labels: chips.map((el) => el.innerText.replace(/\\s+/g, " ")),
+        before,
+        pressed: chips[0]?.getAttribute("aria-pressed"),
+        clearVisible: Boolean(document.querySelector('[data-testid="flashcards-weak-tag-clear"]')),
+      };
+    })()`);
+    await sleep(350);
+    const weakTagAfter = await evaluate(`(() => ({
+      cards: document.querySelectorAll("article[data-card-id]").length,
+      clearVisible: Boolean(document.querySelector('[data-testid="flashcards-weak-tag-clear"]')),
+      pressed: document.querySelector('[data-testid="flashcards-weak-tag-1"]')?.getAttribute("aria-pressed")
+    }))()`);
+    await evaluate(`document.querySelector('[data-testid="flashcards-weak-tag-clear"]')?.click()`);
+    await sleep(250);
+    const weakTagReset = await evaluate(`document.querySelectorAll("article[data-card-id]").length`);
+    check(
+      "v2.2 闪卡「薄弱标签 Top3」（NF-033）：按 difficulty + 逾期 + lapses 聚合，chip ≤3 且点击后只看该标签、可一键清除",
+      weakTag.present && weakTag.chipCount > 0 && weakTag.chipCount <= 3
+        && weakTag.labels.some((t) => t.includes("中值定理")) && weakTag.labels.some((t) => t.includes("泰勒"))
+        && weakTagAfter.clearVisible && weakTagAfter.pressed === "true"
+        && weakTagAfter.cards > 0 && weakTagAfter.cards < weakTag.before
+        && weakTagReset === weakTag.before,
+      JSON.stringify({ weakTag, weakTagAfter, weakTagReset }),
+    );
+
     // 5a (P2-1 / 第⑤条): clicking anywhere on a note card opens the inline editor,
     // while icon buttons, tag chips and the delete confirm stay independent.
     await evaluate(`(() => { const tab = [...document.querySelectorAll("nav button")].find((b) => b.textContent.trim().startsWith("笔记")); tab?.click(); })()`);

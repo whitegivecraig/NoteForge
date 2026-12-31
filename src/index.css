@@ -558,3 +558,56 @@
     page-break-inside: avoid;
   }
 }
+
+/* Backdrop-filter fallback (Linux desktop / WebKitGTK).
+ *
+ * WebKitGTK advertises backdrop-filter but paints it as a no-op inside a real
+ * Tauri window, so every frosted scrim rendered as a flat 40%-alpha tint with no
+ * separation from the page. src/lib/visualEffects.ts puts `nf-no-backdrop` on
+ * <html> when the runtime cannot blur (devtools override:
+ * localStorage['noteforge:backdrop-blur'] = 'on' | 'off'), and this block swaps
+ * the blur for a deeper flat scrim — same layering, no lost legibility.
+ * Windows / macOS / Android keep the real blur. */
+html.nf-no-backdrop [class*="backdrop-blur"] {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* The fallback scrim cannot use --c-ink-900: the dark theme swaps the ink scale
+ * to light text, which would paint a white haze over a dark page. Pin it to a
+ * dedicated near-black so the layer reads the same in both themes. */
+html {
+  --nf-scrim-rgb: 20 34 56;
+}
+
+html.dark {
+  --nf-scrim-rgb: 6 10 16;
+}
+
+html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-ink-900/4"] {
+  background-color: rgb(var(--nf-scrim-rgb) / 0.62) !important;
+}
+
+html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-ink-900/5"] {
+  background-color: rgb(var(--nf-scrim-rgb) / 0.7) !important;
+}
+
+html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-ink-950/"] {
+  background-color: rgb(var(--nf-scrim-rgb) / 0.68) !important;
+}
+
+html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-black/"] {
+  background-color: rgb(0 0 0 / 0.62) !important;
+}
+
+html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-paper-50/9"],
+html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-paper-100/9"] {
+  background-color: rgb(var(--c-paper-50) / 0.98) !important;
+}
+
+/* Panels sitting on a fallback scrim keep a hairline edge so the layer stack
+ * stays readable without the blur cue (outline, so existing shadows survive). */
+html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-paper-"] {
+  outline: 1px solid rgb(var(--c-ink-900) / 0.07);
+  outline-offset: -1px;
+}

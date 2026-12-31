@@ -47,6 +47,10 @@ export function pdfjsDocumentOptions(data: Uint8Array, baseUrl?: string) {
   return {
     data,
     cMapPacked: true,
+    // pdf.js compiles font/CMap helpers with `new Function` when eval is
+    // allowed. The desktop window runs under a strict CSP without
+    // 'unsafe-eval', so opt into the interpreter path instead.
+    isEvalSupported: false,
     ...pdfjsAssetPaths(baseUrl),
   };
 }

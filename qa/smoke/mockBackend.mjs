@@ -74,16 +74,17 @@ export const MOCK_BACKEND = `
     flashcards: (() => {
       const DAY = 86400000;
       const iso = (offsetMs) => new Date(Date.now() + offsetMs).toISOString();
-      const card = (id, courseId, frontMd, due, difficulty, reps, lapses, lastReview, stability) => ({
+      // 标签用于 NF-033「薄弱标签 Top3」：c1 的高难度卡集中在「泰勒」「中值定理」。
+      const card = (id, courseId, frontMd, due, difficulty, reps, lapses, lastReview, stability, tags = []) => ({
         id, courseId, noteId: null, excerptId: null, frontMd, backMd: "答案：" + frontMd,
-        sourceType: "manual", tags: [], state: reps > 0 ? 2 : 0, due, stability, difficulty, reps, lapses,
+        sourceType: "manual", tags, state: reps > 0 ? 2 : 0, due, stability, difficulty, reps, lapses,
         lastReview, createdAt: iso(-20 * DAY), updatedAt: iso(-DAY),
       });
       return [
-        card("f1", "c1", "泰勒公式展开到三阶", iso(-2 * DAY), 7.5, 4, 2, iso(-3 * DAY), 3.2),
-        card("f2", "c1", "导数的定义", iso(-1 * DAY), 6.5, 2, 1, iso(-2 * DAY), 2.1),
-        card("f3", "c1", "拉格朗日中值定理", iso(-1000), 5.5, 1, 0, iso(-1 * DAY), 1.4),
-        card("f4", "c1", "麦克劳林展开", iso(2 * DAY), 4.0, 3, 0, iso(-60 * 1000), 4.8),
+        card("f1", "c1", "泰勒公式展开到三阶", iso(-2 * DAY), 7.5, 4, 2, iso(-3 * DAY), 3.2, ["泰勒", "中值定理"]),
+        card("f2", "c1", "导数的定义", iso(-1 * DAY), 6.5, 2, 1, iso(-2 * DAY), 2.1, ["导数"]),
+        card("f3", "c1", "拉格朗日中值定理", iso(-1000), 5.5, 1, 0, iso(-1 * DAY), 1.4, ["中值定理"]),
+        card("f4", "c1", "麦克劳林展开", iso(2 * DAY), 4.0, 3, 0, iso(-60 * 1000), 4.8, ["泰勒"]),
         card("f5", "c2", "二叉树中序遍历", iso(-1 * DAY), 3.0, 2, 0, iso(-2 * DAY), 2.6),
         card("f6", "c2", "堆排序的稳定性", iso(-1 * DAY), 3.5, 1, 0, iso(-1 * DAY), 1.8),
       ];

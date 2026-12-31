@@ -56,6 +56,19 @@ fn webdav_sync_attachments_enabled(conn: &Connection) -> AppResult<bool> {
     Ok(raw.as_deref() != Some("0"))
 }
 
+/// 旧版本或手工写进 `app_settings` 的地址可能不是 `http(s)`（例如只剩主机名、
+/// `dav.example.com/remote.php`、历史局域网残留）。这类地址一旦被当成 WebDAV 根路径
+/// 使用，curl 只会抛出难以理解的技术报错，因此读取时统一清洗：非 `http(s)` 视为未配置，
+/// 由上层给出「请先配置 WebDAV 服务器地址」。
+fn sanitize_webdav_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn load_webdav_settings(state: &AppState) -> AppResult<(String, String, bool)> {
     let raw: Option<String> = state.db.with_conn(|conn| {
         conn.query_row(
@@ -77,7 +90,7 @@ fn load_webdav_settings(state: &AppState) -> AppResult<(String, String, bool)> {
     };
     let has_password = secrets::get_provider_secret(state.db.path(), WEBDAV_SECRET_ID)?
         .is_some();
-    Ok((url, username, has_password))
+    Ok((sanitize_webdav_url(&url), username, has_password))
 }
 
 #[tauri::command]
@@ -154,6 +167,7 @@ pub fn get_lan_client_config(state: State<'_, AppState>) -> AppResult<LanClientC
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|val| val.get("url").and_then(|u| u.as_str()).map(str::to_string))
         .unwrap_or_default();
+    let url = sanitize_webdav_url(&url);
     let has_password = secrets::get_provider_secret(state.db.path(), LAN_CLIENT_SECRET_ID)?
         .is_some();
     Ok(LanClientConfigView { url, has_password })

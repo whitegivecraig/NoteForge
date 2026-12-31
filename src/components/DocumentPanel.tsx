@@ -24,6 +24,7 @@ import { FlashcardDraftModal } from "./FlashcardDraftModal";
 import { draftFlashcardFromExcerpt } from "../lib/flashcardDrafts";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import { pushBackHandler } from "../lib/backStack";
+import { rememberLastReadDoc } from "../lib/readerMemory";
 import {
   collectHandwritingPages,
   type HandwritingPageEntry,
@@ -246,6 +247,7 @@ export function DocumentPanel({
     doc.localAvailable === false && !doc.filePath.startsWith("scratch://");
 
   const openDoc = (doc: DocumentItem, initialPage?: number) => {
+    rememberLastReadDoc(doc.courseId, doc.id);
     const isPdf = doc.fileType === "pdf" || /\.pdf$/i.test(doc.filePath);
     const isScratch = doc.filePath.startsWith("scratch://");
     if ((isScratch || isPdf) && openNativeInkIfAvailable(doc, initialPage ?? 1)) return;

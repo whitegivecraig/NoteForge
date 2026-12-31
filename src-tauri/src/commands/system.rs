@@ -15,6 +15,48 @@ pub fn get_system_info(state: State<'_, AppState>) -> AppResult<SystemInfo> {
     system::collect_system_info(&state.db)
 }
 
+/// 渲染引擎版本（只有 Linux/WebKitGTK 有值，其余平台为 None）。
+///
+/// 前端用它判断 `backdrop-filter` 到底能不能糊：WebKitGTK 2.52 起在 Tauri
+/// 窗口里真的会合成毛玻璃，2.50 及更早只回报支持但不绘制（表现为「弹层像
+/// 一层平涂」）。UA 里没有这个版本号，所以只能问 Rust。
+#[tauri::command]
+pub fn webview_engine_version() -> Option<String> {
+    platform::webkit_version()
+}
+
+#[cfg(all(target_os = "linux", not(any(target_os = "android", target_os = "ios"))))]
+mod platform {
+    // webkit2gtk 4.1 已经通过 wry 链接进来，这里只借用它的版本号接口。
+    #[link(name = "webkit2gtk-4.1")]
+    extern "C" {
+        fn webkit_get_major_version() -> u32;
+        fn webkit_get_minor_version() -> u32;
+        fn webkit_get_micro_version() -> u32;
+    }
+
+    pub fn webkit_version() -> Option<String> {
+        let (major, minor, micro) = unsafe {
+            (
+                webkit_get_major_version(),
+                webkit_get_minor_version(),
+                webkit_get_micro_version(),
+            )
+        };
+        if major == 0 {
+            return None;
+        }
+        Some(format!("{major}.{minor}.{micro}"))
+    }
+}
+
+#[cfg(not(all(target_os = "linux", not(any(target_os = "android", target_os = "ios")))))]
+mod platform {
+    pub fn webkit_version() -> Option<String> {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn run_db_self_test(state: State<'_, AppState>) -> AppResult<SelfTestReport> {
     // Run on Tauri's blocking pool so the self-test stays responsive even when

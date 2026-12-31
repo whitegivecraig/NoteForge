@@ -85,6 +85,7 @@ import {
 } from "./lib/mistake";
 import { normalizeWebUrl } from "./lib/webHub";
 import { bumpUsage } from "./lib/usageCounters";
+import { loadLastReadDocId } from "./lib/readerMemory";
 import { getAutoSyncEnabled, runHarnessRelaySyncNow, runSyncNow, setAutoSyncEnabled } from "./lib/webdavSync";
 import { requestDocCovers } from "./lib/pdfThumb";
 import {
@@ -383,8 +384,21 @@ export default function App() {
         return;
       }
       enterCourseFolder(targetCourse);
+      // 「今日下节课 / 课表上课」按习惯回到这门课上次读到的那本书（页码由阅读器自带的
+      // noteforge:reader-page 记忆恢复）；没有记录或文档已被删除时只停在课程书架。
+      const lastDocId = loadLastReadDocId(targetCourse.id);
+      const lastDoc = lastDocId
+        ? homeDocuments.find((doc) => doc.id === lastDocId && doc.courseId === targetCourse.id)
+        : undefined;
+      if (lastDoc) {
+        setReaderRequest((prev) => ({
+          docId: lastDoc.id,
+          page: null,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      }
     },
-    [courses, enterCourseFolder, showToast],
+    [courses, enterCourseFolder, homeDocuments, showToast],
   );
 
   // 首页「课程空间 · 快捷选课」：点卡片直接进该课程的文件夹。
@@ -1994,7 +2008,16 @@ export default function App() {
       setDocumentsRefreshKey((key) => key + 1);
       return true;
     } catch (error) {
-      showToast("error", `下载附件失败：${errorMessage(error)}`);
+      const detail = errorMessage(error);
+      // 「仅云端」文档下载失败时，后端可能只给出 curl / HTTP 层说明；
+      // 这里补一句用户能照做的下一步，避免只剩技术术语。
+      const unreachable = /无法连接|连接失败|超时|域名解析|证书|认证失败/.test(detail);
+      showToast(
+        "error",
+        unreachable
+          ? `这份资料只在云端，暂时取不到：${detail}。请检查 WebDAV 地址与网络，或在存有该 PDF 的设备上点「传云」后再下载。`
+          : `下载附件失败：${detail}`,
+      );
       return false;
     }
   };

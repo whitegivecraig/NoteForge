@@ -805,12 +805,15 @@ mod tests {
 
     #[test]
     fn offline_dict_path_is_isolated_from_main_db() {
-        let main_db = Path::new("C:\\Users\\demo\\AppData\\Roaming\\NoteForge\\noteforge.db");
-        let dict_path = offline_dict_path_for_db(main_db);
-        assert_eq!(
-            dict_path,
-            Path::new("C:\\Users\\demo\\AppData\\Roaming\\NoteForge\\offline_dict.db")
-        );
+        // 跨平台：Linux/macOS 没有盘符与反斜杠语义，按当前平台构造真实数据目录再断言
+        let main_db = if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\Users\demo\AppData\Roaming\NoteForge\noteforge.db")
+        } else {
+            std::path::PathBuf::from("/home/demo/.local/share/com.noteforge.zhishu/noteforge.db")
+        };
+        let dict_path = offline_dict_path_for_db(&main_db);
+        assert_eq!(dict_path.file_name().unwrap(), OFFLINE_DICT_FILE_NAME);
+        assert_eq!(dict_path.parent(), main_db.parent());
         assert_ne!(dict_path, main_db);
 
         let memory_path = offline_dict_path_for_db(Path::new(":memory:"));
