@@ -130,6 +130,7 @@ export function SpeakButton({ text, lang, label = "朗读", className }: SpeakBu
         aria-label={speaking ? `${label}（正在朗读，点击停止）` : label}
         aria-pressed={speaking}
         data-tts-state={speaking ? "speaking" : supported ? "idle" : "unsupported"}
+        data-tts-lang={lang ?? ""}
         title={title}
         onClick={handleClick}
         className={`${className ?? "icon-btn"} ${speaking ? "!text-ocean-600" : ""} ${

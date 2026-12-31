@@ -4,6 +4,8 @@ import { SpeakButton } from ".././SpeakButton";
 import { CameraIcon, LoaderIcon, SparkleIcon, XIcon } from ".././Icons";
 import { MISTAKE_REASONS } from "../../lib/mistake";
 import { useDeveloperMode } from "../../lib/useDeveloperMode";
+import { learningLanguageProfile } from "../../lib/learningLanguage";
+import { useLearningLanguage } from "../../lib/useLearningLanguage";
 import {
   readerClipPrompt,
   readerClipTargetLabel,
@@ -489,6 +491,8 @@ export interface ReaderSelectionPanelsDeps {
 }
 
 export function ReaderSelectionPanels(props: ReaderSelectionPanelsDeps) {
+  const learningLanguage = useLearningLanguage();
+  const speechLang = learningLanguageProfile(learningLanguage).ttsLang;
   const {
     selectedText,
     selectionNotice,
@@ -650,7 +654,7 @@ export function ReaderSelectionPanels(props: ReaderSelectionPanelsDeps) {
                         {quickLookupMode === "word" && (
                           <SpeakButton
                             text={quickLookupResult?.word || selectedText.trim()}
-                            lang="en-US"
+                            lang={speechLang}
                             label={`朗读单词 ${quickLookupResult?.word || selectedText.trim()}`}
                             className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
                           />

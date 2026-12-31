@@ -484,4 +484,197 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
   );
   await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
   await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel closed after reliability");
+
+  // ---------------------------------------------------------------------
+  // E v2.5.0 Batch 7：「英语学习」泛化为「外语学习」——切语种后入口/文案/朗读 lang 生效，切回 en 完全还原
+  // ---------------------------------------------------------------------
+  const pickLearningLanguage = async (lang) => {
+    await evaluate(`(() => {
+      const sel = document.querySelector('[data-testid="learning-language-select"]');
+      if (!sel) return;
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set;
+      setter.call(sel, ${JSON.stringify(lang)});
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitFor(`localStorage.getItem("noteforge:learning-language") === ${JSON.stringify(lang)}`, `v2.5 learning language -> ${lang}`);
+  };
+  await openSettingsPreferences();
+  const langInitial = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="learning-language-panel"]');
+    const sel = document.querySelector('[data-testid="learning-language-select"]');
+    return {
+      exists: Boolean(panel),
+      value: sel?.value || "",
+      options: [...(sel?.querySelectorAll("option") || [])].map((o) => o.textContent.trim()),
+      hint: (document.querySelector('[data-testid="learning-language-hint"]')?.textContent || "").trim(),
+    };
+  })()`);
+  // 切日语
+  await pickLearningLanguage("ja");
+  const langJaHint = await evaluate(`(document.querySelector('[data-testid="learning-language-hint"]')?.textContent || "").trim()`);
+  await closeSettings();
+  await navigate();
+  await enterCourseAll("v2.5 ja");
+  await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="home-page"]')`, "v2.5 home before ja vocab");
+  await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="vocab-center"]')`, "v2.5 vocab center ja");
+  await sleep(150);
+  const jaVocab = await evaluate(`(() => {
+    const center = document.querySelector('[data-testid="vocab-center"]');
+    const text = (center?.innerText || "").replace(/\\s+/g, " ");
+    return {
+      title: (document.querySelector('[data-testid="vocab-center-title"]')?.textContent || "").trim(),
+      tabs: [...(center?.querySelectorAll('[role="tab"]') || [])].map((b) => (b.textContent || "").trim()),
+      aria: center?.querySelector('[role="tablist"]')?.getAttribute("aria-label") || "",
+      text: text.slice(0, 400),
+      hasEnglishResidue: /英语|英文/.test(text),
+    };
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="article-reader-title"]')`, "v2.5 ja reading title");
+  await sleep(120);
+  // 导入一段日文并点词，触发查词层的朗读按钮，断言朗读 lang=ja-JP
+  await evaluate(`document.querySelector('[data-testid="article-add-toggle"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="article-import-textarea"]')`, "v2.5 ja article import panel");
+  await evaluate(`(() => {
+    const title = document.querySelector('input[aria-label="文章标题"]');
+    const setInput = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    setInput.call(title, "日本語の読解");
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    const area = document.querySelector('[data-testid="article-import-textarea"]');
+    const setArea = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    setArea.call(area, "好奇心は学習の原動力です。\\n\\n記憶の仕組みを理解しましょう。");
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="article-import-save"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="article-paragraph-0"] [data-testid^="article-word-"]')`, "v2.5 ja article tokens");
+  await evaluate(`document.querySelector('[data-testid="article-paragraph-0"] [data-testid^="article-word-"]')?.click()`);
+  await waitFor(`document.querySelector('[data-tts-lang]')`, "v2.5 ja speak button");
+  await sleep(120);
+  const jaReading = await evaluate(`(() => {
+    const reader = document.querySelector('[data-testid="article-reader"]');
+    const text = (reader?.innerText || "").replace(/\\s+/g, " ");
+    return {
+      title: (document.querySelector('[data-testid="article-reader-title"]')?.textContent || "").trim(),
+      speakLangs: [...new Set([...document.querySelectorAll('[data-tts-lang]')].map((b) => b.getAttribute("data-tts-lang")).filter(Boolean))],
+      text: text.slice(0, 400),
+      hasEnglishResidue: /英语|英文/.test(text),
+    };
+  })()`);
+  check(
+    "v2.5.0 E1 设置 → 偏好「学习语种」默认英语；切到日语后单词本中心入口标题/页签/aria-label 变为外语学习与日文精读，页面无「英语/英文」残留，朗读按钮 lang=ja-JP",
+    langInitial.exists
+      && langInitial.value === "en"
+      && langInitial.options.join(",") === "英语,日语,俄语,德语"
+      && langInitial.hint.includes("英语") && langInitial.hint.includes("en-US")
+      && langJaHint.includes("日语") && langJaHint.includes("ja-JP") && langJaHint.includes("暂无本地词典")
+      && jaVocab.title === "外语学习中心"
+      && jaVocab.tabs.join("|") === "背单词|日文精读"
+      && jaVocab.aria === "外语学习子页签"
+      && !jaVocab.hasEnglishResidue
+      && jaReading.title === "日文精读"
+      && jaReading.speakLangs.includes("ja-JP")
+      && !jaReading.hasEnglishResidue,
+    JSON.stringify({ langInitial, langJaHint, jaVocab, jaReading }),
+  );
+
+  // 切德语
+  await navigate();
+  await openSettingsPreferences();
+  await pickLearningLanguage("de");
+  await closeSettings();
+  await enterCourseAll("v2.5 de");
+  await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="home-page"]')`, "v2.5 home before de vocab");
+  await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="vocab-center"]')`, "v2.5 vocab center de");
+  await sleep(120);
+  const deVocab = await evaluate(`(() => {
+    const center = document.querySelector('[data-testid="vocab-center"]');
+    return {
+      title: (document.querySelector('[data-testid="vocab-center-title"]')?.textContent || "").trim(),
+      tabs: [...(center?.querySelectorAll('[role="tab"]') || [])].map((b) => (b.textContent || "").trim()),
+      hasEnglishResidue: /英语|英文/.test((center?.innerText || "").replace(/\\s+/g, " ")),
+    };
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="article-reader-title"]')`, "v2.5 de reading title");
+  await sleep(120);
+  await evaluate(`document.querySelector('[data-testid="article-add-toggle"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="article-import-textarea"]')`, "v2.5 de article import panel");
+  await evaluate(`(() => {
+    const title = document.querySelector('input[aria-label="文章标题"]');
+    const setInput = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    setInput.call(title, "Deutsche Übung");
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    const area = document.querySelector('[data-testid="article-import-textarea"]');
+    const setArea = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    setArea.call(area, "Lernen erfordert Aufmerksamkeit und Übung.\\n\\nÜbung macht den Meister.");
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="article-import-save"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="article-paragraph-0"] [data-testid^="article-word-"]')`, "v2.5 de article tokens");
+  await evaluate(`document.querySelector('[data-testid="article-paragraph-0"] [data-testid^="article-word-"]')?.click()`);
+  await waitFor(`document.querySelector('[data-tts-lang]')`, "v2.5 de speak button");
+  await sleep(120);
+  const deReading = await evaluate(`(() => {
+    const reader = document.querySelector('[data-testid="article-reader"]');
+    return {
+      title: (document.querySelector('[data-testid="article-reader-title"]')?.textContent || "").trim(),
+      speakLangs: [...new Set([...document.querySelectorAll('[data-tts-lang]')].map((b) => b.getAttribute("data-tts-lang")).filter(Boolean))],
+      hasEnglishResidue: /英语|英文/.test((reader?.innerText || "").replace(/\\s+/g, " ")),
+    };
+  })()`);
+  check(
+    "v2.5.0 E2 切到德语后入口标题「外语学习中心」/页签「德文精读」、朗读 lang=de-DE，且无「英语/英文」残留",
+    deVocab.title === "外语学习中心"
+      && deVocab.tabs.join("|") === "背单词|德文精读"
+      && !deVocab.hasEnglishResidue
+      && deReading.title === "德文精读"
+      && deReading.speakLangs.includes("de-DE")
+      && !deReading.hasEnglishResidue,
+    JSON.stringify({ deVocab, deReading }),
+  );
+
+  // 切回英语：完全还原默认文案
+  await navigate();
+  await openSettingsPreferences();
+  await pickLearningLanguage("en");
+  await closeSettings();
+  await enterCourseAll("v2.5 en");
+  await evaluate(`document.querySelector('[data-testid="course-back-home"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="home-page"]')`, "v2.5 home before en vocab");
+  await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="vocab-center"]')`, "v2.5 vocab center en restored");
+  await sleep(120);
+  const enVocab = await evaluate(`(() => {
+    const center = document.querySelector('[data-testid="vocab-center"]');
+    return {
+      title: (document.querySelector('[data-testid="vocab-center-title"]')?.textContent || "").trim(),
+      tabs: [...(center?.querySelectorAll('[role="tab"]') || [])].map((b) => (b.textContent || "").trim()),
+      aria: center?.querySelector('[role="tablist"]')?.getAttribute("aria-label") || "",
+      subtitle: (center?.querySelector("h2 + p")?.textContent || "").trim(),
+    };
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="article-reader-title"]')`, "v2.5 en reading title restored");
+  await sleep(120);
+  await evaluate(`document.querySelector('[data-testid="article-paragraph-0"] [data-testid^="article-word-"]')?.click()`);
+  await waitFor(`document.querySelector('[data-tts-lang]')`, "v2.5 en speak button restored");
+  await sleep(120);
+  const enReading = await evaluate(`(() => ({
+    title: (document.querySelector('[data-testid="article-reader-title"]')?.textContent || "").trim(),
+    speakLangs: [...new Set([...document.querySelectorAll('[data-tts-lang]')].map((b) => b.getAttribute("data-tts-lang")).filter(Boolean))],
+  }))()`);
+  check(
+    "v2.5.0 E3 切回英语后完全还原：单词本中心 / 背单词|英文精读 / 单词本子页签 / 英文精读 / 朗读 lang=en-US",
+    enVocab.title === "单词本中心"
+      && enVocab.tabs.join("|") === "背单词|英文精读"
+      && enVocab.aria === "单词本子页签"
+      && enVocab.subtitle === "背单词与英文精读都在这里，和课程空间互不干扰"
+      && enReading.title === "英文精读"
+      && enReading.speakLangs.includes("en-US"),
+    JSON.stringify({ enVocab, enReading }),
+  );
 }

@@ -1,5 +1,13 @@
 import type { Flashcard, OfflineDictEntry } from "./api";
 import {
+  isTargetSingleWord,
+  learningLanguageProfile,
+  looksTargetText,
+  readLearningLanguage,
+  targetWordRegexSource,
+  type LearningLanguageId,
+} from "./learningLanguage.ts";
+import {
   isVocabCard,
   parseVocabEntry,
   vocabWordForms,
@@ -75,14 +83,14 @@ export function hasChinese(text: string): boolean {
   return CJK_RE.test(text);
 }
 
-/** 规范英文单词：小写、统一撇号、去掉首尾非字母。 */
+/** 规范待查词：小写、统一撇号、去掉首尾非字母（支持外语字母，含日语长音符 ー）。 */
 export function normalizeLookupWord(raw: string): string {
   return String(raw ?? "")
     .trim()
     .toLowerCase()
     .replace(/[\u2018\u2019]/g, "'")
-    .replace(/^[^a-z]+/, "")
-    .replace(/[^a-z'-]+$/, "");
+    .replace(/^[^\p{L}]+/u, "")
+    .replace(/[^\p{L}'\u30fc-]+$/u, "");
 }
 
 /** 简单词形归并：复数 / 过去式 / 进行时 / 副词等，用于生词高亮与本地命中。 */
@@ -380,14 +388,16 @@ async function aiExplainWord(
   word: string,
   contextSentence: string,
   providers?: LookupProviders,
+  language: LearningLanguageId = readLearningLanguage(),
 ): Promise<{ parsed: ParsedAiWord; providerName: string }> {
   const provider = await resolveAiProvider(providers);
   if (!provider || !providers?.aiChat) {
     throw new Error("还没配置 AI 模型：请先到「AI 助教」添加模型后再试");
   }
+  const profile = learningLanguageProfile(language);
   const prompt = [
-    "你是英语学习词典与精读老师。根据单词与它所在的句子，只输出一个 JSON 对象，不要代码块与解释：",
-    '{"phonetic":"含斜杠的国际音标","partOfSpeech":"n. / v. / adj. 等","meaning":"结合该语境的中文释义，简明 30 字内","exampleTranslation":"所在句子的中文翻译"}',
+    `${profile.aiWordPromptPrefix}。根据单词与它所在的句子，只输出一个 JSON 对象，不要代码块与解释：`,
+    `{"phonetic":"${profile.aiPhoneticHint}","partOfSpeech":"n. / v. / adj. 等","meaning":"结合该语境的中文释义，简明 30 字内","exampleTranslation":"所在句子的中文翻译"}`,
     `单词：${word}`,
     `所在句子：${contextSentence.trim() || "（无，按常见义项解释）"}`,
   ].join("\n");
@@ -413,10 +423,12 @@ export async function lookupWordWithAiContext(
   providers?: LookupProviders,
   base?: WordLookupResult | null,
   store: CacheStore | null = defaultStore(),
+  language: LearningLanguageId = readLearningLanguage(),
 ): Promise<WordLookupResult> {
   const normalized = normalizeLookupWord(word);
-  if (!normalized) throw new Error("请输入要查询的英文单词");
-  const { parsed } = await aiExplainWord(normalized, contextSentence, providers);
+  const profile = learningLanguageProfile(language);
+  if (!normalized) throw new Error(`请输入要查询的${profile.wordNoun}`);
+  const { parsed } = await aiExplainWord(normalized, contextSentence, providers, language);
   const definitions = base?.definitions?.length ? [...base.definitions] : [];
   if (parsed.partOfSpeech || parsed.meaning) {
     definitions.unshift({
@@ -537,16 +549,19 @@ export async function lookupWord(
   existingVocabCards: readonly Flashcard[],
   providers?: LookupProviders,
   store: CacheStore | null = defaultStore(),
+  language: LearningLanguageId = readLearningLanguage(),
 ): Promise<WordLookupResult> {
   const normalized = normalizeLookupWord(word);
-  if (!normalized) throw new Error("请输入要查询的英文单词");
+  const profile = learningLanguageProfile(language);
+  const isEnglish = language === "en";
+  if (!normalized) throw new Error(`请输入要查询的${profile.wordNoun}`);
 
   // 1. 本地生词本优先，0ms 命中
   const local = findLocalVocabCard(normalized, existingVocabCards);
   if (local) return local;
 
-  // 2. 本地离线英汉词典（offline_dict.db，秒出音标 + 中文释义，不联网、不花 API 费）
-  if (providers?.lookupOfflineDict) {
+  // 2. 本地离线英汉词典（offline_dict.db，仅英语可用；其它语种降级走 AI / 在线词典）
+  if (isEnglish && providers?.lookupOfflineDict) {
     try {
       const entry = await providers.lookupOfflineDict(normalized);
       const offline = offlineEntryToLookupResult(normalized, entry, contextSentence);
@@ -560,9 +575,9 @@ export async function lookupWord(
   const cached = readCachedWord(normalized, store);
   if (cached) return cached;
 
-  // 4. 免费在线词典
+  // 4. 免费在线词典（Free Dictionary API 仅英语可用）
   let onlineError = "";
-  if (providers?.lookupOnline) {
+  if (isEnglish && providers?.lookupOnline) {
     try {
       const raw = await providers.lookupOnline(normalized);
       const parsed = parseDictionaryApiJson(raw);
@@ -583,7 +598,12 @@ export async function lookupWord(
           const provider = await resolveAiProvider(providers);
           if (provider) {
             try {
-              const { parsed: aiParsed } = await aiExplainWord(normalized, contextSentence, providers);
+              const { parsed: aiParsed } = await aiExplainWord(
+                normalized,
+                contextSentence,
+                providers,
+                language,
+              );
               result = {
                 ...result,
                 phonetic: result.phonetic || aiParsed.phonetic,
@@ -622,7 +642,10 @@ export async function lookupWord(
   const provider = await resolveAiProvider(providers);
   if (provider) {
     try {
-      const { parsed } = await aiExplainWord(normalized, contextSentence, providers);
+      const { parsed } = await aiExplainWord(normalized, contextSentence, providers, language);
+      const notices: string[] = [];
+      if (parsed.exampleTranslation) notices.push(`语境翻译：${parsed.exampleTranslation}`);
+      if (profile.offlineDictNotice) notices.push(profile.offlineDictNotice);
       const result: WordLookupResult = {
         word: normalized,
         phonetic: parsed.phonetic,
@@ -637,7 +660,7 @@ export async function lookupWord(
         examples: contextSentence.trim() ? [contextSentence.trim()] : [],
         source: "ai",
         aiEnhanced: true,
-        notice: parsed.exampleTranslation ? `语境翻译：${parsed.exampleTranslation}` : undefined,
+        notice: notices.length > 0 ? notices.join(" · ") : undefined,
       };
       writeDictCache(normalized, result, store);
       return result;
@@ -647,6 +670,11 @@ export async function lookupWord(
     }
   }
 
+  if (!isEnglish) {
+    throw new Error(
+      `暂无本地词典（离线词典与本地词书尚未接入该语种），请到「AI 助教」配置模型后查询${profile.wordNoun}`,
+    );
+  }
   throw new Error(
     onlineError
       ? `${onlineError}；可到「AI 助教」配置模型后使用 AI 语境释义`
@@ -721,9 +749,11 @@ function splitSentences(paragraph: string): string[] {
   return out.length > 0 ? out : [paragraph];
 }
 
-const WORD_RE = /[A-Za-z]+(?:['\u2019-][A-Za-z]+)*/g;
-
-export function tokenizeArticleParagraphs(text: string): ArticleParagraph[] {
+export function tokenizeArticleParagraphs(
+  text: string,
+  language: LearningLanguageId = readLearningLanguage(),
+): ArticleParagraph[] {
+  const wordRe = new RegExp(targetWordRegexSource(language), "g");
   const normalized = String(text ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
   const rawParagraphs = normalized
     .split(/\n[ \t]*\n+/)
@@ -736,9 +766,9 @@ export function tokenizeArticleParagraphs(text: string): ArticleParagraph[] {
     sentences.forEach((sentence, sentenceIndex) => {
       const trimmedSentence = sentence.trim();
       let lastIndex = 0;
-      WORD_RE.lastIndex = 0;
+      wordRe.lastIndex = 0;
       let match: RegExpExecArray | null;
-      while ((match = WORD_RE.exec(sentence)) !== null) {
+      while ((match = wordRe.exec(sentence)) !== null) {
         if (match.index > lastIndex) {
           tokens.push({ type: "text", text: sentence.slice(lastIndex, match.index) });
         }
@@ -764,20 +794,20 @@ export function tokenizeArticleParagraphs(text: string): ArticleParagraph[] {
   });
 }
 
-/** 判断选中的文本是否为单个英文单词（用于阅读器划词「查词」入口）。 */
-export function isSingleEnglishWord(text: string): boolean {
-  const trimmed = String(text ?? "").trim();
-  if (!trimmed || trimmed.length > 48) return false;
-  return /^[A-Za-z]+(?:['\u2019-][A-Za-z]+)*$/.test(trimmed);
+/** 判断选中的文本是否为当前学习语种的单个单词（en 路径与旧 isSingleEnglishWord 逐字一致）。 */
+export function isSingleEnglishWord(
+  text: string,
+  language: LearningLanguageId = readLearningLanguage(),
+): boolean {
+  return isTargetSingleWord(text, language);
 }
 
-/** 判断选中内容是否主要为英文（用于阅读器划词「翻译」入口）。 */
-export function looksEnglishText(text: string): boolean {
-  const trimmed = String(text ?? "").trim();
-  if (!trimmed) return false;
-  const letters = (trimmed.match(/[A-Za-z]/g) ?? []).length;
-  const cjk = (trimmed.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
-  return letters >= 4 && letters > cjk * 2;
+/** 判断选中内容是否主要为当前学习语种（en 路径与旧 looksEnglishText 逐字一致）。 */
+export function looksEnglishText(
+  text: string,
+  language: LearningLanguageId = readLearningLanguage(),
+): boolean {
+  return looksTargetText(text, language);
 }
 
 // ---------------------------------------------------------------------------
@@ -956,11 +986,33 @@ export function writingLevelLabel(level: string): string {
 }
 
 /** 构造写作 / 翻译批改 Prompt（自带 AI 与免费网页 AI 共用）。 */
-export function buildWritingCorrectionPrompt(text: string, level: string): string {
+export function buildWritingCorrectionPrompt(
+  text: string,
+  level: string,
+  language: LearningLanguageId = readLearningLanguage(),
+): string {
   const label = writingLevelLabel(level);
   const body = String(text ?? "").trim();
+  const profile = learningLanguageProfile(language);
+  if (language === "en") {
+    return [
+      `你是资深的英语写作与翻译批改老师，请按「${label}」评分标准批改下面的英文习作。`,
+      "请用 Markdown 输出，结构固定为：",
+      "## 总评",
+      "（给出整体档次 / 预估分数、优点与最关键的 2 个提升点）",
+      "## 逐句修改对照",
+      "（逐句列出：原句 → 修改后句子，并用一句话说明原因）",
+      "## 地道表达",
+      "（用 `- **表达**：中文释义与用法` 列出 3-6 个可替换的地道表达）",
+      "## 提分建议",
+      "（给出 3 条可执行的练习建议）",
+      "",
+      "英文习作：",
+      body || "（未提供正文）",
+    ].join("\n");
+  }
   return [
-    `你是资深的英语写作与翻译批改老师，请按「${label}」评分标准批改下面的英文习作。`,
+    `你是资深的${profile.label}写作与翻译批改老师，请按「${profile.writingStandard}」（参考档位：${label}）批改下面的${profile.shortName}习作。`,
     "请用 Markdown 输出，结构固定为：",
     "## 总评",
     "（给出整体档次 / 预估分数、优点与最关键的 2 个提升点）",
@@ -971,7 +1023,7 @@ export function buildWritingCorrectionPrompt(text: string, level: string): strin
     "## 提分建议",
     "（给出 3 条可执行的练习建议）",
     "",
-    "英文习作：",
+    `${profile.shortName}习作：`,
     body || "（未提供正文）",
   ].join("\n");
 }

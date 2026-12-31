@@ -4,6 +4,13 @@ import type { ThemeMode } from "../lib/theme";
 import { FONT_SCALE_OPTIONS, type FontScale } from "../lib/fontScale";
 import { BellIcon, MonitorIcon, MoonIcon, SparkleIcon, SunIcon } from "./Icons";
 import { SetupChoicesPanel } from "./SetupChoicesPanel";
+import {
+  LEARNING_LANGUAGES,
+  learningLanguageProfile,
+  normalizeLearningLanguage,
+  saveLearningLanguage,
+} from "../lib/learningLanguage";
+import { useLearningLanguage } from "../lib/useLearningLanguage";
 
 interface PreferencesPanelProps {
   themeMode: ThemeMode;
@@ -50,6 +57,8 @@ export function PreferencesPanel({
   onOpenConnectGuide,
   onToast,
 }: PreferencesPanelProps) {
+  const learningLanguage = useLearningLanguage();
+  const learningProfile = learningLanguageProfile(learningLanguage);
   return (
     <div className="space-y-3">
       <SetupChoicesPanel
@@ -234,6 +243,49 @@ export function PreferencesPanel({
             {developerMode ? "已开启" : "未开启"}
           </label>
         </div>
+      </section>
+
+      <section
+        className="card p-4 sm:p-5"
+        aria-labelledby="settings-learning-language-heading"
+        data-testid="learning-language-panel"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2
+              id="settings-learning-language-heading"
+              className="font-display text-lg font-bold leading-tight text-ink-900"
+            >
+              学习语种
+            </h2>
+            <p className="mt-0.5 text-xs leading-relaxed text-ink-400">
+              默认英语；切换后单词本中心的精读、朗读、查词与写作批改提示词都按所选语种调整。
+              仅保存在本机，不同步、不上传。离线英汉词典、英语词频与本地词书仅英语可用，其它语种走 AI / 在线词典并会明确提示。
+            </p>
+          </div>
+          <label className="flex shrink-0 items-center gap-2 text-label font-semibold text-ink-700">
+            <span className="sr-only">学习语种</span>
+            <select
+              data-testid="learning-language-select"
+              value={learningLanguage}
+              onChange={(event) => {
+                const next = saveLearningLanguage(normalizeLearningLanguage(event.target.value));
+                onToast?.("info", `学习语种已切换为${learningLanguageProfile(next).label}`);
+              }}
+              className="field !w-auto !py-1.5 text-xs"
+            >
+              {LEARNING_LANGUAGES.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <p className="mt-1.5 text-meta text-ink-500" data-testid="learning-language-hint">
+          当前：{learningProfile.label} · 精读「{learningProfile.readingTab}」 · 朗读 {learningProfile.ttsLang}
+          {!learningProfile.hasOfflineEnglishAssets && " · 暂无本地词典（离线词典暂未接入该语种）"}
+        </p>
       </section>
 
       <section

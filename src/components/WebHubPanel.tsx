@@ -11,6 +11,8 @@ import { api } from "../lib/api";
 import { errorMessage } from "../lib/format";
 import { MISTAKE_REASONS, buildMistakeNoteDraft } from "../lib/mistake";
 import { extractReadableMarkdownFromHtml } from "../lib/webClipper";
+import { learningLanguageProfile } from "../lib/learningLanguage";
+import { useLearningLanguage } from "../lib/useLearningLanguage";
 import {
   WEB_CATEGORY_META,
   deleteWebBookmark,
@@ -78,6 +80,8 @@ export function WebHubPanel({
   onHarnessChanged,
   onSendToReading,
 }: WebHubPanelProps) {
+  const learningLanguage = useLearningLanguage();
+  const langProfile = learningLanguageProfile(learningLanguage);
   const [bookmarks, setBookmarks] = useState<WebSiteBookmark[]>(() => loadWebBookmarks());
   const [category, setCategory] = useState<WebSiteCategory | "all">("all");
   const [query, setQuery] = useState("");
@@ -177,7 +181,7 @@ export function WebHubPanel({
     setClipUrlError(null);
     try {
       const html = await api.fetchTimetableUrl(normalized);
-      const extracted = extractReadableMarkdownFromHtml(html, normalized);
+      const extracted = extractReadableMarkdownFromHtml(html, normalized, learningLanguage);
       setClippedPage({ ...extracted, sourceUrl: normalized });
     } catch (error) {
       setClipUrlError(errorMessage(error));
@@ -819,7 +823,7 @@ export function WebHubPanel({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="truncate text-xs font-semibold text-ink-800">{clippedPage.title}</p>
                 <span className="rounded bg-ocean-500/10 px-1.5 py-0.5 text-meta font-semibold text-ocean-700">
-                  {clippedPage.isMostlyEnglish ? "英文为主" : "非英文为主"}
+                  {clippedPage.isMostlyEnglish ? langProfile.clipLabelOk.replace(" · 可送入精读", "") : langProfile.clipLabelReject}
                 </span>
               </div>
               <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-paper-100/60 px-2.5 py-2 text-meta leading-relaxed text-ink-600">

@@ -13,6 +13,8 @@ import { errorMessage, formatRelativeTime } from "../lib/format";
 import { parseDocWikilink } from "../lib/harness";
 import { cardHasTag, rankWeakTags } from "../lib/weakTags";
 import { useIsLgViewport } from "../lib/useMediaQuery";
+import { learningLanguageProfile } from "../lib/learningLanguage";
+import { useLearningLanguage } from "../lib/useLearningLanguage";
 import { useDoubleConfirmDelete } from "../lib/useDoubleConfirmDelete";
 import {
   VOCAB_IMPORT_LIMIT,
@@ -193,6 +195,8 @@ export function FlashcardPanel({
   // 不再读取旧 localStorage「noteforge:flashcard-track」残留值。
   const track: FlashcardTrack = forceVocabTrack ? "vocab" : "cards";
   const isLgViewport = useIsLgViewport();
+  const learningLanguage = useLearningLanguage();
+  const langProfile = learningLanguageProfile(learningLanguage);
   const isVocabTrack = track === "vocab";
   const [wordJump, setWordJump] = useState<{ cardId: string; nonce: number } | null>(null);
   const [vocabQuery, setVocabQuery] = useState("");
@@ -599,7 +603,7 @@ export function FlashcardPanel({
       setImportError(
         extracted.existingCount > 0
           ? `文章里识别到的 ${extracted.existingCount} 个词都已经在单词本里了`
-          : "没有从文本里提取到新的英文生词，请粘贴英文段落或上传英文文章",
+          : langProfile.wordExtractEmptyHint,
       );
       return;
     }
@@ -1434,7 +1438,7 @@ export function FlashcardPanel({
                 ? "直接粘贴单词清单：每行一个词，或写「word - 释义」「word /音标/ 释义」、CSV / JSON；裸单词会自动标「待补充释义」，后续可交给 Harness 补全并生成近义词对比。"
                 : importMode === "url"
                   ? "从开源词表直链（仅 http/https）拉取并在本地解析：支持 JSON / CSV / TSV / Anki 文本；预览去重后一键批量建卡，本应用不内置任何版权词库。"
-                  : "粘贴任意英文文章或上传 .txt/.md，自动抓取生词并保留原文语境例句，勾选后一键入词卡。"}
+                  : langProfile.vocabPasteHint}
           </p>
 
           {importMode !== "article" && (
@@ -1546,7 +1550,7 @@ export function FlashcardPanel({
                   setArticleText(event.target.value);
                   if (importError) setImportError(null);
                 }}
-                placeholder="粘贴一段英文文章、论文摘要或阅读材料，系统会自动提取生词并附带原文例句…"
+                placeholder={langProfile.vocabPastePlaceholder}
                 className="field w-full resize-y text-xs leading-relaxed"
               />
               <div className="flex flex-wrap items-center justify-between gap-2">

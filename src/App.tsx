@@ -99,6 +99,8 @@ import {
 import { readFontScale, saveFontScale, type FontScale } from "./lib/fontScale";
 import { readDeveloperMode, saveDeveloperMode } from "./lib/developerMode";
 import { useDeveloperMode } from "./lib/useDeveloperMode";
+import { learningLanguageProfile } from "./lib/learningLanguage";
+import { useLearningLanguage } from "./lib/useLearningLanguage";
 import { harnessQuestionQueuedToast, readerSendFailedPrefix } from "./lib/uiLabels";
 import { isOnboardingDone, markOnboardingDone } from "./lib/onboarding";
 import { shouldOverlaySidebar, phoneTabActive, type PhoneTabId } from "./lib/layoutMode";
@@ -234,6 +236,8 @@ export default function App() {
   const [fontScale, setFontScale] = useState<FontScale>(() => readFontScale());
   // v2.5.0 渐进式披露：默认学习模式 / Developer 模式（本机开关，不参与同步）。
   const developerMode = useDeveloperMode();
+  const learningLanguage = useLearningLanguage();
+  const learningProfile = learningLanguageProfile(learningLanguage);
   // v1.1.1 first-run onboarding — shown once, reopenable from 设置 → 偏好.
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !isOnboardingDone());
   const [pendingLinkedSync, setPendingLinkedSync] = useState<{
@@ -1796,12 +1800,12 @@ export default function App() {
       setVocabSection("reading");
       setSplitMode(false);
       setSidebarOpen(false);
-      showToast("success", `已把「${article.title}」送入英文精读`);
+      showToast("success", `已把「${article.title}」送入${learningProfile.readingLabel}`);
     },
-    [showToast],
+    [showToast, learningProfile.readingLabel],
   );
 
-  // v2.0 Batch 3：PDF 阅读器「本页精读」→ 带原文锚点送入英文精读
+  // v2.0 Batch 3：PDF 阅读器「本页精读」→ 带原文锚点送入精读
   const handleSendPdfPageToReading = useCallback(
     (payload: { documentId: string; title: string; content: string; pageNumber: number }) => {
       const trimmed = payload.content.trim();
@@ -1831,16 +1835,16 @@ export default function App() {
         window.localStorage.setItem("noteforge:reading_articles:v1", JSON.stringify(next));
         window.localStorage.setItem("noteforge:reading_current:v1", article.id);
       } catch {
-        showToast("error", "写入英文精读文章失败");
+        showToast("error", `写入${learningProfile.readingLabel}文章失败`);
         return;
       }
       setViewMode("vocab");
       setVocabSection("reading");
       setSplitMode(false);
       setSidebarOpen(false);
-      showToast("success", `已把「${article.title}」送入英文精读`);
+      showToast("success", `已把「${article.title}」送入${learningProfile.readingLabel}`);
     },
-    [showToast],
+    [showToast, learningProfile.readingLabel],
   );
 
   const handleSaveDigestNote = useCallback(
@@ -2838,17 +2842,18 @@ export default function App() {
                       <BookOpenIcon className="h-4 w-4" />
                     </span>
                     <div className="min-w-0">
-                      <h2 className="font-display text-lg font-bold leading-tight text-ink-900">
-                        单词本中心
+                      <h2
+                        className="font-display text-lg font-bold leading-tight text-ink-900"
+                        data-testid="vocab-center-title"
+                      >
+                        {learningProfile.hubTitle}
                       </h2>
-                      <p className="text-meta text-ink-400">
-                        背单词与英文精读都在这里，和课程空间互不干扰
-                      </p>
+                      <p className="text-meta text-ink-400">{learningProfile.hubSubtitle}</p>
                     </div>
                   </div>
                   <div
                     role="tablist"
-                    aria-label="单词本子页签"
+                    aria-label={learningLanguage === "en" ? "单词本子页签" : "外语学习子页签"}
                     className="flex gap-0.5 rounded-xl border border-ink-900/10 bg-paper-50/80 p-0.5"
                   >
                     <button
@@ -2863,7 +2868,7 @@ export default function App() {
                           : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
                       }`}
                     >
-                      背单词
+                      {learningProfile.practiceTab}
                     </button>
                     <button
                       type="button"
@@ -2877,7 +2882,7 @@ export default function App() {
                           : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
                       }`}
                     >
-                      英文精读
+                      {learningProfile.readingTab}
                     </button>
                   </div>
                 </div>

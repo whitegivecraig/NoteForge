@@ -4,6 +4,11 @@
  * 并判断正文是否以英文为主。不依赖 React / Tauri，便于 qa/pure.mjs 直接用 Node 运行。
  */
 
+import {
+  isMostlyTargetLanguage,
+  type LearningLanguageId,
+} from "./learningLanguage.ts";
+
 export interface ClippedWebPage {
   title: string;
   markdown: string;
@@ -332,15 +337,13 @@ function htmlFragmentToMarkdown(html: string): string {
   return markdown;
 }
 
-function detectMostlyEnglish(markdown: string): boolean {
+function detectMostlyEnglish(markdown: string, language: LearningLanguageId = "en"): boolean {
   const plain = markdown
     .replace(/^>.*$/gm, " ")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/!?\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/https?:\/\/\S+/g, " ");
-  const letters = (plain.match(/[A-Za-z]/g) ?? []).length;
-  const cjk = (plain.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
-  return letters >= 10 && letters > cjk * 2;
+  return isMostlyTargetLanguage(plain, language, 10);
 }
 
 /**
@@ -348,9 +351,13 @@ function detectMostlyEnglish(markdown: string): boolean {
  * - 清除 script / style / nav / footer / aside 与 HTML 注释；
  * - 保留标题（h1–h4）、段落、列表、代码块、引用与链接；
  * - 末尾附 `> 原文链接：<sourceUrl>`；
- * - 返回标题、Markdown 与是否英文为主。
+ * - 返回标题、Markdown 与是否以当前学习语种为主（默认英语，保持原行为）。
  */
-export function extractReadableMarkdownFromHtml(html: string, sourceUrl: string): ClippedWebPage {
+export function extractReadableMarkdownFromHtml(
+  html: string,
+  sourceUrl: string,
+  language: LearningLanguageId = "en",
+): ClippedWebPage {
   const source = String(sourceUrl ?? "").trim();
   const cleaned = stripBoilerplate(String(html ?? ""));
   const title = extractTitle(cleaned, source);
@@ -369,7 +376,7 @@ export function extractReadableMarkdownFromHtml(html: string, sourceUrl: string)
   return {
     title,
     markdown,
-    isMostlyEnglish: detectMostlyEnglish(body),
+    isMostlyEnglish: detectMostlyEnglish(body, language),
   };
 }
 

@@ -119,6 +119,9 @@ export function normalizeSpeechLang(lang: unknown): string {
   if (lower === "zh" || lower === "zh-hans" || lower === "zh-cn" || lower === "zh-sg") return TTS_ZH_LANG;
   if (lower === "zh-tw" || lower === "zh-hk" || lower === "zh-mo" || lower === "zh-hant") return "zh-TW";
   if (lower === "en") return TTS_EN_LANG;
+  if (lower === "ja" || lower === "jp") return "ja-JP";
+  if (lower === "ru") return "ru-RU";
+  if (lower === "de") return "de-DE";
   const parts = raw.split("-");
   const primary = parts[0].toLowerCase();
   const region = parts.length > 1 ? parts[1].toUpperCase() : "";
@@ -127,8 +130,8 @@ export function normalizeSpeechLang(lang: unknown): string {
 
 /**
  * Picks the reading language for a piece of text: an explicit `lang` wins,
- * otherwise mostly-Chinese text reads as `zh-CN` and mostly-English text as
- * `en-US`.
+ * otherwise mostly-Chinese text reads as `zh-CN`, Japanese (kana) as `ja-JP`,
+ * Russian (Cyrillic) as `ru-RU`, and otherwise mostly-Latin text as `en-US`.
  */
 export function resolveSpeechLang(text: string, lang?: string): string {
   const requested = normalizeSpeechLang(lang);
@@ -136,6 +139,10 @@ export function resolveSpeechLang(text: string, lang?: string): string {
   const source = typeof text === "string" ? text : "";
   const cjk = source.match(CJK_PATTERN)?.length ?? 0;
   const latinWords = source.match(LATIN_WORD_PATTERN)?.length ?? 0;
+  const kana = (source.match(/[\u3040-\u30ff]/g) ?? []).length;
+  const cyrillic = (source.match(/[\u0400-\u04FF]/g) ?? []).length;
+  if (kana >= 2 && kana > latinWords * 2) return "ja-JP";
+  if (cyrillic >= 3 && cyrillic > latinWords * 2) return "ru-RU";
   if (cjk === 0 && latinWords === 0) return TTS_ZH_LANG;
   return cjk >= latinWords ? TTS_ZH_LANG : TTS_EN_LANG;
 }
@@ -147,6 +154,9 @@ export function speechLangCandidates(lang: string): string[] {
   const extra: Record<string, string[]> = {
     en: ["en-US", "en-GB"],
     zh: ["zh-CN", "zh-TW"],
+    ja: ["ja-JP"],
+    ru: ["ru-RU"],
+    de: ["de-DE", "de-AT", "de-CH"],
   };
   const order = [normalized, ...(extra[primary] ?? []), primary];
   return order.filter((value, index) => value && order.indexOf(value) === index);

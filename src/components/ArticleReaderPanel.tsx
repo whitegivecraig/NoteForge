@@ -52,6 +52,8 @@ import {
   type WritingLevelId,
 } from "../lib/wordLookup";
 import { cleanTextForSpeech, speakText, stopSpeaking } from "../lib/tts";
+import { learningLanguageProfile } from "../lib/learningLanguage";
+import { useLearningLanguage } from "../lib/useLearningLanguage";
 import { diffSpellingLetters } from "../lib/spellDiff";
 import {
   cleanMarkdownForIntensiveReading,
@@ -195,6 +197,9 @@ export function ArticleReaderPanel({
   listenLoopRef.current = listenLoop;
   listenSpeedRef.current = listenSpeed;
 
+  const learningLanguage = useLearningLanguage();
+  const langProfile = learningLanguageProfile(learningLanguage);
+
   const [writingText, setWritingText] = useState("");
   const [writingLevel, setWritingLevel] = useState<WritingLevelId>("cet");
   const [writingBusy, setWritingBusy] = useState(false);
@@ -265,8 +270,8 @@ export function ArticleReaderPanel({
     [articles, currentId],
   );
   const paragraphs = useMemo<ArticleParagraph[]>(
-    () => tokenizeArticleParagraphs(article.content),
-    [article.content],
+    () => tokenizeArticleParagraphs(article.content, learningLanguage),
+    [article.content, learningLanguage],
   );
 
   const vocabWordSet = useMemo(() => {
@@ -413,7 +418,7 @@ export function ArticleReaderPanel({
     ) => {
       const trimmed = content.trim();
       if (!trimmed) {
-        setImportError("请先粘贴英文文章内容，或导入 .txt / .md 文件");
+        setImportError(langProfile.articleImportEmptyError);
         return;
       }
       const now = Date.now();
@@ -518,7 +523,7 @@ export function ArticleReaderPanel({
       highFreqCount: encounter?.count ?? 0,
     });
     try {
-      const result = await lookupWord(word, sentence, cards, providers);
+      const result = await lookupWord(word, sentence, cards, providers, undefined, learningLanguage);
       if (requestIdRef.current !== requestId) return;
       setSelectedWord((prev) =>
         prev ? { ...prev, result, loading: false, error: null } : prev,
@@ -542,6 +547,8 @@ export function ArticleReaderPanel({
         current.sentence,
         providers,
         current.result,
+        undefined,
+        learningLanguage,
       );
       setSelectedWord((prev) =>
         prev ? { ...prev, result, aiLoading: false, error: null } : prev,
@@ -589,7 +596,7 @@ export function ArticleReaderPanel({
             ? { docId: article.sourceDocId, page: article.sourcePage ?? null }
             : null,
         },
-        [VOCAB_TAG, "英文精读"],
+        [VOCAB_TAG, langProfile.articleDefaultTag],
       );
       const ok = await onCreateFlashcard({
         courseId: vocabCourse.id,
@@ -649,7 +656,7 @@ export function ArticleReaderPanel({
             roots: "",
             source: null,
           },
-          [VOCAB_TAG, item.tag ?? "英文精读"],
+          [VOCAB_TAG, item.tag ?? langProfile.articleDefaultTag],
         );
         const ok = await onCreateFlashcard({
           courseId: vocabCourse.id,
@@ -712,13 +719,13 @@ export function ArticleReaderPanel({
     stopSpeaking();
     setPlayingSentence(index);
     const rate = listenSpeedRef.current;
-    const result = speakText(sentence, "en-US", rate);
+    const result = speakText(sentence, langProfile.ttsLang, rate);
     if (!result.ok) {
       setPlayingSentence(null);
       onToast?.(
         "info",
         result.reason === "no-voice"
-          ? "当前设备没有可用的离线英语语音包"
+          ? langProfile.offlineVoiceHint
           : "当前环境暂不支持语音朗读",
       );
       return;
@@ -776,7 +783,7 @@ export function ArticleReaderPanel({
   const handleWritingAiCorrect = async () => {
     const text = writingText.trim();
     if (!text) {
-      setWritingError("请先输入要批改的英文段落");
+      setWritingError(langProfile.writingEmptyError);
       return;
     }
     if (writingBusy) return;
@@ -791,8 +798,8 @@ export function ArticleReaderPanel({
       const reply = await providers.aiChat(
         provider.id,
         [
-          { role: "system", content: "你是专业的英语写作批改老师，只输出 Markdown 批改结果。" },
-          { role: "user", content: buildWritingCorrectionPrompt(text, writingLevel) },
+          { role: "system", content: langProfile.writingSystemPrompt },
+          { role: "user", content: buildWritingCorrectionPrompt(text, writingLevel, learningLanguage) },
         ],
         0.3,
       );
@@ -808,11 +815,11 @@ export function ArticleReaderPanel({
   const handleWritingCopyOpen = async () => {
     const text = writingText.trim();
     if (!text) {
-      setWritingError("请先输入要批改的英文段落");
+      setWritingError(langProfile.writingEmptyError);
       return;
     }
     setWritingError(null);
-    const prompt = buildWritingCorrectionPrompt(text, writingLevel);
+    const prompt = buildWritingCorrectionPrompt(text, writingLevel, learningLanguage);
     const copied = await copyTextToClipboard(prompt);
     if (!copied) {
       setWritingError("复制失败，请手动复制 Prompt 或检查剪贴板权限");
@@ -856,14 +863,14 @@ export function ArticleReaderPanel({
       let course = courses.find((item) => !item.deletedAt && !isVocabCourse(item));
       if (!course) course = (await onEnsureVocabCourse()) ?? undefined;
       if (!course?.id) throw new Error("还没有课程，请先创建一门课程");
-      const title = `英文写作批改 · ${writingLevelLabel(writingLevel)}`;
+      const title = `${langProfile.writingTitlePrefix} · ${writingLevelLabel(writingLevel)}`;
       const contentMd = `# ${title}\n\n## 原文\n\n${writingText.trim() || "（未填写原文）"}\n\n## 批改结果\n\n${content}`;
       await api.createNote({
         courseId: course.id,
         title,
         contentMd,
         noteType: "summary",
-        tags: ["英文写作", "写作批改"],
+        tags: [...langProfile.writingTags],
       });
       onToast?.("success", `批改结果已保存为「${course.name}」课程笔记`);
     } catch (err) {
@@ -884,7 +891,7 @@ export function ArticleReaderPanel({
     setClipError(null);
     try {
       const html = await api.fetchTimetableUrl(normalized);
-      const extracted = extractReadableMarkdownFromHtml(html, normalized);
+      const extracted = extractReadableMarkdownFromHtml(html, normalized, learningLanguage);
       setClipResult({ ...extracted, sourceUrl: normalized });
     } catch (err) {
       setClipError(formatRssFetchError(err, "clip"));
@@ -1003,7 +1010,7 @@ export function ArticleReaderPanel({
       const ocrNote =
         result.usedOcrPages.length > 0 ? `（其中 ${result.usedOcrPages.length} 页走离线 OCR）` : "";
       const firstPage = pages[0];
-      const notice = `已提取 ${result.totalExtractedPages} 页${ocrNote}，已送入英文精读`;
+      const notice = `已提取 ${result.totalExtractedPages} 页${ocrNote}，已送入${langProfile.readingLabel}`;
       saveNewArticle(
         `${docTitle} · P.${pagesLabel}`,
         result.text,
@@ -1091,7 +1098,7 @@ export function ArticleReaderPanel({
     setRssMessage(null);
     try {
       const html = await api.fetchTimetableUrl(item.link);
-      const extracted = extractReadableMarkdownFromHtml(html, item.link);
+      const extracted = extractReadableMarkdownFromHtml(html, item.link, learningLanguage);
       const cleaned = cleanMarkdownForIntensiveReading(extracted.markdown) || item.summary.trim();
       if (!cleaned) throw new Error("正文清洗结果为空");
       saveNewArticle(
@@ -1323,7 +1330,7 @@ export function ArticleReaderPanel({
                 )}
                 <SpeakButton
                   text={selectedWord.result?.word || selectedWord.word}
-                  lang="en-US"
+                  lang={langProfile.ttsLang}
                   label={`朗读单词 ${selectedWord.result?.word || selectedWord.word}`}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
                 />
@@ -1458,7 +1465,7 @@ export function ArticleReaderPanel({
           <div>
             <p className="text-xs font-bold text-ink-800">词典与生词</p>
             <p data-testid="article-side-hint" className="mt-1 rounded-lg border border-dashed border-ocean-500/25 bg-ocean-500/[0.04] px-2.5 py-2 text-meta leading-relaxed text-ink-500">
-              点击左侧任意英文单词即可在此秒查释义
+              点击左侧任意{langProfile.wordNoun}即可在此秒查释义
             </p>
           </div>
           <div>
@@ -1523,8 +1530,11 @@ export function ArticleReaderPanel({
             <BookOpenIcon className="h-4 w-4" />
           </span>
           <div className="min-w-0">
-            <h3 className="font-display text-base font-bold leading-tight text-ink-900">
-              英文精读
+            <h3
+              className="font-display text-base font-bold leading-tight text-ink-900"
+              data-testid="article-reader-title"
+            >
+              {langProfile.readingLabel}
             </h3>
             <p className="text-meta text-ink-400">
               点词即查 · 自动带例句入生词本 · 段落 / 全文双语翻译
@@ -1688,7 +1698,7 @@ export function ArticleReaderPanel({
           </div>
           {pickerNotes.length === 0 && textDocs.length === 0 ? (
             <p className="mt-2 text-meta text-ink-400">
-              课程空间里还没有可读的文本笔记或 .txt / .md 文档；可在课程「笔记」里新建一篇英文笔记，或导入文本文件。
+              {langProfile.articleEmptyHint}
             </p>
           ) : (
             <div className="mt-2 grid max-h-56 gap-2 overflow-y-auto sm:grid-cols-2">
@@ -1763,7 +1773,7 @@ export function ArticleReaderPanel({
                   : "rounded-lg px-2.5 py-1 text-meta font-semibold text-ink-500 hover:text-ink-700"
               }
             >
-              纯英文
+              {langProfile.articlePureLabel}
             </button>
             <button
               type="button"
@@ -1777,7 +1787,7 @@ export function ArticleReaderPanel({
                   : "rounded-lg px-2.5 py-1 text-meta font-semibold text-ink-500 hover:text-ink-700"
               }
             >
-              中英双语
+              {learningLanguage === "en" ? "中英双语" : "双语对照"}
             </button>
           </div>
           <button
@@ -2174,7 +2184,7 @@ export function ArticleReaderPanel({
         >
           <div className="min-w-0 rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5 lg:col-start-1 lg:row-start-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-ink-700">英文写作 / 翻译批改</p>
+              <p className="text-xs font-semibold text-ink-700">{langProfile.writingLabel}</p>
               <label className="flex items-center gap-1.5 text-meta text-ink-500">
                 目标档位
                 <select
@@ -2196,7 +2206,7 @@ export function ArticleReaderPanel({
               value={writingText}
               onChange={(event) => setWritingText(event.target.value)}
               rows={6}
-              placeholder="粘贴你的英文作文 / 翻译段落…"
+              placeholder={langProfile.writingPlaceholder}
               className="field mt-2 w-full !py-2 text-sm leading-relaxed"
             />
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -2430,7 +2440,7 @@ export function ArticleReaderPanel({
                     value={importText}
                     onChange={(event) => setImportText(event.target.value)}
                     rows={7}
-                    placeholder="粘贴英文文章，段落之间用空行分隔…"
+                    placeholder={langProfile.articleImportPlaceholder}
                     className="field mt-2 w-full !py-2 text-sm leading-relaxed"
                   />
                   {importError && (
@@ -2492,7 +2502,7 @@ export function ArticleReaderPanel({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="truncate text-xs font-semibold text-ink-800">{clipResult.title}</p>
                         <span className="rounded bg-ocean-500/10 px-1.5 py-0.5 text-meta font-semibold text-ocean-700">
-                          {clipResult.isMostlyEnglish ? "英文为主 · 可送入精读" : "非英文为主"}
+                          {clipResult.isMostlyEnglish ? langProfile.clipLabelOk : langProfile.clipLabelReject}
                         </span>
                       </div>
                       <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-paper-100/60 px-2.5 py-2 text-meta leading-relaxed text-ink-600">
@@ -2513,7 +2523,7 @@ export function ArticleReaderPanel({
                           onClick={handleClipSendReading}
                           className="btn-secondary !min-h-[32px] !px-3 !py-1 text-meta"
                         >
-                          送入英文精读
+                          送入{langProfile.readingLabel}
                         </button>
                       </div>
                     </div>
@@ -2811,7 +2821,7 @@ export function ArticleReaderPanel({
                   )}
                   {!rssLoading && rssArticles.length === 0 && (
                     <p className="text-meta leading-relaxed text-ink-400">
-                      点击「刷新最新文章」拉取已启用订阅源的最新文章；点任意文章会自动抓取清洗正文并直接打开英文精读。
+                      点击「刷新最新文章」拉取已启用订阅源的最新文章；{langProfile.rssOpenHint}
                     </p>
                   )}
                 </div>
@@ -3002,7 +3012,7 @@ export function ArticleReaderPanel({
                 )}
                 <SpeakButton
                   text={selectedWord.result?.word || selectedWord.word}
-                  lang="en-US"
+                  lang={langProfile.ttsLang}
                   label={`朗读单词 ${selectedWord.result?.word || selectedWord.word}`}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
                 />

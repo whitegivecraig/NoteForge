@@ -7,6 +7,7 @@ import { runV20 } from "./pure/v20.mjs";
 import { runV23 } from "./pure/v23.mjs";
 import { runV25 } from "./pure/v25.mjs";
 import { runVisualEffects } from "./pure/visual_effects.mjs";
+import "./pure/v25_language.mjs";
 
 await runV1Core();
 await runV1Vocab();
