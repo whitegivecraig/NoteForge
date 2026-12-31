@@ -4,6 +4,7 @@ pub mod db;
 pub mod error;
 #[cfg(feature = "desktop")]
 pub mod harness_setup;
+pub mod harness_watcher;
 pub mod lan_sync;
 pub mod mcp_server;
 pub mod models;
@@ -124,6 +125,11 @@ pub fn run() {
             commands::harness::auto_start_http_if_enabled(
                 &database,
                 &app.state::<commands::harness::HarnessMcpHttpState>(),
+            );
+            app.manage(commands::watcher::HarnessWatcherState::stopped());
+            commands::watcher::auto_start_watcher_if_enabled(
+                &database,
+                &app.state::<commands::watcher::HarnessWatcherState>(),
             );
             Ok(())
         })
@@ -282,6 +288,11 @@ pub fn run() {
             commands::harness::start_harness_mcp_http_server,
             commands::harness::stop_harness_mcp_http_server,
             commands::harness::run_harness_mcp_self_test,
+            commands::watcher::get_harness_watcher_status,
+            commands::watcher::save_harness_watcher_config,
+            commands::watcher::start_harness_watcher,
+            commands::watcher::stop_harness_watcher,
+            commands::watcher::trigger_harness_watcher_now,
         ]);
 
     if let Err(err) = builder.run(context) {

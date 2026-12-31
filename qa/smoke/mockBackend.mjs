@@ -169,6 +169,21 @@ export const MOCK_BACKEND = `
       isCustom: true,
     };
   };
+  const mockWatcherStatus = (s) => {
+    const cfg = s.watcher || { enabled: false, command: "", cooldownSeconds: 60 };
+    return {
+      enabled: Boolean(cfg.enabled),
+      running: Boolean(s.watcherRunning),
+      command: cfg.command || "",
+      cooldownSeconds: cfg.cooldownSeconds || 60,
+      workerRunning: Boolean(s.watcherWorkerRunning),
+      pendingCount: (s.harnessTasks || []).filter((t) => t.status === "pending").length,
+      triggerCount: s.watcherTriggerCount || 0,
+      lastTriggeredAt: s.watcherLastTriggeredAt || null,
+      lastExitCode: null,
+      lastError: null,
+    };
+  };
   const ensureHarnessTargets = () => {    state.harnessTargets = state.harnessTargets || [
       { id: "workbuddy", name: "WorkBuddy", configPath: "C:/mock/home/.workbuddy-ai/mcp.json", format: "json", detected: true, configured: false, canInject: true },
       { id: "claude_code", name: "Claude Code", configPath: "C:/mock/home/.claude.json", format: "json", detected: true, configured: false, canInject: true },
@@ -529,6 +544,42 @@ export const MOCK_BACKEND = `
       case "reset_prompt_templates": {
         state.promptTemplatesCustom = null;
         return mockPromptPayload(state);
+      }
+      case "get_harness_watcher_status": {
+        return mockWatcherStatus(state);
+      }
+      case "save_harness_watcher_config": {
+        const input = args?.input || {};
+        if (input.enabled && !String(input.command || "").trim()) {
+          throw new Error("请先填写要自动运行的 Worker 命令");
+        }
+        state.watcher = {
+          enabled: Boolean(input.enabled),
+          command: String(input.command || "").trim(),
+          cooldownSeconds: Math.min(3600, Math.max(5, Number(input.cooldownSeconds) || 60)),
+        };
+        state.watcherRunning = Boolean(state.watcher.enabled);
+        if (!state.watcher.enabled) state.watcherWorkerRunning = false;
+        return mockWatcherStatus(state);
+      }
+      case "start_harness_watcher": {
+        state.watcher = { ...(state.watcher || { command: "mock-worker", cooldownSeconds: 60 }), enabled: true };
+        state.watcherRunning = true;
+        return mockWatcherStatus(state);
+      }
+      case "stop_harness_watcher": {
+        state.watcher = { ...(state.watcher || { command: "", cooldownSeconds: 60 }), enabled: false };
+        state.watcherRunning = false;
+        state.watcherWorkerRunning = false;
+        return mockWatcherStatus(state);
+      }
+      case "trigger_harness_watcher_now": {
+        if (!state.watcher?.command) throw new Error("请先填写并保存 Worker 命令");
+        if (!state.watcherRunning) throw new Error("请先开启队列自动整理");
+        state.watcherTriggerCount = (state.watcherTriggerCount || 0) + 1;
+        state.watcherLastTriggeredAt = "2027-01-01T10:00:00Z";
+        state.watcherWorkerRunning = true;
+        return mockWatcherStatus(state);
       }
       case "run_harness_mcp_self_test": {
         return {

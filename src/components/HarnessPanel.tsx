@@ -8,6 +8,8 @@ import {
   type HarnessTargetInfo,
   type HarnessTaskStatus,
   type HarnessTaskSummary,
+  type HarnessWatcherConfig,
+  type HarnessWatcherStatus,
   type McpAuditEntry,
   type McpHttpStatus,
   type McpSelfTestReport,
@@ -210,6 +212,16 @@ export function HarnessPanel({
   const [promptBusy, setPromptBusy] = useState(false);
   const [promptMessage, setPromptMessage] = useState<string | null>(null);
 
+  // v2.5.0 Batch 6：队列自动触发器（Watcher，仅 Developer 模式展示）
+  const [watcherStatus, setWatcherStatus] = useState<HarnessWatcherStatus | null>(null);
+  const [watcherDraft, setWatcherDraft] = useState<HarnessWatcherConfig>({
+    enabled: false,
+    command: "",
+    cooldownSeconds: 60,
+  });
+  const [watcherBusy, setWatcherBusy] = useState(false);
+  const [watcherMessage, setWatcherMessage] = useState<string | null>(null);
+
   const courseNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const course of courses) map.set(course.id, course.name);
@@ -367,6 +379,62 @@ export function HarnessPanel({
       setPromptMessage(`恢复失败：${errorDetail(error)}`);
     } finally {
       setPromptBusy(false);
+    }
+  };
+
+  const applyWatcherStatus = (status: HarnessWatcherStatus) => {
+    setWatcherStatus(status);
+    setWatcherDraft({
+      enabled: status.enabled,
+      command: status.command,
+      cooldownSeconds: status.cooldownSeconds,
+    });
+  };
+
+  useEffect(() => {
+    if (section !== "connect" || !developer || watcherStatus) return;
+    let cancelled = false;
+    api
+      .getHarnessWatcherStatus()
+      .then((status) => {
+        if (!cancelled) applyWatcherStatus(status);
+      })
+      .catch(() => {
+        // Watcher is optional on platforms without background process support.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, developer, watcherStatus]);
+
+  const handleSaveWatcher = async () => {
+    if (watcherBusy) return;
+    setWatcherBusy(true);
+    setWatcherMessage(null);
+    try {
+      const status = await api.saveHarnessWatcherConfig(watcherDraft);
+      applyWatcherStatus(status);
+      setWatcherMessage(status.enabled ? "已保存并开启自动整理" : "已保存，自动整理已关闭");
+      onToast("success", status.enabled ? "已开启队列自动整理" : "已关闭队列自动整理");
+    } catch (error) {
+      setWatcherMessage(`保存失败：${errorDetail(error)}`);
+    } finally {
+      setWatcherBusy(false);
+    }
+  };
+
+  const handleTriggerWatcherNow = async () => {
+    if (watcherBusy) return;
+    setWatcherBusy(true);
+    setWatcherMessage(null);
+    try {
+      const status = await api.triggerHarnessWatcherNow();
+      applyWatcherStatus(status);
+      setWatcherMessage("已发出触发请求，Worker 将立即整理待处理任务");
+    } catch (error) {
+      setWatcherMessage(`触发失败：${errorDetail(error)}`);
+    } finally {
+      setWatcherBusy(false);
     }
   };
 
@@ -1602,6 +1670,110 @@ export function HarnessPanel({
                 </span>
               )}
             </div>
+          </div>
+        )}
+
+        {developer && (
+          <div
+            className="rounded-xl border border-violet-500/25 bg-violet-500/[0.04] px-3 py-2.5"
+            data-testid="harness-watcher-card"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-ink-800">队列自动触发器（Watcher）</p>
+                <p className="mt-0.5 text-meta text-ink-500">
+                  新任务到来且当前没有 Worker 在跑时，自动用命令行启动绑定的 Worker 消费队列（如 claude / codex）；仅本机生效，不参与同步。
+                </p>
+              </div>
+              <span className="text-meta text-ink-500" data-testid="watcher-status">
+                {watcherStatus?.running
+                  ? watcherStatus.workerRunning
+                    ? "运行中 · Worker 整理中"
+                    : `运行中 · 待整理 ${watcherStatus.pendingCount} 条`
+                  : "未开启"}
+              </span>
+            </div>
+            <div className="mt-2 space-y-2">
+              <label className="flex items-center gap-2 text-meta text-ink-700">
+                <input
+                  type="checkbox"
+                  data-testid="watcher-enabled"
+                  checked={watcherDraft.enabled}
+                  disabled={watcherBusy}
+                  onChange={(e) => setWatcherDraft((cur) => ({ ...cur, enabled: e.target.checked }))}
+                />
+                有新待整理任务时自动触发 Worker
+              </label>
+              <label className="block">
+                <span className="text-meta font-semibold text-ink-700">Worker 启动命令</span>
+                <input
+                  type="text"
+                  data-testid="watcher-command"
+                  value={watcherDraft.command}
+                  disabled={watcherBusy}
+                  placeholder='例如 claude -p "整理 NoteForge 待处理任务" --permission-mode acceptEdits'
+                  onChange={(e) => setWatcherDraft((cur) => ({ ...cur, command: e.target.value }))}
+                  className="field mt-1 w-full !py-1.5 font-mono text-meta"
+                />
+              </label>
+              <label className="flex items-center gap-2 text-meta text-ink-700">
+                <span>最小触发间隔（秒）</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={3600}
+                  data-testid="watcher-cooldown"
+                  value={watcherDraft.cooldownSeconds}
+                  disabled={watcherBusy}
+                  onChange={(e) =>
+                    setWatcherDraft((cur) => ({
+                      ...cur,
+                      cooldownSeconds: Number(e.target.value) || 0,
+                    }))
+                  }
+                  className="field w-20 !px-2 !py-1 text-xs"
+                />
+              </label>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="watcher-save"
+                disabled={watcherBusy}
+                onClick={() => void handleSaveWatcher()}
+                className="btn-primary !px-3 !py-1.5 text-xs"
+              >
+                {watcherBusy ? "保存中…" : "保存设置"}
+              </button>
+              <button
+                type="button"
+                data-testid="watcher-trigger-now"
+                disabled={watcherBusy}
+                onClick={() => void handleTriggerWatcherNow()}
+                className="btn-ghost !px-3 !py-1.5 text-xs"
+              >
+                立即触发一次
+              </button>
+              {watcherStatus && (
+                <span className="text-meta text-ink-500" data-testid="watcher-stats">
+                  已触发 {watcherStatus.triggerCount} 次
+                  {watcherStatus.lastTriggeredAt ? ` · 最近 ${watcherStatus.lastTriggeredAt}` : ""}
+                  {watcherStatus.lastExitCode !== null && watcherStatus.lastExitCode !== 0
+                    ? ` · 上次退出码 ${watcherStatus.lastExitCode}`
+                    : ""}
+                </span>
+              )}
+              {watcherMessage && (
+                <span className="text-meta text-ink-600" data-testid="watcher-message">
+                  {watcherMessage}
+                </span>
+              )}
+            </div>
+            {watcherStatus?.lastError && (
+              <p className="mt-1 text-meta text-vermilion-600" data-testid="watcher-error">
+                {watcherStatus.lastError}
+              </p>
+            )}
           </div>
         )}
 

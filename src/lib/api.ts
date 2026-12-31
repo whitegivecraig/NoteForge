@@ -1257,12 +1257,36 @@ export const api = {
   savePromptTemplates: (input: PromptTemplates) =>
     invoke<PromptTemplatesPayload>("save_prompt_templates", { input }),
   resetPromptTemplates: () => invoke<PromptTemplatesPayload>("reset_prompt_templates"),
+  /** v2.5.0：队列自动触发器（Watcher）状态与配置。 */
+  getHarnessWatcherStatus: () => invoke<HarnessWatcherStatus>("get_harness_watcher_status"),
+  saveHarnessWatcherConfig: (input: HarnessWatcherConfig) =>
+    invoke<HarnessWatcherStatus>("save_harness_watcher_config", { input }),
+  startHarnessWatcher: () => invoke<HarnessWatcherStatus>("start_harness_watcher"),
+  stopHarnessWatcher: () => invoke<HarnessWatcherStatus>("stop_harness_watcher"),
+  triggerHarnessWatcherNow: () => invoke<HarnessWatcherStatus>("trigger_harness_watcher_now"),
   runHarnessMcpSelfTest: () => invoke<McpSelfTestReport>("run_harness_mcp_self_test"),
 };
 
 // ---------------------------------------------------------------------------
 // Harness bridge: pending study tasks handled by an external MCP harness
 // ---------------------------------------------------------------------------
+
+/** v2.5.0：队列自动触发器（Watcher）配置（仅本机，不参与同步）。 */
+export interface HarnessWatcherConfig {
+  enabled: boolean;
+  command: string;
+  cooldownSeconds: number;
+}
+
+export interface HarnessWatcherStatus extends HarnessWatcherConfig {
+  running: boolean;
+  workerRunning: boolean;
+  pendingCount: number;
+  triggerCount: number;
+  lastTriggeredAt: string | null;
+  lastExitCode: number | null;
+  lastError: string | null;
+}
 
 export type HarnessTaskStatus = "pending" | "running" | "done" | "failed" | "canceled";
 

@@ -105,7 +105,8 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
         || Boolean(panel?.querySelector('[data-testid="harness-http-card"]')),
       hasPrompt: Boolean(panel?.querySelector('[data-testid="harness-copy-prompt"]')),
       hasDevExtras: Boolean(panel?.querySelector('[data-testid="harness-prompt-templates"]'))
-        || Boolean(panel?.querySelector('[data-testid="harness-audit-card"]')),
+        || Boolean(panel?.querySelector('[data-testid="harness-audit-card"]'))
+        || Boolean(panel?.querySelector('[data-testid="harness-watcher-card"]')),
       hasTechWords: /Harness|MCP|Hub|worker_id/.test(text),
       text: text.slice(0, 600),
     };
@@ -265,6 +266,8 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
       hasPrompt: Boolean(panel?.querySelector('[data-testid="harness-copy-prompt"]')),
       hasPromptTemplates: Boolean(panel?.querySelector('[data-testid="harness-prompt-templates"]')),
       hasAuditCard: Boolean(panel?.querySelector('[data-testid="harness-audit-card"]')),
+      hasWatcherCard: Boolean(panel?.querySelector('[data-testid="harness-watcher-card"]')),
+      watcherStatus: (panel?.querySelector('[data-testid="watcher-status"]')?.textContent || "").trim(),
       promptStatus: (document.querySelector('[data-testid="prompt-templates-status"]')?.textContent || "").trim(),
       auditRows: panel?.querySelectorAll('[data-testid="harness-audit-row"]').length || 0,
       readonlyTokenText: (panel?.querySelector('[data-testid="harness-http-readonly-token"]')?.textContent || "").replace(/\\s+/g, " ").trim(),
@@ -340,6 +343,60 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
       && httpStarted.readonlyText.includes("mock-ro-token-456")
       && httpStarted.readonlyText.includes("每分钟上限 240"),
     JSON.stringify(httpStarted),
+  );
+  // v2.5.0 Batch 6：队列自动触发器（Watcher）配置保存 → 运行中 → 立即触发一次
+  await evaluate(`(() => {
+    const toggle = document.querySelector('[data-testid="watcher-enabled"]');
+    if (toggle && !toggle.checked) toggle.click();
+    const cmd = document.querySelector('[data-testid="watcher-command"]');
+    if (cmd) {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(cmd, "claude -p 整理待处理任务");
+      cmd.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const cd = document.querySelector('[data-testid="watcher-cooldown"]');
+    if (cd) {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(cd, "30");
+      cd.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  })()`);
+  await sleep(100);
+  await evaluate(`document.querySelector('[data-testid="watcher-save"]')?.click()`);
+  await waitFor(
+    `(document.querySelector('[data-testid="watcher-status"]')?.textContent || "").includes("运行中")`,
+    "v2.5 watcher started after save",
+  );
+  await evaluate(`document.querySelector('[data-testid="watcher-trigger-now"]')?.click()`);
+  await waitFor(
+    `(document.querySelector('[data-testid="watcher-stats"]')?.textContent || "").includes("已触发 1 次")`,
+    "v2.5 watcher manual trigger counted",
+  );
+  const watcherResult = await evaluate(`(() => ({
+    card: Boolean(document.querySelector('[data-testid="harness-watcher-card"]')),
+    statusText: (document.querySelector('[data-testid="watcher-status"]')?.textContent || "").trim(),
+    stats: (document.querySelector('[data-testid="watcher-stats"]')?.textContent || "").trim(),
+    message: (document.querySelector('[data-testid="watcher-message"]')?.textContent || "").trim(),
+    saved: window.__qaState.watcher || null,
+    triggerCount: window.__qaState.watcherTriggerCount || 0,
+    calledSave: (window.__qaCalls || []).includes("save_harness_watcher_config"),
+    calledTrigger: (window.__qaCalls || []).includes("trigger_harness_watcher_now"),
+  }))()`);
+  check(
+    "v2.5.0 B2e Developer 模式：队列自动触发器（Watcher）可配置 Worker 命令与冷却间隔并保存生效，运行中显示待整理数，支持「立即触发一次」计入触发次数",
+    devConnect.hasWatcherCard
+      && devConnect.watcherStatus === "未开启"
+      && watcherResult.card
+      && watcherResult.statusText.includes("运行中")
+      && watcherResult.stats.includes("已触发 1 次")
+      && watcherResult.message.includes("触发请求")
+      && watcherResult.saved?.enabled === true
+      && watcherResult.saved?.command === "claude -p 整理待处理任务"
+      && watcherResult.saved?.cooldownSeconds === 30
+      && watcherResult.triggerCount === 1
+      && watcherResult.calledSave
+      && watcherResult.calledTrigger,
+    JSON.stringify({ devConnect, watcherResult }),
   );
   await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
   await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel closed after developer connect");

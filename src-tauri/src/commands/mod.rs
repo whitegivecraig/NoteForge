@@ -9,3 +9,4 @@ pub mod notes;
 pub mod prompts;
 pub mod sync;
 pub mod system;
+pub mod watcher;
