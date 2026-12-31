@@ -8,6 +8,7 @@ pub mod lan_sync;
 pub mod mcp_server;
 pub mod models;
 pub mod offline_dict;
+pub mod prompt_templates;
 pub mod secrets;
 #[cfg(feature = "desktop")]
 pub mod updater;
@@ -274,6 +275,10 @@ pub fn run() {
             commands::harness::detect_harness_targets,
             commands::harness::inject_harness_mcp_config,
             commands::harness::get_harness_mcp_http_status,
+        commands::prompts::get_harness_mcp_audit_log,
+        commands::prompts::get_prompt_templates,
+        commands::prompts::save_prompt_templates,
+        commands::prompts::reset_prompt_templates,
             commands::harness::start_harness_mcp_http_server,
             commands::harness::stop_harness_mcp_http_server,
             commands::harness::run_harness_mcp_self_test,

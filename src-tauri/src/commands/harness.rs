@@ -11,7 +11,10 @@ use tauri::State;
 
 use crate::db::{harness, Database};
 use crate::error::{AppError, AppResult};
-use crate::mcp_server::{http_post_rpc, serve_http, McpServer, MCP_TOOL_NAMES};
+use crate::mcp_server::{
+    http_post_rpc, new_audit_log, serve_http_with, HttpAuditLog, HttpAuth, McpServer,
+    DEFAULT_RATE_LIMIT_PER_MIN, MCP_TOOL_NAMES,
+};
 use crate::models::{
     CreateHarnessTaskInput, HarnessInjectResult, HarnessMcpInfo, HarnessTargetInfo, HarnessTask,
     HarnessTaskSummary, McpHttpStatus, McpSelfTestReport,
@@ -235,6 +238,7 @@ const KEY_HTTP_ENABLED: &str = "mcp_http_enabled";
 const KEY_HTTP_PORT: &str = "mcp_http_port";
 const KEY_HTTP_ALLOW_LAN: &str = "mcp_http_allow_lan";
 const KEY_HTTP_TOKEN: &str = "mcp_http_token";
+const KEY_HTTP_READONLY_TOKEN: &str = "mcp_http_readonly_token";
 pub const DEFAULT_MCP_HTTP_PORT: u16 = 8766;
 
 struct HttpHandle {
@@ -244,16 +248,30 @@ struct HttpHandle {
     port: u16,
     allow_lan: bool,
     token: String,
+    readonly_token: String,
 }
 
-#[derive(Default)]
 pub struct HarnessMcpHttpState {
     inner: Mutex<Option<HttpHandle>>,
+    audit: HttpAuditLog,
 }
 
 impl HarnessMcpHttpState {
     pub fn stopped() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(None),
+            audit: new_audit_log(),
+        }
+    }
+
+    /// Returns the most recent audit entries (oldest first), capped at `limit`.
+    pub fn audit_snapshot(&self, limit: usize) -> Vec<crate::models::McpAuditEntry> {
+        let Ok(guard) = self.audit.lock() else {
+            return Vec::new();
+        };
+        let take = limit.clamp(1, 200);
+        let skip = guard.len().saturating_sub(take);
+        guard.iter().skip(skip).cloned().collect()
     }
 }
 
@@ -289,6 +307,18 @@ fn ensure_http_token(db: &Database) -> AppResult<String> {
     }
     let token = uuid::Uuid::new_v4().simple().to_string();
     write_setting(db, KEY_HTTP_TOKEN, &token)?;
+    Ok(token)
+}
+
+fn ensure_readonly_token(db: &Database) -> AppResult<String> {
+    if let Some(tok) = read_setting(db, KEY_HTTP_READONLY_TOKEN)? {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    write_setting(db, KEY_HTTP_READONLY_TOKEN, &token)?;
     Ok(token)
 }
 
@@ -348,6 +378,8 @@ fn status_from_inner(db: &Database, inner: &Option<HttpHandle>) -> AppResult<Mcp
             allow_lan: h.allow_lan,
             url: http_status_url(h.port, &h.bind, h.allow_lan, true),
             token: h.token.clone(),
+            readonly_token: h.readonly_token.clone(),
+            rate_limit_per_min: DEFAULT_RATE_LIMIT_PER_MIN,
             port_setting,
         });
     }
@@ -360,6 +392,8 @@ fn status_from_inner(db: &Database, inner: &Option<HttpHandle>) -> AppResult<Mcp
         allow_lan,
         url: http_status_url(port_setting, if allow_lan { "0.0.0.0" } else { "127.0.0.1" }, allow_lan, false),
         token: ensure_http_token(db)?,
+        readonly_token: ensure_readonly_token(db)?,
+        rate_limit_per_min: DEFAULT_RATE_LIMIT_PER_MIN,
         port_setting,
     })
 }
@@ -402,12 +436,23 @@ fn start_inner(
     } else {
         ensure_http_token(db)?
     };
+    let readonly_token = if reset_token {
+        let fresh = uuid::Uuid::new_v4().simple().to_string();
+        write_setting(db, KEY_HTTP_READONLY_TOKEN, &fresh)?;
+        fresh
+    } else {
+        ensure_readonly_token(db)?
+    };
 
     {
         let mut guard = http_state.inner.lock().map_err(|_| AppError::Lock)?;
         if let Some(existing) = guard.as_ref() {
             let want_bind = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
-            if existing.port == port_num && existing.bind == want_bind && existing.token == token {
+            if existing.port == port_num
+                && existing.bind == want_bind
+                && existing.token == token
+                && existing.readonly_token == readonly_token
+            {
                 return status_from_inner(db, &guard);
             }
         }
@@ -430,9 +475,20 @@ fn start_inner(
         let server = Arc::new(McpServer::new(Arc::clone(db), data_dir));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
-        let tok = token.clone();
+        let auth = HttpAuth {
+            read_write_token: token.clone(),
+            read_only_token: readonly_token.clone(),
+        };
+        let audit = Arc::clone(&http_state.audit);
         let thread_handle = thread::spawn(move || {
-            if let Err(err) = serve_http(server, listener, tok, stop_clone) {
+            if let Err(err) = serve_http_with(
+                server,
+                listener,
+                auth,
+                stop_clone,
+                DEFAULT_RATE_LIMIT_PER_MIN,
+                audit,
+            ) {
                 eprintln!("[noteforge-mcp-http] server exited: {err}");
             }
         });
@@ -448,6 +504,7 @@ fn start_inner(
             port: actual_port,
             allow_lan,
             token,
+            readonly_token,
         });
         status_from_inner(db, &guard)
     }

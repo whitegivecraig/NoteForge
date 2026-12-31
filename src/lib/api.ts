@@ -1249,6 +1249,14 @@ export const api = {
       resetToken: resetToken ?? null,
     }),
   stopHarnessMcpHttpServer: () => invoke<McpHttpStatus>("stop_harness_mcp_http_server"),
+  /** v2.5.0：HTTP 接入审计日志（最近 N 条，内存环形缓冲）。 */
+  getHarnessMcpAuditLog: (limit?: number | null) =>
+    invoke<McpAuditEntry[]>("get_harness_mcp_audit_log", { limit: limit ?? null }),
+  /** v2.5.0：后台整理提示词模板（错题解析 / 复盘 / 变式题）外置可定制。 */
+  getPromptTemplates: () => invoke<PromptTemplatesPayload>("get_prompt_templates"),
+  savePromptTemplates: (input: PromptTemplates) =>
+    invoke<PromptTemplatesPayload>("save_prompt_templates", { input }),
+  resetPromptTemplates: () => invoke<PromptTemplatesPayload>("reset_prompt_templates"),
   runHarnessMcpSelfTest: () => invoke<McpSelfTestReport>("run_harness_mcp_self_test"),
 };
 
@@ -1374,7 +1382,32 @@ export interface McpHttpStatus {
   allowLan: boolean;
   url: string;
   token: string;
+  /** v2.5.0：只读 Token（只允许只读工具）与每 IP 每分钟请求上限。 */
+  readonlyToken?: string;
+  rateLimitPerMin?: number;
   portSetting: number;
+}
+
+export interface McpAuditEntry {
+  at: string;
+  remote: string;
+  role: string;
+  method: string;
+  tool: string;
+  /** ok / denied / unauthorized / rate_limited */
+  status: string;
+}
+
+export interface PromptTemplates {
+  mistakeAnalysis: string;
+  review: string;
+  variation: string;
+}
+
+export interface PromptTemplatesPayload {
+  defaults: PromptTemplates;
+  current: PromptTemplates;
+  isCustom: boolean;
 }
 
 export interface McpSelfTestReport {

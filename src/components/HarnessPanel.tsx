@@ -8,8 +8,10 @@ import {
   type HarnessTargetInfo,
   type HarnessTaskStatus,
   type HarnessTaskSummary,
+  type McpAuditEntry,
   type McpHttpStatus,
   type McpSelfTestReport,
+  type PromptTemplatesPayload,
 } from "../lib/api";
 import {
   MAX_HARNESS_TASK_RETRIES,
@@ -200,6 +202,14 @@ export function HarnessPanel({
   const [injectingId, setInjectingId] = useState<string | null>(null);
   const [lastInject, setLastInject] = useState<HarnessInjectResult | null>(null);
 
+  // v2.5.0 Batch 5：HTTP 接入审计日志 + 可定制提示词模板（仅 Developer 模式展示）
+  const [auditEntries, setAuditEntries] = useState<McpAuditEntry[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [promptTemplates, setPromptTemplates] = useState<PromptTemplatesPayload | null>(null);
+  const [promptDraft, setPromptDraft] = useState({ mistakeAnalysis: "", review: "", variation: "" });
+  const [promptBusy, setPromptBusy] = useState(false);
+  const [promptMessage, setPromptMessage] = useState<string | null>(null);
+
   const courseNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const course of courses) map.set(course.id, course.name);
@@ -293,6 +303,72 @@ export function HarnessPanel({
       cancelled = true;
     };
   }, [section, httpStatus]);
+
+  const loadAuditLog = useCallback(async () => {
+    setAuditLoading(true);
+    try {
+      setAuditEntries(await api.getHarnessMcpAuditLog(20));
+    } catch {
+      setAuditEntries([]);
+    } finally {
+      setAuditLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section !== "connect" || !developer) return;
+    let cancelled = false;
+    void loadAuditLog();
+    if (!promptTemplates) {
+      api
+        .getPromptTemplates()
+        .then((payload) => {
+          if (cancelled) return;
+          setPromptTemplates(payload);
+          setPromptDraft(payload.current);
+        })
+        .catch((error) => {
+          if (!cancelled) setPromptMessage(`读取提示词模板失败：${errorDetail(error)}`);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [section, developer, promptTemplates, loadAuditLog]);
+
+  const handleSavePromptTemplates = async () => {
+    if (promptBusy) return;
+    setPromptBusy(true);
+    setPromptMessage(null);
+    try {
+      const payload = await api.savePromptTemplates(promptDraft);
+      setPromptTemplates(payload);
+      setPromptDraft(payload.current);
+      setPromptMessage("已保存，新任务会按自定义模板整理");
+      onToast("success", "提示词模板已保存");
+    } catch (error) {
+      setPromptMessage(`保存失败：${errorDetail(error)}`);
+    } finally {
+      setPromptBusy(false);
+    }
+  };
+
+  const handleResetPromptTemplates = async () => {
+    if (promptBusy) return;
+    setPromptBusy(true);
+    setPromptMessage(null);
+    try {
+      const payload = await api.resetPromptTemplates();
+      setPromptTemplates(payload);
+      setPromptDraft(payload.current);
+      setPromptMessage("已恢复默认模板");
+      onToast("info", "已恢复默认提示词模板");
+    } catch (error) {
+      setPromptMessage(`恢复失败：${errorDetail(error)}`);
+    } finally {
+      setPromptBusy(false);
+    }
+  };
 
   const loadTargets = useCallback(async () => {
     setTargetsLoading(true);
@@ -1423,7 +1499,7 @@ export function HarnessPanel({
                   </button>
                 </p>
                 <p className="break-all">
-                  访问 Token：<code className="rounded bg-ink-900/[0.06] px-1">{httpStatus.token}</code>{" "}
+                  访问 Token（读写）：<code className="rounded bg-ink-900/[0.06] px-1">{httpStatus.token}</code>{" "}
                   <button
                     type="button"
                     onClick={() => void handleCopy("http-token", httpStatus.token, "访问 Token")}
@@ -1442,9 +1518,150 @@ export function HarnessPanel({
                     重置 Token
                   </button>
                 </p>
+                <p className="break-all" data-testid="harness-http-readonly-token">
+                  只读 Token（仅查询，不能写回）：{" "}
+                  <code className="rounded bg-ink-900/[0.06] px-1">{httpStatus.readonlyToken || "—"}</code>{" "}
+                  {httpStatus.readonlyToken && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy("http-ro-token", httpStatus.readonlyToken || "", "只读 Token")}
+                      className="text-ocean-700 underline"
+                    >
+                      复制只读 Token
+                    </button>
+                  )}
+                  {typeof httpStatus.rateLimitPerMin === "number" && (
+                    <span className="text-ink-500"> · 每 IP 每分钟上限 {httpStatus.rateLimitPerMin} 次</span>
+                  )}
+                </p>
               </div>
             )}
             {httpError && <p className="mt-2 text-meta text-vermilion-600">{httpError}</p>}
+          </div>
+        )}
+
+        {developer && (
+          <div
+            className="rounded-xl border border-violet-500/25 bg-violet-500/[0.04] px-3 py-2.5"
+            data-testid="harness-prompt-templates"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-ink-800">自定义提示词模板（错题解析 / 复盘 / 变式题）</p>
+                <p className="mt-0.5 text-meta text-ink-500">
+                  保存后本机生效，并自动附在 MCP initialize 说明里供外部 harness 优先采用；留空恢复默认。
+                </p>
+              </div>
+              <span className="text-meta text-ink-500" data-testid="prompt-templates-status">
+                {promptTemplates?.isCustom ? "已自定义" : "使用默认"}
+              </span>
+            </div>
+            <div className="mt-2 space-y-2">
+              {(
+                [
+                  ["mistakeAnalysis", "错题解析模板"],
+                  ["review", "复盘模板"],
+                  ["variation", "变式题模板"],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="block">
+                  <span className="text-meta font-semibold text-ink-700">{label}</span>
+                  <textarea
+                    data-testid={`prompt-template-${key}`}
+                    rows={3}
+                    value={promptDraft[key]}
+                    placeholder={promptTemplates?.defaults[key] ?? ""}
+                    onChange={(e) => setPromptDraft((cur) => ({ ...cur, [key]: e.target.value }))}
+                    className="field mt-1 w-full !py-1.5 font-mono text-meta leading-relaxed"
+                  />
+                </label>
+              ))}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="prompt-templates-save"
+                disabled={promptBusy}
+                onClick={() => void handleSavePromptTemplates()}
+                className="btn-primary !px-3 !py-1.5 text-xs"
+              >
+                {promptBusy ? "保存中…" : "保存模板"}
+              </button>
+              <button
+                type="button"
+                data-testid="prompt-templates-reset"
+                disabled={promptBusy}
+                onClick={() => void handleResetPromptTemplates()}
+                className="btn-ghost !px-3 !py-1.5 text-xs"
+              >
+                恢复默认
+              </button>
+              {promptMessage && (
+                <span className="text-meta text-ink-600" data-testid="prompt-templates-message">
+                  {promptMessage}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {developer && (
+          <div
+            className="rounded-xl border border-ink-900/10 bg-paper-50 px-3 py-2.5"
+            data-testid="harness-audit-card"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-ink-800">HTTP 接入审计日志（最近 20 条）</p>
+                <p className="mt-0.5 text-meta text-ink-500">
+                  记录每次请求的来源 IP、Token 权限、调用的方法/工具与结果（ok / denied / unauthorized / rate_limited）。
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="harness-audit-refresh"
+                disabled={auditLoading}
+                onClick={() => void loadAuditLog()}
+                className="btn-ghost !px-2.5 !py-1 text-meta"
+              >
+                {auditLoading ? "刷新中…" : "刷新日志"}
+              </button>
+            </div>
+            {auditEntries.length === 0 ? (
+              <p className="mt-1.5 text-meta text-ink-400" data-testid="harness-audit-empty">
+                暂无 HTTP 接入记录（手机/平板直连本机 MCP 或局域网自检后会出现）。
+              </p>
+            ) : (
+              <ul className="mt-1.5 space-y-1" data-testid="harness-audit-list">
+                {auditEntries
+                  .slice()
+                  .reverse()
+                  .map((entry, index) => (
+                    <li
+                      key={`${entry.at}-${index}`}
+                      data-testid="harness-audit-row"
+                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-ink-600"
+                    >
+                      <span>{entry.at}</span>
+                      <span>{entry.remote}</span>
+                      <span className="rounded border border-ink-900/10 bg-paper-100 px-1">{entry.role}</span>
+                      <span>{entry.method}</span>
+                      {entry.tool && <span>{entry.tool}</span>}
+                      <span
+                        className={
+                          entry.status === "ok"
+                            ? "text-emerald-700"
+                            : entry.status === "denied" || entry.status === "unauthorized"
+                              ? "text-vermilion-700"
+                              : "text-amber-700"
+                        }
+                      >
+                        {entry.status}
+                      </span>
+                    </li>
+                  ))}
+              </ul>
+            )}
           </div>
         )}
 

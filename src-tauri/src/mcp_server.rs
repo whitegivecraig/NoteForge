@@ -11,9 +11,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -31,6 +31,24 @@ const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_HTTP_HEADERS: usize = 64 * 1024;
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
 pub const DEFAULT_LEASE_SECONDS: i64 = 900;
+/// Per-IP request budget for the embedded Streamable HTTP endpoint (per minute).
+pub const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 240;
+pub const MAX_AUDIT_ENTRIES: usize = 200;
+
+/// Tools that mutate local study data / task state. A read-only HTTP token may
+/// only call the remaining read-only tools.
+pub const WRITE_TOOLS: &[&str] = &[
+    "save_markdown_note",
+    "create_flashcards",
+    "complete_study_task",
+    "fail_study_task",
+    "create_deadline",
+    "claim_study_task",
+];
+
+pub fn tool_is_write(name: &str) -> bool {
+    WRITE_TOOLS.iter().any(|tool| *tool == name)
+}
 
 pub const MCP_TOOL_NAMES: &[&str] = &[
     "list_bookshelf",
@@ -1268,7 +1286,7 @@ impl McpServer {
                             "title": "NoteForge 知枢学习 MCP",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "instructions": INSTRUCTIONS,
+                        "instructions": self.instructions_text(),
                     },
                 }))
             }
@@ -1307,6 +1325,18 @@ impl McpServer {
                 "id": id,
                 "error": { "code": -32601, "message": format!("Method not found: {other}") },
             })),
+        }
+    }
+
+    fn instructions_text(&self) -> String {
+        let suffix = self
+            .db
+            .with_conn(|conn| Ok(crate::prompt_templates::instructions_suffix(conn)))
+            .unwrap_or_default();
+        if suffix.trim().is_empty() {
+            INSTRUCTIONS.to_string()
+        } else {
+            format!("{INSTRUCTIONS}\n\n{suffix}")
         }
     }
 
@@ -1669,22 +1699,134 @@ fn tokens_match(expected: &str, provided: &str) -> bool {
     a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn authorized(headers: &HashMap<String, String>, token: &str) -> bool {
-    if token.is_empty() {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpRole {
+    ReadWrite,
+    ReadOnly,
+}
+
+impl HttpRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpRole::ReadWrite => "read_write",
+            HttpRole::ReadOnly => "read_only",
+        }
     }
-    let bearer_ok = headers
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpAuth {
+    pub read_write_token: String,
+    pub read_only_token: String,
+}
+
+impl HttpAuth {
+    /// Legacy single-token setup (read-write only).
+    pub fn single(token: String) -> Self {
+        Self {
+            read_write_token: token,
+            read_only_token: String::new(),
+        }
+    }
+}
+
+pub type HttpAuditLog = Arc<Mutex<Vec<crate::models::McpAuditEntry>>>;
+
+pub fn new_audit_log() -> HttpAuditLog {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+fn push_audit(log: &HttpAuditLog, remote: &str, role: &str, method: &str, tool: &str, status: &str) {
+    let entry = crate::models::McpAuditEntry {
+        at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        remote: remote.to_string(),
+        role: role.to_string(),
+        method: method.to_string(),
+        tool: tool.to_string(),
+        status: status.to_string(),
+    };
+    if let Ok(mut guard) = log.lock() {
+        guard.push(entry);
+        if guard.len() > MAX_AUDIT_ENTRIES {
+            let drop_count = guard.len() - MAX_AUDIT_ENTRIES;
+            guard.drain(0..drop_count);
+        }
+    }
+}
+
+fn provided_token(headers: &HashMap<String, String>) -> Option<&str> {
+    headers
         .get("authorization")
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .map(|v| tokens_match(token, v.trim()))
-        .unwrap_or(false);
-    if bearer_ok {
-        return true;
+        .map(|v| v.trim())
+        .or_else(|| headers.get("x-noteforge-token").map(|v| v.trim()))
+}
+
+fn authorize_role(headers: &HashMap<String, String>, auth: &HttpAuth) -> Option<HttpRole> {
+    if auth.read_write_token.is_empty() {
+        return Some(HttpRole::ReadWrite);
     }
-    headers
-        .get("x-noteforge-token")
-        .map(|v| tokens_match(token, v.trim()))
-        .unwrap_or(false)
+    let provided = provided_token(headers)?;
+    if tokens_match(&auth.read_write_token, provided) {
+        return Some(HttpRole::ReadWrite);
+    }
+    if !auth.read_only_token.is_empty() && tokens_match(&auth.read_only_token, provided) {
+        return Some(HttpRole::ReadOnly);
+    }
+    None
+}
+
+/// Fixed per-minute window, keyed by client IP.
+pub type HttpRateWindows = Arc<Mutex<HashMap<String, (Instant, u32)>>>;
+
+pub fn new_rate_windows() -> HttpRateWindows {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+fn rate_limited(windows: &HttpRateWindows, key: &str, limit: u32) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let Ok(mut guard) = windows.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    let entry = guard.entry(key.to_string()).or_insert((now, 0));
+    if now.duration_since(entry.0) >= Duration::from_secs(60) {
+        entry.0 = now;
+        entry.1 = 0;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    entry.1 > limit
+}
+
+fn payload_rpc_summary(payload: &Value) -> (String, String, bool) {
+    let items: Vec<&Value> = match payload.as_array() {
+        Some(list) => list.iter().collect(),
+        None => vec![payload],
+    };
+    let mut methods: Vec<String> = Vec::new();
+    let mut tools: Vec<String> = Vec::new();
+    let mut calls_write = false;
+    for item in items {
+        let method = item.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        if method == "tools/call" {
+            if let Some(name) = item
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+            {
+                tools.push(name.to_string());
+                if tool_is_write(name) {
+                    calls_write = true;
+                }
+            }
+        }
+        if !method.is_empty() && !methods.contains(&method) {
+            methods.push(method);
+        }
+    }
+    (methods.join(","), tools.join(","), calls_write)
 }
 
 fn http_response(
@@ -1747,7 +1889,15 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Vec
     }
 }
 
-fn handle_http_client(stream: TcpStream, server: Arc<McpServer>, token: String) {
+fn handle_http_client(
+    stream: TcpStream,
+    peer: String,
+    server: Arc<McpServer>,
+    auth: HttpAuth,
+    rate_windows: HttpRateWindows,
+    rate_limit: u32,
+    audit: HttpAuditLog,
+) {
     let mut stream = stream;
     // Windows Winsock inherits non-blocking mode from the listening socket;
     // switch accepted client sockets back to blocking so read_line/read_exact
@@ -1807,18 +1957,32 @@ fn handle_http_client(stream: TcpStream, server: Arc<McpServer>, token: String) 
         let _ = http_json(&mut stream, 404, "Not Found", &json!({"error":"MCP endpoint is /mcp"}), &[]);
         return;
     }
-    if !authorized(&headers, &token) {
-        let _ = http_json(&mut stream, 401, "Unauthorized", &json!({"error":"invalid or missing bearer token"}), &[("WWW-Authenticate", "Bearer")]);
+    if method != "OPTIONS" && rate_limited(&rate_windows, &peer, rate_limit) {
+        push_audit(&audit, &peer, "unknown", &method, "", "rate_limited");
+        let _ = http_json(
+            &mut stream,
+            429,
+            "Too Many Requests",
+            &json!({"error":"rate limit exceeded","retryAfterSeconds":60}),
+            &[("Retry-After", "60")],
+        );
         return;
     }
+    let Some(role) = authorize_role(&headers, &auth) else {
+        push_audit(&audit, &peer, "anonymous", &method, "", "unauthorized");
+        let _ = http_json(&mut stream, 401, "Unauthorized", &json!({"error":"invalid or missing bearer token"}), &[("WWW-Authenticate", "Bearer")]);
+        return;
+    };
 
     match method.as_str() {
         "GET" => {
             // Stateless server: no standalone SSE channel offered (405 is explicitly
             // allowed by the Streamable HTTP spec; clients fall back to POST-only).
+            push_audit(&audit, &peer, role.as_str(), "GET", "", "ok");
             let _ = http_json(&mut stream, 405, "Method Not Allowed", &json!({"error":"standalone SSE not supported; use POST"}), &[("Allow", "POST, DELETE, OPTIONS")]);
         }
         "DELETE" => {
+            push_audit(&audit, &peer, role.as_str(), "DELETE", "", "ok");
             let _ = http_json(&mut stream, 200, "OK", &json!({"ok":true}), &[]);
         }
         "POST" => {
@@ -1866,11 +2030,36 @@ fn handle_http_client(stream: TcpStream, server: Arc<McpServer>, token: String) 
                 .cloned()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+            let (rpc_method, tool_names, calls_write) = payload_rpc_summary(&payload);
+            if role == HttpRole::ReadOnly && calls_write {
+                push_audit(&audit, &peer, role.as_str(), &rpc_method, &tool_names, "denied");
+                let id = payload
+                    .get("id")
+                    .cloned()
+                    .or_else(|| {
+                        payload
+                            .as_array()
+                            .and_then(|items| items.iter().find_map(|item| item.get("id").cloned()))
+                    })
+                    .unwrap_or(Value::Null);
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": format!("只读 Token 不能调用写工具：{}（请使用读写 Token）", tool_names),
+                    },
+                });
+                let _ = http_json(&mut stream, 200, "OK", &response, &[("Mcp-Session-Id", session_id.as_str())]);
+                return;
+            }
             match server.handle_payload(&payload) {
                 None => {
+                    push_audit(&audit, &peer, role.as_str(), &rpc_method, &tool_names, "ok");
                     let _ = http_response(&mut stream, 202, "Accepted", b"", "application/json", &[("Mcp-Session-Id", session_id.as_str())]);
                 }
                 Some(response) => {
+                    push_audit(&audit, &peer, role.as_str(), &rpc_method, &tool_names, "ok");
                     let _ = http_json(&mut stream, 200, "OK", &response, &[("Mcp-Session-Id", session_id.as_str())]);
                 }
             }
@@ -1882,19 +2071,46 @@ fn handle_http_client(stream: TcpStream, server: Arc<McpServer>, token: String) 
 }
 
 /// Runs the Streamable HTTP server until `stop` is set to true.
+/// Legacy entry point: single read-write token, default rate limit, fresh audit log.
 pub fn serve_http(
     server: Arc<McpServer>,
     listener: TcpListener,
     token: String,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    serve_http_with(
+        server,
+        listener,
+        HttpAuth::single(token),
+        stop,
+        DEFAULT_RATE_LIMIT_PER_MIN,
+        new_audit_log(),
+    )
+}
+
+/// Streamable HTTP server with token role grading, per-IP rate limiting and an
+/// in-memory audit log shared with the caller.
+pub fn serve_http_with(
+    server: Arc<McpServer>,
+    listener: TcpListener,
+    auth: HttpAuth,
+    stop: Arc<AtomicBool>,
+    rate_limit_per_min: u32,
+    audit: HttpAuditLog,
+) -> io::Result<()> {
+    let rate_windows = new_rate_windows();
     listener.set_nonblocking(true)?;
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, addr)) => {
                 let srv = Arc::clone(&server);
-                let tok = token.clone();
-                thread::spawn(move || handle_http_client(stream, srv, tok));
+                let auth = auth.clone();
+                let windows = Arc::clone(&rate_windows);
+                let audit = Arc::clone(&audit);
+                let peer = addr.ip().to_string();
+                thread::spawn(move || {
+                    handle_http_client(stream, peer, srv, auth, windows, rate_limit_per_min, audit)
+                });
             }
             Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
@@ -2420,6 +2636,71 @@ mod tests {
         assert!(is_error);
         let (_, is_error) = call(&server, "no_such_tool", json!({}));
         assert!(is_error);
+    }
+
+    #[test]
+    fn http_readonly_token_write_denied_rate_limit_and_audit() {
+        let db = Database::open_in_memory().unwrap();
+        let server = Arc::new(McpServer::from_connection(db, std::env::temp_dir()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let audit = new_audit_log();
+        let auth = HttpAuth {
+            read_write_token: "rw-secret".into(),
+            read_only_token: "ro-secret".into(),
+        };
+        let handle = {
+            let stop = Arc::clone(&stop);
+            let audit = Arc::clone(&audit);
+            thread::spawn(move || serve_http_with(server, listener, auth, stop, 5, audit).unwrap())
+        };
+
+        // 1) Wrong token -> 401 and audited.
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        let (code, _, _) = http_post_rpc(&addr, "/mcp", "wrong-token", None, &ping).unwrap();
+        assert_eq!(code, 401);
+
+        // 2) Read-only token can call read tools.
+        let read_call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_bookshelf","arguments":{}}});
+        let (code, _, body) = http_post_rpc(&addr, "/mcp", "ro-secret", None, &read_call).unwrap();
+        assert_eq!(code, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["result"]["isError"], false);
+
+        // 3) Read-only token cannot call write tools.
+        let write_call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_deadline","arguments":{"title":"线代作业","due_date":"2027-01-05"}}});
+        let (code, _, body) = http_post_rpc(&addr, "/mcp", "ro-secret", None, &write_call).unwrap();
+        assert_eq!(code, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], -32001);
+        assert!(parsed["error"]["message"].as_str().unwrap().contains("只读 Token"));
+
+        // 4) Read-write token can call the same write tool.
+        let (code, _, body) = http_post_rpc(&addr, "/mcp", "rw-secret", None, &write_call).unwrap();
+        assert_eq!(code, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed.get("result").is_some(), "{parsed}");
+
+        // 5) Fifth request in the minute is allowed, sixth hits the rate limit.
+        let (code, _, _) = http_post_rpc(&addr, "/mcp", "rw-secret", None, &ping).unwrap();
+        assert_eq!(code, 200);
+        let (code, _, body) = http_post_rpc(&addr, "/mcp", "rw-secret", None, &ping).unwrap();
+        assert_eq!(code, 429);
+        assert!(body.contains("rate limit exceeded"));
+
+        let entries = audit.lock().unwrap().clone();
+        assert!(entries.iter().any(|e| e.status == "unauthorized"));
+        assert!(entries
+            .iter()
+            .any(|e| e.status == "denied" && e.role == "read_only" && e.tool == "create_deadline"));
+        assert!(entries.iter().any(|e| e.status == "ok" && e.role == "read_only" && e.tool == "list_bookshelf"));
+        assert!(entries.iter().any(|e| e.status == "ok" && e.role == "read_write" && e.tool == "create_deadline"));
+        assert!(entries.iter().any(|e| e.status == "rate_limited"));
+        assert!(entries.len() <= MAX_AUDIT_ENTRIES);
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
     }
 
     #[test]

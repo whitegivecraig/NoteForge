@@ -1304,7 +1304,23 @@ pub struct McpHttpStatus {
     /// Reachable MCP endpoint URL (e.g. http://192.168.1.5:8766/mcp or http://127.0.0.1:8766/mcp).
     pub url: String,
     pub token: String,
+    /// v2.5.0：只读 Token（可调用只读工具，不能写回笔记/闪卡/任务状态）。
+    pub readonly_token: String,
+    /// 每 IP 每分钟请求上限（限流）。
+    pub rate_limit_per_min: u32,
     pub port_setting: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuditEntry {
+    pub at: String,
+    pub remote: String,
+    pub role: String,
+    pub method: String,
+    pub tool: String,
+    /// ok / denied / unauthorized / rate_limited
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -138,8 +138,38 @@ export const MOCK_BACKEND = `
     schemaVersion: 5, migrationCount: 5, tableCount: 21, fts5Enabled: true,
     courseCount: 1, noteCount: 2, dbSizeBytes: 131072,
   };
-  const ensureHarnessTargets = () => {
-    state.harnessTargets = state.harnessTargets || [
+  const mockHttpStatus = (s, running, allowLanOverride) => ({
+    supported: true,
+    running,
+    bind: running ? (allowLanOverride ? "0.0.0.0" : "127.0.0.1") : "",
+    port: s.mcpHttpPort || 8766,
+    allowLan: Boolean(allowLanOverride),
+    url: "http://127.0.0.1:" + (s.mcpHttpPort || 8766) + "/mcp",
+    token: "mock-token-123",
+    readonlyToken: "mock-ro-token-456",
+    rateLimitPerMin: 240,
+    portSetting: s.mcpHttpPort || 8766,
+  });
+  const mockPromptDefaults = {
+    mistakeAnalysis: "默认错题解析模板：按看题抓信号 → 关键破局 → 严谨推导整理。",
+    review: "默认复盘模板：汇总近 7 天薄弱点、错因与到期闪卡，给出 3 天计划。",
+    variation: "默认变式题模板：生成 2 道变式题并各配 1 张闪卡。",
+  };
+  const mockPromptPayload = (s) => {
+    const custom = s.promptTemplatesCustom;
+    if (!custom) return { defaults: mockPromptDefaults, current: { ...mockPromptDefaults }, isCustom: false };
+    const pick = (value, fallback) => (String(value || "").trim() ? String(value).trim() : fallback);
+    return {
+      defaults: mockPromptDefaults,
+      current: {
+        mistakeAnalysis: pick(custom.mistakeAnalysis, mockPromptDefaults.mistakeAnalysis),
+        review: pick(custom.review, mockPromptDefaults.review),
+        variation: pick(custom.variation, mockPromptDefaults.variation),
+      },
+      isCustom: true,
+    };
+  };
+  const ensureHarnessTargets = () => {    state.harnessTargets = state.harnessTargets || [
       { id: "workbuddy", name: "WorkBuddy", configPath: "C:/mock/home/.workbuddy-ai/mcp.json", format: "json", detected: true, configured: false, canInject: true },
       { id: "claude_code", name: "Claude Code", configPath: "C:/mock/home/.claude.json", format: "json", detected: true, configured: false, canInject: true },
       { id: "cursor", name: "Cursor", configPath: "C:/mock/home/.cursor/mcp.json", format: "json", detected: false, configured: false, canInject: true },
@@ -465,20 +495,40 @@ export const MOCK_BACKEND = `
       };
       case "get_harness_mcp_http_status": {
         const running = Boolean(state.mcpHttpRunning);
-        return {
-          supported: true, running, bind: running ? "127.0.0.1" : "", port: state.mcpHttpPort || 8766, allowLan: false,
-          url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123",
-          portSetting: state.mcpHttpPort || 8766,
-        };
+        return { ...mockHttpStatus(state, running) };
       }
       case "start_harness_mcp_http_server": {
         state.mcpHttpRunning = true;
         if (args?.port) state.mcpHttpPort = args.port;
-        return { supported: true, running: true, bind: args?.allowLan ? "0.0.0.0" : "127.0.0.1", port: state.mcpHttpPort || 8766, allowLan: Boolean(args?.allowLan), url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123", portSetting: state.mcpHttpPort || 8766 };
+        return { ...mockHttpStatus(state, true, Boolean(args?.allowLan)) };
       }
       case "stop_harness_mcp_http_server": {
         state.mcpHttpRunning = false;
-        return { supported: true, running: false, bind: "", port: state.mcpHttpPort || 8766, allowLan: false, url: "http://127.0.0.1:" + (state.mcpHttpPort || 8766) + "/mcp", token: "mock-token-123", portSetting: state.mcpHttpPort || 8766 };
+        return { ...mockHttpStatus(state, false) };
+      }
+      case "get_harness_mcp_audit_log": {
+        const log = state.mcpAuditLog || [
+          { at: "2027-01-01T09:00:00Z", remote: "192.168.1.20", role: "read_only", method: "tools/call", tool: "save_markdown_note", status: "denied" },
+          { at: "2027-01-01T08:59:30Z", remote: "192.168.1.20", role: "read_only", method: "tools/call", tool: "list_bookshelf", status: "ok" },
+        ];
+        const limit = Number(args?.limit || 50);
+        return log.slice(-limit);
+      }
+      case "get_prompt_templates": {
+        return mockPromptPayload(state);
+      }
+      case "save_prompt_templates": {
+        const input = args?.input || {};
+        state.promptTemplatesCustom = {
+          mistakeAnalysis: String(input.mistakeAnalysis ?? "").trim(),
+          review: String(input.review ?? "").trim(),
+          variation: String(input.variation ?? "").trim(),
+        };
+        return mockPromptPayload(state);
+      }
+      case "reset_prompt_templates": {
+        state.promptTemplatesCustom = null;
+        return mockPromptPayload(state);
       }
       case "run_harness_mcp_self_test": {
         return {

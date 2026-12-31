@@ -104,6 +104,8 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
         || Boolean(panel?.querySelector('[data-testid="harness-self-test"]'))
         || Boolean(panel?.querySelector('[data-testid="harness-http-card"]')),
       hasPrompt: Boolean(panel?.querySelector('[data-testid="harness-copy-prompt"]')),
+      hasDevExtras: Boolean(panel?.querySelector('[data-testid="harness-prompt-templates"]'))
+        || Boolean(panel?.querySelector('[data-testid="harness-audit-card"]')),
       hasTechWords: /Harness|MCP|Hub|worker_id/.test(text),
       text: text.slice(0, 600),
     };
@@ -134,6 +136,7 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
       && defaultConnect.statuses.cursor === "电脑上没装"
       && defaultConnect.statuses.dsh === "需手动设置"
       && !defaultConnect.hasLegacyBlocks
+      && !defaultConnect.hasDevExtras
       && defaultConnect.hasPrompt
       && !defaultConnect.hasTechWords
       && injectResult.calledInject && injectResult.calledSelfTest
@@ -260,6 +263,11 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
       hasSelfTest: Boolean(panel?.querySelector('[data-testid="harness-self-test"]')),
       hasHttpCard: Boolean(panel?.querySelector('[data-testid="harness-http-card"]')),
       hasPrompt: Boolean(panel?.querySelector('[data-testid="harness-copy-prompt"]')),
+      hasPromptTemplates: Boolean(panel?.querySelector('[data-testid="harness-prompt-templates"]')),
+      hasAuditCard: Boolean(panel?.querySelector('[data-testid="harness-audit-card"]')),
+      promptStatus: (document.querySelector('[data-testid="prompt-templates-status"]')?.textContent || "").trim(),
+      auditRows: panel?.querySelectorAll('[data-testid="harness-audit-row"]').length || 0,
+      readonlyTokenText: (panel?.querySelector('[data-testid="harness-http-readonly-token"]')?.textContent || "").replace(/\\s+/g, " ").trim(),
       wizardText: (panel?.querySelector('[data-testid="harness-connect-wizard"]')?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 200),
     };
   })()`);
@@ -269,6 +277,69 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
       && devConnect.hasSelfTest && devConnect.hasHttpCard && devConnect.hasPrompt
       && devConnect.wizardText.includes("Harness") && devConnect.wizardText.includes("MCP"),
     JSON.stringify(devConnect),
+  );
+  // v2.5.0 Batch 5：Developer 模式可见自定义提示词模板与 HTTP 审计日志；模板保存 → 自定义 → 恢复默认
+  await evaluate(`(() => {
+    const el = document.querySelector('[data-testid="prompt-template-variation"]');
+    if (!el) return;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "生成 3 道变式题并各配 1 张闪卡");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await sleep(100);
+  await evaluate(`document.querySelector('[data-testid="prompt-templates-save"]')?.click()`);
+  await waitFor(
+    `(document.querySelector('[data-testid="prompt-templates-status"]')?.textContent || "").includes("已自定义")`,
+    "v2.5 prompt templates saved",
+  );
+  const promptSaved = await evaluate(`(() => ({
+    status: (document.querySelector('[data-testid="prompt-templates-status"]')?.textContent || "").trim(),
+    message: (document.querySelector('[data-testid="prompt-templates-message"]')?.textContent || "").trim(),
+    variation: (window.__qaState.promptTemplatesCustom || {}).variation || "",
+    calledSave: (window.__qaCalls || []).includes("save_prompt_templates"),
+  }))()`);
+  await evaluate(`document.querySelector('[data-testid="prompt-templates-reset"]')?.click()`);
+  await waitFor(
+    `(document.querySelector('[data-testid="prompt-templates-status"]')?.textContent || "").includes("使用默认")`,
+    "v2.5 prompt templates reset",
+  );
+  const promptReset = await evaluate(`(() => ({
+    status: (document.querySelector('[data-testid="prompt-templates-status"]')?.textContent || "").trim(),
+    message: (document.querySelector('[data-testid="prompt-templates-message"]')?.textContent || "").trim(),
+    custom: window.__qaState.promptTemplatesCustom || null,
+    calledReset: (window.__qaCalls || []).includes("reset_prompt_templates"),
+  }))()`);
+  check(
+    "v2.5.0 B2c Developer 模式：提示词模板外置可定制（错题解析/复盘/变式题）保存后标记「已自定义」并写入本机，恢复默认后清空；并展示接入审计日志",
+    devConnect.hasPromptTemplates && devConnect.hasAuditCard
+      && devConnect.promptStatus === "使用默认"
+      && devConnect.auditRows === 2
+      && promptSaved.status === "已自定义"
+      && promptSaved.message.includes("已保存")
+      && promptSaved.variation === "生成 3 道变式题并各配 1 张闪卡"
+      && promptSaved.calledSave
+      && promptReset.status === "使用默认"
+      && promptReset.message.includes("恢复默认")
+      && promptReset.custom === null
+      && promptReset.calledReset,
+    JSON.stringify({ devConnect, promptSaved, promptReset }),
+  );
+  await evaluate(`document.querySelector('[data-testid="harness-http-toggle"]')?.click()`);
+  await waitFor(
+    `Boolean(document.querySelector('[data-testid="harness-http-readonly-token"]'))`,
+    "v2.5 http readonly token rendered after start",
+  );
+  const httpStarted = await evaluate(`(() => ({
+    readonlyText: (document.querySelector('[data-testid="harness-http-readonly-token"]')?.textContent || "").replace(/\\s+/g, " ").trim(),
+    calledStart: (window.__qaCalls || []).includes("start_harness_mcp_http_server"),
+  }))()`);
+  check(
+    "v2.5.0 B2d Developer 模式：启动 HTTP 服务后展示读写 Token、只读 Token（仅查询不可写回）与每 IP 每分钟限流上限",
+    httpStarted.calledStart
+      && httpStarted.readonlyText.includes("只读 Token")
+      && httpStarted.readonlyText.includes("mock-ro-token-456")
+      && httpStarted.readonlyText.includes("每分钟上限 240"),
+    JSON.stringify(httpStarted),
   );
   await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
   await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel closed after developer connect");
