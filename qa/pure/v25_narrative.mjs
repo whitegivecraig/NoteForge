@@ -38,13 +38,13 @@ check("v2.5.0 叙事反转：README 首屏先 30 秒结果，MCP / 原理区后�
 });
 
 check("v2.5.0 叙事反转：Release 模板与 B 站 / 群聊演示脚本同口径且技术词后置", () => {
-  const templatePath = new URL("../../.github/RELEASE_TEMPLATE.md", import.meta.url);
+  const templatePath = new URL("../../docs/release-template.md", import.meta.url);
   const demoPath = new URL("../../docs/demo-script-v2.5.md", import.meta.url);
-  assert.ok(existsSync(templatePath), "缺少 .github/RELEASE_TEMPLATE.md");
+  assert.ok(existsSync(templatePath), "缺少 docs/release-template.md");
   assert.ok(existsSync(demoPath), "缺少 docs/demo-script-v2.5.md");
   const template = readFileSync(templatePath, "utf8");
   const demo = readFileSync(demoPath, "utf8");
-  for (const [name, text] of [["RELEASE_TEMPLATE", template], ["demo-script", demo]]) {
+  for (const [name, text] of [["release-template", template], ["demo-script", demo]]) {
     assert.ok(text.includes(PITCH), `${name} 应使用统一 30 秒口径`);
     assert.ok(text.includes("30 秒"), `${name} 应包含 30 秒脚本`);
   }

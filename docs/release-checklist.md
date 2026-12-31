@@ -46,7 +46,7 @@ git push && git push --tags
 - [ ] Windows 发版用 `npm run version:windows -- x.y.z`；Android 发版用 `npm run version:android -- x.y.z`（双端同步用 `npm run version:set -- x.y.z`）
 - [ ] 运行 `cargo check` 更新 `src-tauri/Cargo.lock` 中的包版本
 - [ ] 在 `CHANGELOG.md` 顶部补充本版本条目
-- [ ] Release 正文按 `.github/RELEASE_TEMPLATE.md` 填写：先「30 秒看懂」结果，再亮点与修复，MCP / Harness 等进阶原理后置；演示口径见 `docs/demo-script-v2.5.md`
+- [ ] Release 正文按 `docs/release-template.md` 填写：先「30 秒看懂」结果，再亮点与修复，MCP / Harness 等进阶原理后置；演示口径见 `docs/demo-script-v2.5.md`
 - [ ] 更新 `docs/roadmap.md` 中对应版本的状态与勾选
 - [ ] 更新 `docs/known-issues.md` 中已复测通过的问题状态（未实测不得标「已复测通过」）
 
