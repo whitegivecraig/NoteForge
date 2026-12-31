@@ -72,7 +72,8 @@
 | :--- | :--- | :--- | :--- |
 | **Windows 10/11（推荐）** | `NoteForge_*_x64-setup.exe` | ~6.6 MB | NSIS 安装包（同目录自带 `noteforge-mcp.exe`） |
 | **Android 平板 / 手机** | `NoteForge_*_android_app-universal-release.apk` | ~16.7 MB | 原生 Kotlin 压感手写 + ML Kit 中文离线 OCR |
-| **Linux 桌面端** | `NoteForge_*_amd64.deb` / `.AppImage` | ~8.5 MB | 如精简系统中文变方块，安装 `fonts-noto-cjk` 即可 |
+| **Linux 桌面端（推荐）** | `NoteForge_*_amd64.deb`（首选，靠发行版自带 WebKit 运行时） | ~8.5 MB | 如精简系统中文变方块，安装 `fonts-noto-cjk` / `fonts-noto-color-emoji` 即可 |
+| **Linux 桌面端（免装环境备用）** | `NoteForge_*_amd64.AppImage` | ~83 MB | 内含完整 WebKitGTK + GTK 运行时（解包约 260 MB），所以体积大；系统没装 WebKit 时用这个 |
 | **Linux 云端无头 MCP** | `noteforge-mcp-*-linux-x86_64.tar.gz` | ~1.2 MB | 零 GUI 依赖，可内置 24/7 云端同步 Hub |
 
 > **关于安装提示的坦诚说明**：
