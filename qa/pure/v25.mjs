@@ -56,6 +56,41 @@ const {
   clampQuestionCropRect,
   cropRectToPixels,
   defaultQuestionCropRect,
+  connectWizardTitle,
+  connectWizardLead,
+  connectStepInstallLabel,
+  connectStepInjectLabel,
+  connectStepVerifyLabel,
+  connectRedetectLabel,
+  connectTargetStatusLabel,
+  connectInjectButtonLabel,
+  connectInjectingLabel,
+  connectSelfTestLabel,
+  connectGreenLabel,
+  connectGreenDetail,
+  connectSelfTestFailedLabel,
+  connectInjectSuccessToast,
+  connectInjectFailToast,
+  connectNoTargetHint,
+  connectManualTargetHint,
+  connectPromptTitle,
+  connectPromptExample,
+  connectWizardSkipHint,
+  connectMobileGuideTitle,
+  connectMobileGuideBody,
+  connectTargetName,
+  SETUP_CHOICES,
+  SETUP_PROVIDER_PRESETS,
+  buildQuickProviderInput,
+  setupChoiceById,
+  setupPresetById,
+  summarizeAiProviders,
+  validateQuickApiKey,
+  buildNoteforgeMcpEntry,
+  codexNoteforgeBlock,
+  configHasNoteforge,
+  mergeCodexTomlText,
+  mergeMcpJsonText,
 } = pureEnv;
 
 const TECH_WORD_RE = /Harness|MCP|Hub|worker_id/;
@@ -312,5 +347,196 @@ export function runV25() {
     const tiny = cropRectToPixels({ left: 600, top: -5, right: -3, bottom: 900 }, 100, 50);
     assert.ok(tiny.x >= 0 && tiny.y >= 0 && tiny.x + tiny.width <= 100 && tiny.y + tiny.height <= 50);
     assert.ok(tiny.width >= 1 && tiny.height >= 1);
+  });
+
+  // -----------------------------------------------------------------------
+  // E：Batch 3 P1 上手兜底 — 连接向导文案 / 三选一 / MCP 配置无损合并
+  // -----------------------------------------------------------------------
+  check("v2.5.0 E 连接向导（默认学习模式）：文案与目标名称不含 Harness / MCP / Hub / worker_id，Developer 模式恢复原文", () => {
+    const defaultTexts = [
+      connectWizardTitle(false),
+      connectWizardLead(false),
+      connectStepInstallLabel(false),
+      connectStepInjectLabel(false),
+      connectStepVerifyLabel(false),
+      connectRedetectLabel(false),
+      connectTargetStatusLabel(false, { detected: false, configured: false, canInject: true }),
+      connectTargetStatusLabel(false, { detected: true, configured: false, canInject: true }),
+      connectTargetStatusLabel(false, { detected: true, configured: false, canInject: false }),
+      connectTargetStatusLabel(false, { detected: true, configured: true, canInject: true }),
+      connectInjectButtonLabel(false, false),
+      connectInjectButtonLabel(false, true),
+      connectInjectingLabel(false),
+      connectSelfTestLabel(false),
+      connectGreenLabel(false),
+      connectGreenDetail(false, { toolCount: 8, latencyMs: 42 }),
+      connectSelfTestFailedLabel(false),
+      connectInjectSuccessToast(false, "WorkBuddy", "C:/x/.cursor/mcp.json.bak"),
+      connectInjectFailToast(false, "WorkBuddy", "boom"),
+      connectNoTargetHint(false),
+      connectManualTargetHint(false, "DeepSeek 整理工具"),
+      connectPromptTitle(false),
+      connectPromptExample(false, "raw MCP prompt"),
+      connectWizardSkipHint(false),
+      connectMobileGuideTitle(false),
+      connectMobileGuideBody(false),
+      connectTargetName(false, "dsh", "DeepSeek Harness"),
+      connectTargetName(false, "workbuddy", "WorkBuddy"),
+      connectTargetName(false, "unknown", "Some Harness Tool"),
+    ];
+    for (const text of defaultTexts) {
+      assert.ok(text.length > 0 && !TECH_WORD_RE.test(text), text);
+    }
+    assert.equal(connectPromptExample(false, "raw MCP prompt"), "把「待整理」里的题目和页面截图整理成错题笔记和闪卡，写回知枢。");
+    assert.equal(connectTargetName(false, "dsh", "DeepSeek Harness"), "DeepSeek 整理工具");
+    assert.equal(connectTargetName(false, "workbuddy", "WorkBuddy"), "WorkBuddy");
+
+    assert.match(connectWizardTitle(true), /Harness/);
+    assert.match(connectWizardLead(true), /MCP/);
+    assert.equal(connectTargetName(true, "dsh", "DeepSeek Harness"), "DeepSeek Harness");
+    assert.equal(connectPromptExample(true, "raw MCP prompt"), "raw MCP prompt");
+    assert.equal(connectInjectButtonLabel(true, false), "一键注入");
+    assert.equal(connectInjectButtonLabel(true, true), "重新注入");
+    assert.match(connectGreenLabel(true), /MCP/);
+    assert.equal(connectTargetStatusLabel(true, { detected: true, configured: false, canInject: true }), "已安装，待注入");
+    assert.equal(connectTargetStatusLabel(false, { detected: true, configured: true, canInject: true }), "已连接");
+    assert.equal(connectTargetStatusLabel(false, { detected: false, configured: false, canInject: true }), "电脑上没装");
+    assert.equal(connectTargetStatusLabel(false, { detected: true, configured: false, canInject: false }), "需手动设置");
+  });
+
+  check("v2.5.0 E 上手三选一：三张卡片文案齐全且默认模式不含技术黑话；选择器/预设回落安全", () => {
+    assert.deepEqual(SETUP_CHOICES.map((c) => c.id), ["harness", "api_key", "local"]);
+    assert.equal(SETUP_CHOICES[0].title, "复用电脑上的订阅工具 · 0 额外 API 费");
+    assert.equal(SETUP_CHOICES[1].title, "填一枚通用 API Key");
+    assert.match(SETUP_CHOICES[2].title, /纯本地与免费网页 AI/);
+    for (const choice of SETUP_CHOICES) {
+      assert.ok(choice.badge && choice.description && choice.actionLabel && choice.developerNote);
+      assert.ok(!TECH_WORD_RE.test(`${choice.badge} ${choice.title} ${choice.description} ${choice.actionLabel}`), choice.id);
+    }
+    assert.equal(setupChoiceById("api_key").id, "api_key");
+    assert.equal(setupChoiceById("nope").id, "local");
+    assert.ok(SETUP_PROVIDER_PRESETS.length >= 4);
+    assert.deepEqual(
+      SETUP_PROVIDER_PRESETS.map((p) => p.id),
+      ["deepseek", "qwen_vl", "openrouter", "siliconflow", "ollama"],
+    );
+    assert.equal(setupPresetById("ollama").needsKey, false);
+    assert.equal(setupPresetById("nope").id, "deepseek");
+  });
+
+  check("v2.5.0 E validateQuickApiKey / buildQuickProviderInput：校验 Key 并生成 ai_providers 输入", () => {
+    assert.equal(validateQuickApiKey("deepseek", "").ok, false);
+    assert.match(validateQuickApiKey("deepseek", "short").error, /API Key/);
+    assert.equal(validateQuickApiKey("deepseek", "sk-abcdef1234567890").ok, true);
+    assert.equal(validateQuickApiKey("deepseek", "sk-abc def1234567890").ok, false);
+    assert.match(validateQuickApiKey("deepseek", "sk-abc def1234567890").error, /空格/);
+    // 本机 Ollama 不需要 Key
+    assert.equal(validateQuickApiKey("ollama", "").ok, true);
+
+    const ds = buildQuickProviderInput("deepseek", "  sk-abcdef1234567890  ");
+    assert.equal(ds.name, "DeepSeek");
+    assert.equal(ds.providerType, "openai_compatible");
+    assert.equal(ds.baseUrl, "https://api.deepseek.com/v1");
+    assert.equal(ds.model, "deepseek-chat");
+    assert.equal(ds.apiKey, "sk-abcdef1234567890");
+    assert.equal(ds.isDefault, true);
+
+    const qwen = buildQuickProviderInput("qwen_vl", "sk-qwen1234567890");
+    assert.equal(qwen.providerType, "openai_compatible");
+    assert.match(qwen.model, /vl/i);
+
+    const ollama = buildQuickProviderInput("ollama", "ignored-key");
+    assert.equal(ollama.providerType, "ollama");
+    assert.equal(ollama.apiKey, "");
+    assert.equal(ollama.baseUrl, "http://127.0.0.1:11434/v1");
+
+    assert.match(summarizeAiProviders([]), /还没有填写 API Key/);
+    assert.equal(summarizeAiProviders([{ name: "DeepSeek", isDefault: true, hasApiKey: true }]), "已配置：DeepSeek");
+    assert.equal(summarizeAiProviders([{ name: "本机 Ollama", hasApiKey: false }]), "已配置：本机 Ollama（本机模型）");
+  });
+
+  check("v2.5.0 E MCP 配置无损合并：JSON 保留其它 MCP server 与顶层字段、仅替换 noteforge 节点且幂等", () => {
+    const entry = buildNoteforgeMcpEntry("C:/nf/noteforge-mcp.exe", "C:/nf/data");
+    assert.deepEqual(entry, {
+      type: "stdio",
+      command: "C:/nf/noteforge-mcp.exe",
+      args: [],
+      env: { NOTEFORGE_DATA_DIR: "C:/nf/data" },
+    });
+
+    const existing = JSON.stringify(
+      {
+        theme: "dark",
+        mcpServers: {
+          github: { command: "gh-mcp", args: ["serve"] },
+          noteforge: { command: "old-exe", args: ["--stale"] },
+        },
+        other: [1, 2, 3],
+      },
+      null,
+      2,
+    );
+    const merged = mergeMcpJsonText(existing, "C:/nf/noteforge-mcp.exe", "C:/nf/data");
+    const parsed = JSON.parse(merged);
+    assert.equal(parsed.theme, "dark");
+    assert.deepEqual(parsed.other, [1, 2, 3]);
+    assert.deepEqual(parsed.mcpServers.github, { command: "gh-mcp", args: ["serve"] });
+    assert.equal(parsed.mcpServers.noteforge.command, "C:/nf/noteforge-mcp.exe");
+    assert.equal(parsed.mcpServers.noteforge.env.NOTEFORGE_DATA_DIR, "C:/nf/data");
+    assert.ok(merged.endsWith("\n"));
+    // 幂等
+    assert.equal(mergeMcpJsonText(merged, "C:/nf/noteforge-mcp.exe", "C:/nf/data"), merged);
+    // 空文本 / null 也能新建
+    const fresh = JSON.parse(mergeMcpJsonText(null, "/opt/nf-mcp", "/data"));
+    assert.equal(fresh.mcpServers.noteforge.command, "/opt/nf-mcp");
+    // 非法输入不静默吞掉
+    assert.throws(() => mergeMcpJsonText("{ not json", "x", "y"));
+    assert.throws(() => mergeMcpJsonText("[]", "x", "y"));
+    assert.throws(() => mergeMcpJsonText('{"mcpServers": []}', "x", "y"));
+    assert.equal(configHasNoteforge("json", merged), true);
+    assert.equal(configHasNoteforge("json", existing), true);
+    assert.equal(configHasNoteforge("json", '{"mcpServers":{"github":{}}}'), false);
+    assert.equal(configHasNoteforge("json", "{bad"), false);
+  });
+
+  check("v2.5.0 E Codex CLI TOML 无损合并：仅替换 [mcp_servers.noteforge] 及子表，保留其它配置且幂等", () => {
+    const existing = [
+      'model = "o3"',
+      "",
+      "[mcp_servers.other]",
+      'command = "other"',
+      'args = ["--a"]',
+      "",
+      "[mcp_servers.noteforge]",
+      'command = "old-exe"',
+      'args = ["--stale"]',
+      "",
+      "[mcp_servers.noteforge.env]",
+      'NOTEFORGE_DATA_DIR = "old-dir"',
+      "",
+      "[profiles.fast]",
+      'model = "o4-mini"',
+      "",
+    ].join("\n");
+    const merged = mergeCodexTomlText(existing, "C:/nf/noteforge-mcp.exe", "C:/nf/data");
+    assert.ok(merged.includes('model = "o3"'));
+    assert.ok(merged.includes("[mcp_servers.other]"));
+    assert.ok(merged.includes("[profiles.fast]"));
+    assert.equal(merged.split("[mcp_servers.noteforge]").length - 1, 1);
+    assert.equal(merged.split("[mcp_servers.noteforge.env]").length - 1, 1);
+    assert.ok(!merged.includes("old-exe") && !merged.includes("--stale") && !merged.includes("old-dir"));
+    assert.ok(merged.includes('command = "C:/nf/noteforge-mcp.exe"'));
+    assert.ok(merged.includes('NOTEFORGE_DATA_DIR = "C:/nf/data"'));
+    assert.equal(merged, mergeCodexTomlText(merged, "C:/nf/noteforge-mcp.exe", "C:/nf/data"));
+    assert.equal(configHasNoteforge("toml", merged), true);
+    assert.equal(configHasNoteforge("toml", existing), true);
+    assert.equal(configHasNoteforge("toml", 'model = "o3"\n'), false);
+    // 空配置直接生成 block
+    const block = mergeCodexTomlText(null, "/usr/bin/noteforge-mcp", "/home/u/nf");
+    assert.ok(block.startsWith("[mcp_servers.noteforge]"));
+    assert.equal(block, codexNoteforgeBlock("/usr/bin/noteforge-mcp", "/home/u/nf"));
+    // YAML 只检测 noteforge 关键字
+    assert.equal(configHasNoteforge("yaml", "- insert:\n    serverName: noteforge\n"), true);
+    assert.equal(configHasNoteforge("yaml", "- insert:\n    serverName: other\n"), false);
   });
 }

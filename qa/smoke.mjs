@@ -249,7 +249,7 @@ async function run() {
         && !onboardingStep1.hasPrev && onboardingStep1.dots === 4 && onboardingStep1.fontSmall >= 12
         && onboardingStep2.indicator === "第 2 / 4 步" && onboardingStep2.title === "划词 / 截图 / 手写记笔记" && onboardingStep2.hasPrev
         && onboardingBackTitle === onboardingStep1.title
-        && onboardingLast.indicator === "第 4 / 4 步" && onboardingLast.title === "AI 助教与 MCP Harness" && onboardingLast.nextText === "开始使用"
+        && onboardingLast.indicator === "第 4 / 4 步" && onboardingLast.title === "AI 助教与整理方式（三选一）" && onboardingLast.nextText === "开始使用"
         && onboardingClosed.gone && onboardingClosed.stored === "1",
       JSON.stringify({ onboardingStep1, onboardingStep2, onboardingBackTitle, onboardingLast, onboardingClosed }),
     );
@@ -2244,6 +2244,10 @@ async function run() {
       cardCount >= 6 && createdTask.status === "pending" && createdTask.flashcardCount === 1 && createdTask.questionMd === "补全背面推导" && createdTask.title.includes("整理 1 张闪卡"),
       JSON.stringify({ cardCount, createdTask }),
     );
+    // v2.5.0 Batch 3：默认学习模式的「连接电脑」页签改为图形化向导，旧的 MCP 配置块 / 自检 / HTTP 卡片
+    // 只在 Developer 模式展示；这里切到 Developer 模式验证原有 MCP 接入细节完整保留（v25_modes 覆盖默认模式）。
+    await evaluate(`(() => { localStorage.setItem("noteforge:developer-mode", "1"); window.dispatchEvent(new Event("noteforge:developer-mode-change")); })()`);
+    await sleep(150);
     await evaluate(`document.querySelector('[data-testid="harness-tab-connect"]')?.click()`);
     await waitFor(`document.querySelector('[data-testid="harness-copy-workbuddy"]')`, "harness connect tab");
     const connectUi = await evaluate(`(() => {
@@ -2295,6 +2299,7 @@ async function run() {
     );
     await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
     await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "harness panel closed");
+    await evaluate(`(() => { localStorage.setItem("noteforge:developer-mode", "0"); window.dispatchEvent(new Event("noteforge:developer-mode-change")); })()`);
 
     // v1.1.1 字号持久化：设置 → 偏好 切到超大后刷新页面，首帧前即以超大档渲染，无溢出且 ≥12px。
     await evaluate(`(() => { const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置")); btn?.click(); })()`);

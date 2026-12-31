@@ -3236,6 +3236,11 @@ export default function App() {
           developerMode={developerMode}
           onDeveloperModeChange={handleDeveloperModeChange}
           onReplayOnboarding={handleReplayOnboarding}
+          onOpenConnectGuide={() => {
+            setToolsOpen(false);
+            openHarness("connect");
+          }}
+          onToast={showToast}
         />
       )}
 
@@ -3287,6 +3292,9 @@ export default function App() {
           onClose={handleCloseOnboarding}
           showStarterProfiles={webCourses.length === 0}
           onApplyStarterProfile={handleApplyStarterProfile}
+          developerMode={developerMode}
+          onToast={showToast}
+          onOpenConnectGuide={() => openHarness("connect")}
         />
       )}
 

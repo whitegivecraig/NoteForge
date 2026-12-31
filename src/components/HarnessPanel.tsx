@@ -3,7 +3,9 @@ import {
   api,
   type Course,
   type Flashcard,
+  type HarnessInjectResult,
   type HarnessMcpInfo,
+  type HarnessTargetInfo,
   type HarnessTaskStatus,
   type HarnessTaskSummary,
   type McpHttpStatus,
@@ -14,6 +16,30 @@ import { errorDetail } from "../lib/format";
 import { isVocabCard } from "../lib/vocab";
 import { useDeveloperMode } from "../lib/useDeveloperMode";
 import {
+  connectGreenDetail,
+  connectGreenLabel,
+  connectInjectButtonLabel,
+  connectInjectFailToast,
+  connectInjectSuccessToast,
+  connectInjectingLabel,
+  connectManualTargetHint,
+  connectMobileGuideBody,
+  connectMobileGuideTitle,
+  connectNoTargetHint,
+  connectPromptExample,
+  connectPromptTitle,
+  connectRedetectLabel,
+  connectSelfTestFailedLabel,
+  connectSelfTestingLabel,
+  connectSelfTestLabel,
+  connectStepInjectLabel,
+  connectStepInstallLabel,
+  connectStepVerifyLabel,
+  connectTargetName,
+  connectTargetStatusLabel,
+  connectWizardLead,
+  connectWizardSkipHint,
+  connectWizardTitle,
   harnessCardsQueuedToast,
   harnessConnectTabLabel,
   harnessFlashcardsEmptyHint,
@@ -152,6 +178,13 @@ export function HarnessPanel({
   const [httpPortInput, setHttpPortInput] = useState("8766");
   const [httpAllowLan, setHttpAllowLan] = useState(false);
 
+  // v2.5.0 P1：主流 Harness 自动检测 + 一键注入向导状态
+  const [targets, setTargets] = useState<HarnessTargetInfo[] | null>(null);
+  const [targetsError, setTargetsError] = useState<string | null>(null);
+  const [targetsLoading, setTargetsLoading] = useState(false);
+  const [injectingId, setInjectingId] = useState<string | null>(null);
+  const [lastInject, setLastInject] = useState<HarnessInjectResult | null>(null);
+
   const courseNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const course of courses) map.set(course.id, course.name);
@@ -245,6 +278,64 @@ export function HarnessPanel({
       cancelled = true;
     };
   }, [section, httpStatus]);
+
+  const loadTargets = useCallback(async () => {
+    setTargetsLoading(true);
+    setTargetsError(null);
+    try {
+      setTargets(await api.detectHarnessTargets());
+    } catch (error) {
+      setTargetsError(errorDetail(error));
+    } finally {
+      setTargetsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section !== "connect" || targets !== null || targetsLoading) return;
+    void loadTargets();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [section, targets]);
+
+  const handleInjectTarget = async (target: HarnessTargetInfo) => {
+    if (injectingId) return;
+    setInjectingId(target.id);
+    setLastInject(null);
+    setSelfTestResult(null);
+    try {
+      const result = await api.injectHarnessMcpConfig(target.id);
+      setLastInject(result);
+      onToast(
+        "success",
+        connectInjectSuccessToast(developer, result.name, result.backupPath),
+      );
+      // 刷新检测状态（已连接标记），并自动跑一次自检展示绿灯。
+      try {
+        setTargets(await api.detectHarnessTargets());
+      } catch {
+        // 状态刷新失败不影响已写入的配置。
+      }
+      setSelfTestError(null);
+      try {
+        const report = await api.runHarnessMcpSelfTest();
+        setSelfTestResult(report);
+        if (!report.ok) {
+          onToast(
+            "error",
+            developer
+              ? "配置已写入，但 MCP 自检未通过，请查看详情"
+              : "配置已写好，但还没连上，请查看检查结果",
+          );
+        }
+      } catch (error) {
+        setSelfTestError(errorDetail(error));
+      }
+    } catch (error) {
+      onToast("error", connectInjectFailToast(developer, target.name, errorDetail(error)));
+    } finally {
+      setInjectingId(null);
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -774,6 +865,203 @@ export function HarnessPanel({
   };
 
   const renderConnect = () => {
+    const renderWizard = () => {
+      const list = targets ?? [];
+      const injectable = list.filter((target) => target.canInject);
+      const manualDetected = list.filter((target) => !target.canInject && target.detected);
+      return (
+        <div
+          data-testid="harness-connect-wizard"
+          className="space-y-2.5 rounded-xl border border-ocean-500/30 bg-ocean-500/[0.05] px-3 py-3"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-ink-900">{connectWizardTitle(developer)}</p>
+              <p className="mt-1 text-meta leading-relaxed text-ink-600">
+                {connectWizardLead(developer)}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="harness-targets-refresh"
+              disabled={targetsLoading}
+              onClick={() => void loadTargets()}
+              className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+            >
+              {targetsLoading ? (
+                <LoaderIcon className="h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshIcon className="h-3 w-3" />
+              )}
+              {connectRedetectLabel(developer)}
+            </button>
+          </div>
+          <ol className="grid gap-1 text-meta text-ink-600 sm:grid-cols-3">
+            <li className="rounded-lg bg-paper-50/80 px-2 py-1">{connectStepInstallLabel(developer)}</li>
+            <li className="rounded-lg bg-paper-50/80 px-2 py-1">{connectStepInjectLabel(developer)}</li>
+            <li className="rounded-lg bg-paper-50/80 px-2 py-1">{connectStepVerifyLabel(developer)}</li>
+          </ol>
+          {targetsError && (
+            <p className="text-meta text-vermilion-600" data-testid="harness-targets-error">
+              检测失败：{targetsError}
+            </p>
+          )}
+          {!targets && targetsLoading && (
+            <p className="flex items-center gap-1.5 text-meta text-ink-500">
+              <LoaderIcon className="h-3 w-3 animate-spin" /> 正在检测电脑上已安装的整理工具…
+            </p>
+          )}
+          {injectable.length > 0 && (
+            <div className="space-y-1.5" data-testid="harness-target-list">
+              {injectable.map((target) => {
+                const name = connectTargetName(developer, target.id, target.name);
+                const busy = injectingId === target.id;
+                return (
+                  <div
+                    key={target.id}
+                    data-testid={`harness-target-${target.id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-meta font-bold text-ink-800">{name}</p>
+                      <p className="text-meta text-ink-500" data-testid={`harness-target-status-${target.id}`}>
+                        {connectTargetStatusLabel(developer, target)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`harness-inject-${target.id}`}
+                      disabled={!target.detected || Boolean(injectingId) || targetsLoading}
+                      onClick={() => void handleInjectTarget(target)}
+                      className={
+                        target.configured
+                          ? "btn-ghost !px-2.5 !py-1 text-meta"
+                          : "btn-primary !px-2.5 !py-1 text-meta"
+                      }
+                    >
+                      {busy && <LoaderIcon className="h-3 w-3 animate-spin" />}
+                      {busy
+                        ? connectInjectingLabel(developer)
+                        : connectInjectButtonLabel(developer, target.configured)}
+                    </button>
+                  </div>
+                );
+              })}
+              {manualDetected.map((target) => {
+                const name = connectTargetName(developer, target.id, target.name);
+                return (
+                  <div
+                    key={target.id}
+                    data-testid={`harness-target-${target.id}`}
+                    className="rounded-lg border border-ink-900/10 bg-paper-50 px-2.5 py-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-meta font-bold text-ink-800">{name}</p>
+                        <p className="text-meta text-ink-500" data-testid={`harness-target-status-${target.id}`}>
+                          {connectTargetStatusLabel(developer, target)}
+                        </p>
+                      </div>
+                      {mcpInfo?.dshConfig && (
+                        <button
+                          type="button"
+                          data-testid="harness-wizard-copy-dsh"
+                          onClick={() => void handleCopy("dsh", mcpInfo.dshConfig, "配置")}
+                          className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+                        >
+                          {copiedKey === "dsh" ? <CheckIcon className="h-3 w-3" /> : null}
+                          {copiedKey === "dsh" ? "已复制" : "复制配置"}
+                        </button>
+                      )}
+                    </div>
+                    <p className="mt-1 text-meta leading-relaxed text-ink-500">
+                      {connectManualTargetHint(developer, name)}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {targets && list.every((target) => !target.detected) && (
+            <p className="text-meta leading-relaxed text-ink-500" data-testid="harness-targets-empty">
+              {connectNoTargetHint(developer)}
+            </p>
+          )}
+          {lastInject && (
+            <div
+              data-testid="harness-wizard-green"
+              className={`rounded-lg px-2.5 py-2 text-meta leading-relaxed ${
+                selfTesting
+                  ? "bg-ink-900/[0.05] text-ink-600"
+                  : selfTestResult?.ok
+                    ? "bg-emerald-500/10 text-emerald-800"
+                    : "bg-amber-400/[0.16] text-amber-800"
+              }`}
+            >
+              {selfTesting ? (
+                <span className="flex items-center gap-1.5 font-semibold">
+                  <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                  {connectSelfTestingLabel(developer)}
+                </span>
+              ) : selfTestResult?.ok ? (
+                <>
+                  <p className="flex items-center gap-1.5 font-semibold">
+                    <CheckIcon className="h-3.5 w-3.5" />
+                    {connectGreenLabel(developer)}
+                  </p>
+                  <p className="mt-0.5">
+                    {connectGreenDetail(developer, selfTestResult)}
+                    {developer && selfTestResult.serverName ? ` · ${selfTestResult.serverName}` : ""}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="font-semibold">{connectSelfTestFailedLabel(developer)}</p>
+                  {(selfTestError || selfTestResult?.error || (developer && lastInject.message)) && (
+                    <p className="mt-0.5">
+                      {selfTestError || selfTestResult?.error || lastInject.message}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="harness-wizard-self-test"
+                    disabled={selfTesting}
+                    onClick={() => void handleSelfTest()}
+                    className="btn-ghost mt-1 !px-2.5 !py-1 text-meta"
+                  >
+                    {connectSelfTestLabel(developer)}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    };
+    const renderPromptCard = () => {
+      const promptText = connectPromptExample(developer, mcpInfo?.promptExample ?? "");
+      return (
+        <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-ink-800">{connectPromptTitle(developer)}</p>
+              <p className="mt-1 text-meta leading-relaxed text-ink-600">{promptText}</p>
+            </div>
+            <button
+              type="button"
+              data-testid="harness-copy-prompt"
+              onClick={() => void handleCopy("prompt", promptText, "指令")}
+              className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
+            >
+              {copiedKey === "prompt" ? <CheckIcon className="h-3 w-3" /> : null}
+              {copiedKey === "prompt" ? "已复制" : "复制"}
+            </button>
+          </div>
+        </div>
+      );
+    };
+    const wizard = renderWizard();
+
     const renderReviewTemplate = () => (
       <details
         data-testid="harness-review-template"
@@ -810,50 +1098,44 @@ export function HarnessPanel({
       return (
         <div className="space-y-3" data-testid="harness-mobile-guide">
           <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-3 text-meta leading-relaxed text-ink-700">
-            <p className="text-xs font-bold text-ink-800">移动端接入说明</p>
-            <p className="mt-1">
-              移动端负责发题与自动中继同步，本地 MCP 服务请在电脑端知枢的「Harness → 接入」开启与配置。
-            </p>
-            <p className="mt-1 text-ink-500">
-              在手机 / 平板上把题目、页面截图或闪卡放进待整理队列，会自动同步到电脑；电脑上的
-              WorkBuddy / DeepSeek Harness 领取任务后写回的解答笔记与闪卡会再同步回本设备。
-            </p>
+            <p className="text-xs font-bold text-ink-800">{connectMobileGuideTitle(developer)}</p>
+            <p className="mt-1">{connectMobileGuideBody(developer)}</p>
           </div>
-          {mcpInfo?.promptExample && (
-            <div className="rounded-xl border border-ocean-500/25 bg-ocean-500/[0.06] px-3 py-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-ink-800">对 Harness 说的一句话</p>
-                  <p className="mt-1 text-meta leading-relaxed text-ink-600">{mcpInfo.promptExample}</p>
-                </div>
-                <button
-                  type="button"
-                  data-testid="harness-copy-prompt"
-                  onClick={() => void handleCopy("prompt", mcpInfo.promptExample, "指令")}
-                  className="btn-ghost shrink-0 !px-2.5 !py-1 text-meta"
-                >
-                  {copiedKey === "prompt" ? <CheckIcon className="h-3 w-3" /> : null}
-                  {copiedKey === "prompt" ? "已复制" : "复制"}
-                </button>
-              </div>
-            </div>
-          )}
-          {renderReviewTemplate()}
+          {renderPromptCard()}
+          {developer ? renderReviewTemplate() : null}
+        </div>
+      );
+    }
+    // 默认学习模式：只展示图形化向导 + 白话指令，不暴露任何 MCP 配置 JSON / 自检 / HTTP 块。
+    if (!developer) {
+      return (
+        <div className="space-y-3" data-testid="harness-connect-default">
+          {wizard}
+          {renderPromptCard()}
+          <p className="text-meta leading-relaxed text-ink-400">
+            {connectWizardSkipHint(developer)}
+          </p>
         </div>
       );
     }
     if (mcpError) {
       return (
-        <p className="rounded-lg border border-vermilion-500/20 bg-vermilion-500/10 px-3 py-2 text-xs text-vermilion-700">
-          读取 MCP 接入信息失败：{mcpError}
-        </p>
+        <div className="space-y-4">
+          {wizard}
+          <p className="rounded-lg border border-vermilion-500/20 bg-vermilion-500/10 px-3 py-2 text-xs text-vermilion-700">
+            读取 MCP 接入信息失败：{mcpError}
+          </p>
+        </div>
       );
     }
     if (!mcpInfo) {
       return (
-        <p className="flex items-center gap-2 text-meta text-ink-500">
-          <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> 正在读取 MCP 接入信息…
-        </p>
+        <div className="space-y-4">
+          {wizard}
+          <p className="flex items-center gap-2 text-meta text-ink-500">
+            <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> 正在读取 MCP 接入信息…
+          </p>
+        </div>
       );
     }
     const blocks: Array<{ key: string; title: string; hint: string; code: string }> = [
@@ -910,6 +1192,8 @@ export function HarnessPanel({
         : [];
     return (
       <div className="space-y-4">
+        {wizard}
+
         <div className="rounded-xl border border-ink-900/10 bg-paper-100/70 px-3 py-2.5 text-meta leading-relaxed text-ink-600">
           <p className="font-semibold text-ink-800">本地 MCP 服务：noteforge-study（stdio）</p>
           <p className="mt-1 break-all">

@@ -1234,6 +1234,11 @@ export const api = {
     invoke<HarnessTask>("update_harness_task_question", { id, questionMd }),
   deleteHarnessTask: (id: string) => invoke<void>("delete_harness_task", { id }),
   harnessMcpInfo: () => invoke<HarnessMcpInfo>("harness_mcp_info"),
+  /** v2.5.0 P1：只读探测主流 Harness 配置文件是否已安装 / 已接入。 */
+  detectHarnessTargets: () => invoke<HarnessTargetInfo[]>("detect_harness_targets"),
+  /** v2.5.0 P1：向指定目标无损写入 noteforge MCP 节点（原文件先备份 .bak）。 */
+  injectHarnessMcpConfig: (id: string) =>
+    invoke<HarnessInjectResult>("inject_harness_mcp_config", { id }),
   getHarnessMcpHttpStatus: () => invoke<McpHttpStatus>("get_harness_mcp_http_status"),
   startHarnessMcpHttpServer: (port?: number | null, allowLan?: boolean | null, resetToken?: boolean | null) =>
     invoke<McpHttpStatus>("start_harness_mcp_http_server", {
@@ -1327,6 +1332,29 @@ export interface HarnessMcpInfo {
   workbuddyConfig: string;
   dshConfig: string;
   promptExample: string;
+}
+
+/** v2.5.0 P1：一个桌面端 Harness 目标的检测状态。 */
+export interface HarnessTargetInfo {
+  id: string;
+  name: string;
+  configPath: string;
+  /** "json" | "toml" | "yaml" */
+  format: string;
+  detected: boolean;
+  configured: boolean;
+  canInject: boolean;
+}
+
+/** v2.5.0 P1：一键注入结果（含 .bak 备份路径）。 */
+export interface HarnessInjectResult {
+  id: string;
+  name: string;
+  configPath: string;
+  backupPath: string | null;
+  changed: boolean;
+  configured: boolean;
+  message: string;
 }
 
 export interface McpHttpStatus {

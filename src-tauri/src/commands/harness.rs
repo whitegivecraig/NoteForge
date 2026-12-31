@@ -13,8 +13,8 @@ use crate::db::{harness, Database};
 use crate::error::{AppError, AppResult};
 use crate::mcp_server::{http_post_rpc, serve_http, McpServer, MCP_TOOL_NAMES};
 use crate::models::{
-    CreateHarnessTaskInput, HarnessMcpInfo, HarnessTask, HarnessTaskSummary, McpHttpStatus,
-    McpSelfTestReport,
+    CreateHarnessTaskInput, HarnessInjectResult, HarnessMcpInfo, HarnessTargetInfo, HarnessTask,
+    HarnessTaskSummary, McpHttpStatus, McpSelfTestReport,
 };
 use crate::AppState;
 
@@ -173,6 +173,51 @@ pub fn harness_mcp_info(state: State<'_, AppState>) -> AppResult<HarnessMcpInfo>
         dsh_config,
         prompt_example: "请用 noteforge 的 MCP 工具处理待整理任务：先用 get_pending_study_tasks 查看可领取列表，再用 claim_study_task(task_id=…) 领取（避免和其他 harness 重复）；领取后调用 render_pdf_page(task_id=…) 看题目截图，解题后用 save_markdown_note 写回解答笔记、用 create_flashcards 生成闪卡，最后 complete_study_task 标记完成。".into(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0 P1: Harness 配置自动检测 + MCP 一键注入
+// ---------------------------------------------------------------------------
+
+fn user_home_dir() -> Option<PathBuf> {
+    // Windows 用 USERPROFILE（HOME 可能来自 Git Bash 等环境），Unix/macOS 用 HOME。
+    #[cfg(windows)]
+    let first = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let first = std::env::var_os("HOME");
+    first
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+#[tauri::command]
+pub fn detect_harness_targets() -> AppResult<Vec<HarnessTargetInfo>> {
+    let home = user_home_dir()
+        .ok_or_else(|| AppError::Validation("无法确定当前用户主目录，请手动粘贴配置".into()))?;
+    Ok(crate::harness_setup::detect_targets(&home))
+}
+
+#[tauri::command]
+pub fn inject_harness_mcp_config(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<HarnessInjectResult> {
+    let home = user_home_dir()
+        .ok_or_else(|| AppError::Validation("无法确定当前用户主目录，请手动粘贴配置".into()))?;
+    let db_path = state.db.path().to_path_buf();
+    let data_dir = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mcp_exe = resolve_mcp_exe();
+    crate::harness_setup::inject_target(
+        &home,
+        &id,
+        &mcp_exe.to_string_lossy(),
+        &data_dir.to_string_lossy(),
+    )
 }
 
 // ---------------------------------------------------------------------------

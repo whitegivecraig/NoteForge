@@ -273,3 +273,156 @@ export function aiStatusText(developer: boolean, workerLabel: string): string {
     ? `已放入 Harness 待整理队列（目标：${workerLabel}），电脑端 Harness 处理完并同步后将生成笔记与闪卡`
     : "已加入待整理队列，电脑开机后会自动整理成笔记与闪卡";
 }
+
+// ---------------------------------------------------------------------------
+// v2.5.0 Batch 3：连接电脑向导（HarnessPanel connect tab）
+// ---------------------------------------------------------------------------
+export function connectWizardTitle(developer: boolean): string {
+  return developer
+    ? "自动检测本机 Harness 并一键注入 MCP 配置"
+    : "3 步连上电脑，让电脑自动整理";
+}
+
+/** 默认学习模式不出现「Harness」字样，按目标 id 给出白话名称。 */
+export function connectTargetName(developer: boolean, id: string, rawName: string): string {
+  if (developer) return rawName;
+  switch (id) {
+    case "dsh":
+      return "DeepSeek 整理工具";
+    case "workbuddy":
+      return "WorkBuddy";
+    case "claude_code":
+      return "Claude Code";
+    case "cursor":
+      return "Cursor";
+    case "gemini_cli":
+      return "Gemini CLI";
+    case "codex_cli":
+      return "Codex CLI";
+    default:
+      return rawName.replace(/Harness/gi, "整理工具");
+  }
+}
+
+export function connectWizardLead(developer: boolean): string {
+  return developer
+    ? "检测主流 Harness 配置文件（WorkBuddy / Claude Code / Cursor / Gemini CLI / Codex CLI / DeepSeek Harness），一键写入 noteforge MCP 节点：原文件先备份 .bak，仅安全合并 noteforge 节点不破坏其它 MCP 配置，写入后自动自检 stdio。"
+    : "电脑上装了下面任意一个整理工具就够了。点「一键连接」，我们会先备份原配置，只把「知枢」加进去，然后自动检查能不能连上。";
+}
+
+export function connectStepInstallLabel(developer: boolean): string {
+  return developer ? "① 检测已安装的 Harness" : "① 确认电脑上装了整理工具";
+}
+
+export function connectStepInjectLabel(developer: boolean): string {
+  return developer ? "② 一键注入 MCP 配置（.bak 备份）" : "② 点「一键连接」自动写好配置";
+}
+
+export function connectStepVerifyLabel(developer: boolean): string {
+  return developer ? "③ 自动自检 stdio 绿灯" : "③ 自动检查，绿灯即可用";
+}
+
+export function connectRedetectLabel(developer: boolean): string {
+  return developer ? "重新检测" : "重新检测";
+}
+
+export function connectTargetStatusLabel(
+  developer: boolean,
+  target: { detected: boolean; configured: boolean; canInject: boolean },
+): string {
+  if (target.configured) return developer ? "已注入 noteforge MCP" : "已连接";
+  if (!target.detected) return developer ? "未检测到" : "电脑上没装";
+  if (!target.canInject) return developer ? "需手动粘贴 YAML patch" : "需手动设置";
+  return developer ? "已安装，待注入" : "已安装，待连接";
+}
+
+export function connectInjectButtonLabel(developer: boolean, configured: boolean): string {
+  if (developer) return configured ? "重新注入" : "一键注入";
+  return configured ? "重新连接" : "一键连接";
+}
+
+export function connectInjectingLabel(developer: boolean): string {
+  return developer ? "正在写入配置…" : "正在连接…";
+}
+
+export function connectSelfTestLabel(developer: boolean): string {
+  return developer ? "运行 MCP 自检" : "检查连接";
+}
+
+export function connectSelfTestingLabel(developer: boolean): string {
+  return developer ? "自检中…" : "检查中…";
+}
+
+export function connectGreenLabel(developer: boolean): string {
+  return developer
+    ? "自检通过（MCP stdio 正常）：已可领取待整理队列"
+    : "连接成功：电脑可以自动整理你的错题了";
+}
+
+export function connectGreenDetail(developer: boolean, report: { toolCount: number; latencyMs: number }): string {
+  return developer
+    ? `stdio OK · ${report.toolCount} 个工具 · ${report.latencyMs}ms`
+    : `已就绪 · ${report.toolCount} 项能力 · 用时 ${report.latencyMs}ms`;
+}
+
+export function connectSelfTestFailedLabel(developer: boolean): string {
+  return developer ? "自检未通过" : "还没连上，按提示检查一下";
+}
+
+export function connectInjectSuccessToast(
+  developer: boolean,
+  name: string,
+  backupPath?: string | null,
+): string {
+  return developer
+    ? `已写入 ${name} 配置${backupPath ? `（原文件已备份为 ${backupPath}）` : "（新建配置文件）"}`
+    : `已连上「${name}」，原配置已自动备份`;
+}
+
+export function connectInjectFailToast(developer: boolean, name: string, detail: string): string {
+  return developer
+    ? `写入 ${name} 配置失败：${detail}`
+    : `连接「${name}」失败：请确认已安装并重试（${detail}）`;
+}
+
+export function connectNoTargetHint(developer: boolean): string {
+  return developer
+    ? "未检测到已安装的 Harness（WorkBuddy / Claude Code / Cursor / Gemini CLI / Codex CLI）；也可用「直连通用 API Key」退路。"
+    : "没检测到整理工具：先安装 WorkBuddy / Claude Code / Cursor / Gemini CLI / Codex CLI 中任意一个再点「重新检测」；也可以到设置里选「填一枚通用 API Key」，或直接用纯本地模式。";
+}
+
+export function connectManualTargetHint(developer: boolean, name: string): string {
+  return developer
+    ? `${name} 为 YAML patch，请复制下方配置手动粘贴到其 profile 配置。`
+    : `「${name}」需要在它的设置里粘贴一段配置（点下方「复制配置」后粘贴）。`;
+}
+
+export function connectPromptTitle(developer: boolean): string {
+  return developer ? "对 Harness 说的一句话" : "怎么让它开始整理";
+}
+
+export function connectPromptExample(developer: boolean, rawExample: string): string {
+  return developer
+    ? rawExample
+    : "把「待整理」里的题目和页面截图整理成错题笔记和闪卡，写回知枢。";
+}
+
+export function connectReviewedTitle(developer: boolean): string {
+  return developer ? "定期复盘指令模板（get_learning_digest）" : "每周复盘模板";
+}
+
+export function connectWizardSkipHint(developer: boolean): string {
+  return developer
+    ? "不想自动写入？下方保留了完整的手动配置块（mcpExe / 数据目录 / HTTP MCP / WorkBuddy / DSH）。"
+    : "不需要手动改任何配置文件；如果只用 API Key 或纯本地模式，可以直接跳过这一步。";
+}
+
+export function connectMobileGuideTitle(developer: boolean): string {
+  return developer ? "移动端接入" : "手机 / 平板如何连上电脑";
+}
+
+export function connectMobileGuideBody(developer: boolean): string {
+  return developer
+    ? "移动端不直接写配置文件：请在电脑端打开设置 → 接入 Harness 完成 MCP 注入或启动 HTTP MCP，再用手机拍题 / 发给电脑整理，任务会经局域网或云端同步到电脑。"
+    : "手机 / 平板不用配置任何东西：先在电脑上完成「连接电脑」配置，之后照常拍题、点「发给电脑整理」，题目会经同一 Wi-Fi 或云端同步到电脑自动整理。";
+}

@@ -138,6 +138,17 @@ export const MOCK_BACKEND = `
     schemaVersion: 5, migrationCount: 5, tableCount: 21, fts5Enabled: true,
     courseCount: 1, noteCount: 2, dbSizeBytes: 131072,
   };
+  const ensureHarnessTargets = () => {
+    state.harnessTargets = state.harnessTargets || [
+      { id: "workbuddy", name: "WorkBuddy", configPath: "C:/mock/home/.workbuddy-ai/mcp.json", format: "json", detected: true, configured: false, canInject: true },
+      { id: "claude_code", name: "Claude Code", configPath: "C:/mock/home/.claude.json", format: "json", detected: true, configured: false, canInject: true },
+      { id: "cursor", name: "Cursor", configPath: "C:/mock/home/.cursor/mcp.json", format: "json", detected: false, configured: false, canInject: true },
+      { id: "gemini_cli", name: "Gemini CLI", configPath: "C:/mock/home/.gemini/settings.json", format: "json", detected: false, configured: false, canInject: true },
+      { id: "codex_cli", name: "Codex CLI", configPath: "C:/mock/home/.codex/config.toml", format: "toml", detected: true, configured: false, canInject: true },
+      { id: "dsh", name: "DeepSeek Harness", configPath: "C:/mock/home/.dsh/profiles/default/cordis.patch.yml", format: "yaml", detected: true, configured: false, canInject: false },
+    ];
+    return state.harnessTargets;
+  };
   window.__qaCalls = [];
   window.__qaErrors = [];
   window.addEventListener("error", (e) => window.__qaErrors.push(String(e.message || e.error)));
@@ -475,6 +486,25 @@ export const MOCK_BACKEND = `
           serverName: "noteforge", protocolVersion: "2024-11-05", toolCount: 8,
           toolNames: ["list_bookshelf", "get_pending_study_tasks", "claim_study_task", "render_pdf_page", "save_markdown_note", "create_flashcards", "complete_study_task", "fail_study_task"],
           bookshelfCount: 2, httpChecked: Boolean(state.mcpHttpRunning), httpOk: Boolean(state.mcpHttpRunning), httpDetail: state.mcpHttpRunning ? "ok" : "not running", error: null,
+        };
+      }
+      case "detect_harness_targets": {
+        return ensureHarnessTargets().map((t) => ({ ...t }));
+      }
+      case "inject_harness_mcp_config": {
+        const id = String(args?.id || "");
+        const target = ensureHarnessTargets().find((t) => t.id === id);
+        if (!target) throw new Error("未知的接入目标：" + id);
+        if (!target.canInject) throw new Error(target.name + " 的配置文件需要手动粘贴（暂不支持自动写入）");
+        if (!target.detected) throw new Error(target.name + " 未检测到，请先安装");
+        const changed = !target.configured;
+        target.configured = true;
+        state.harnessInjections = state.harnessInjections || [];
+        state.harnessInjections.push({ id });
+        return {
+          id: target.id, name: target.name, configPath: target.configPath,
+          backupPath: target.format === "json" ? target.configPath + ".bak" : target.configPath + ".bak",
+          changed, configured: true, message: target.name + " 已写入 " + target.configPath,
         };
       }
       case "create_harness_task": {

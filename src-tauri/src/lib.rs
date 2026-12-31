@@ -2,6 +2,8 @@
 pub mod commands;
 pub mod db;
 pub mod error;
+#[cfg(feature = "desktop")]
+pub mod harness_setup;
 pub mod lan_sync;
 pub mod mcp_server;
 pub mod models;
@@ -268,6 +270,8 @@ pub fn run() {
             commands::harness::update_harness_task_question,
             commands::harness::delete_harness_task,
             commands::harness::harness_mcp_info,
+            commands::harness::detect_harness_targets,
+            commands::harness::inject_harness_mcp_config,
             commands::harness::get_harness_mcp_http_status,
             commands::harness::start_harness_mcp_http_server,
             commands::harness::stop_harness_mcp_http_server,

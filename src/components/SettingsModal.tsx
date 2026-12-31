@@ -68,6 +68,9 @@ interface SettingsModalProps {
   developerMode: boolean;
   onDeveloperModeChange: (enabled: boolean) => void;
   onReplayOnboarding: () => void;
+  /** v2.5.0 P1：设置 → 偏好三选一卡片「连上电脑整理」跳转。 */
+  onOpenConnectGuide?: () => void;
+  onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
 export function SettingsModal({
@@ -107,6 +110,8 @@ export function SettingsModal({
   developerMode,
   onDeveloperModeChange,
   onReplayOnboarding,
+  onOpenConnectGuide,
+  onToast,
 }: SettingsModalProps) {
   const [active, setActive] = useState<SettingsGroupId>("sync");
 
@@ -253,6 +258,8 @@ export function SettingsModal({
                 developerMode={developerMode}
                 onDeveloperModeChange={onDeveloperModeChange}
                 onReplayOnboarding={onReplayOnboarding}
+                onOpenConnectGuide={onOpenConnectGuide}
+                onToast={onToast}
               />
             </div>
 

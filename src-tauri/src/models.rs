@@ -1251,6 +1251,38 @@ pub struct HarnessMcpInfo {
     pub prompt_example: String,
 }
 
+/// v2.5.0 P1：一个桌面端 Harness 目标的检测结果（只读探测）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessTargetInfo {
+    pub id: String,
+    pub name: String,
+    /// 配置文件绝对路径。
+    pub config_path: String,
+    /// `json` / `toml` / `yaml`
+    pub format: String,
+    /// 本机是否检测到已安装（配置文件或其目录存在）。
+    pub detected: bool,
+    /// 配置文件里是否已有 `noteforge` 节点。
+    pub configured: bool,
+    /// 是否支持一键写入（json/toml 为 true，yaml 需手动粘贴）。
+    pub can_inject: bool,
+}
+
+/// v2.5.0 P1：一键注入结果（含原配置备份路径）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessInjectResult {
+    pub id: String,
+    pub name: String,
+    pub config_path: String,
+    pub backup_path: Option<String>,
+    /// 配置文件内容是否发生了变化。
+    pub changed: bool,
+    pub configured: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpHttpStatus {

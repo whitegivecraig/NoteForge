@@ -15,6 +15,7 @@ import {
   SparkleIcon,
   XIcon,
 } from "./Icons";
+import { SetupChoicesPanel } from "./SetupChoicesPanel";
 
 interface OnboardingModalProps {
   /** Called after the guide is skipped or finished (the flag is written first). */
@@ -22,6 +23,10 @@ interface OnboardingModalProps {
   /** v2.0 Batch 4：当前没有任何真实学科课程时，在第 1 步展示一键开局卡片。 */
   showStarterProfiles?: boolean;
   onApplyStarterProfile?: (profileId: StarterProfileId) => Promise<void> | void;
+  /** v2.5.0 P1：第 4 步「上手方式三选一」，点「连上电脑整理」先结束引导再打开向导。 */
+  developerMode?: boolean;
+  onOpenConnectGuide?: () => void;
+  onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
 const STEP_ICONS: Record<OnboardingIconKey, typeof BookOpenIcon> = {
@@ -40,6 +45,9 @@ export function OnboardingModal({
   onClose,
   showStarterProfiles = false,
   onApplyStarterProfile,
+  developerMode = false,
+  onOpenConnectGuide,
+  onToast,
 }: OnboardingModalProps) {
   const [stepIndex, setStepIndex] = useState(0);
   const [starterBusy, setStarterBusy] = useState<StarterProfileId | null>(null);
@@ -186,6 +194,19 @@ export function OnboardingModal({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+
+        {step.id === "ai" && (
+          <div data-testid="onboarding-setup-choices" className="mt-3 [&>section]:!border-0 [&>section]:!p-0 [&>section]:!shadow-none">
+            <SetupChoicesPanel
+              developerMode={developerMode}
+              onToast={onToast}
+              onOpenConnectGuide={() => {
+                finish();
+                onOpenConnectGuide?.();
+              }}
+            />
           </div>
         )}
 

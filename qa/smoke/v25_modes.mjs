@@ -81,6 +81,68 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
       && defaultFlash.text.includes("闪卡"),
     JSON.stringify({ defaultFlash }),
   );
+
+  // v2.5.0 Batch 3：默认学习模式「连接电脑」页签改为 3 步图形化向导（检测 → 一键连接 → 自动自检绿灯）
+  await evaluate(`document.querySelector('[data-testid="harness-tab-connect"]')?.click()`);
+  await waitFor(
+    `document.querySelector('[data-testid="harness-connect-wizard"]') && document.querySelector('[data-testid="harness-inject-claude_code"]')`,
+    "v2.5 connect wizard rendered (default mode)",
+  );
+  await sleep(180);
+  const defaultConnect = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="harness-panel"]');
+    const text = (panel?.innerText || "").replace(/\\s+/g, " ");
+    const targetIds = ["workbuddy", "claude_code", "cursor", "gemini_cli", "codex_cli", "dsh"];
+    const statusOf = (id) => (document.querySelector('[data-testid="harness-target-status-' + id + '"]')?.textContent || "").trim();
+    return {
+      hasWizard: Boolean(panel?.querySelector('[data-testid="harness-connect-wizard"]')),
+      hasDefaultWrap: Boolean(panel?.querySelector('[data-testid="harness-connect-default"]')),
+      targetCount: targetIds.filter((id) => Boolean(panel?.querySelector('[data-testid="harness-target-' + id + '"]'))).length,
+      statuses: Object.fromEntries(targetIds.map((id) => [id, statusOf(id)])),
+      hasLegacyBlocks: Boolean(panel?.querySelector('[data-testid="harness-copy-workbuddy"]'))
+        || Boolean(panel?.querySelector('[data-testid="harness-copy-dsh"]'))
+        || Boolean(panel?.querySelector('[data-testid="harness-self-test"]'))
+        || Boolean(panel?.querySelector('[data-testid="harness-http-card"]')),
+      hasPrompt: Boolean(panel?.querySelector('[data-testid="harness-copy-prompt"]')),
+      hasTechWords: /Harness|MCP|Hub|worker_id/.test(text),
+      text: text.slice(0, 600),
+    };
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="harness-inject-claude_code"]')?.click()`);
+  await waitFor(
+    `(document.querySelector('[data-testid="harness-wizard-green"]')?.innerText || "").includes("连接成功")`,
+    "v2.5 connect wizard green after inject",
+  );
+  await sleep(200);
+  const injectResult = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="harness-panel"]');
+    const text = (panel?.innerText || "").replace(/\\s+/g, " ");
+    return {
+      greenText: (document.querySelector('[data-testid="harness-wizard-green"]')?.innerText || "").replace(/\\s+/g, " ").trim(),
+      status: (document.querySelector('[data-testid="harness-target-status-claude_code"]')?.textContent || "").trim(),
+      injectLabel: (document.querySelector('[data-testid="harness-inject-claude_code"]')?.textContent || "").trim(),
+      calledInject: (window.__qaCalls || []).includes("inject_harness_mcp_config"),
+      calledSelfTest: (window.__qaCalls || []).includes("run_harness_mcp_self_test"),
+      hasTechWords: /Harness|MCP|Hub|worker_id/.test(text),
+    };
+  })()`);
+  check(
+    "v2.5.0 A3 默认学习模式「连接电脑」：显示 3 步图形化向导与 6 个检测目标（无 MCP 配置块 / 自检 / HTTP 卡片，无 Harness / MCP 字样）；点「一键连接」后自动自检出绿灯并标记「已连接」",
+    defaultConnect.hasWizard && defaultConnect.hasDefaultWrap
+      && defaultConnect.targetCount === 6
+      && defaultConnect.statuses.workbuddy === "已安装，待连接"
+      && defaultConnect.statuses.cursor === "电脑上没装"
+      && defaultConnect.statuses.dsh === "需手动设置"
+      && !defaultConnect.hasLegacyBlocks
+      && defaultConnect.hasPrompt
+      && !defaultConnect.hasTechWords
+      && injectResult.calledInject && injectResult.calledSelfTest
+      && injectResult.greenText.includes("连接成功")
+      && injectResult.status === "已连接"
+      && injectResult.injectLabel === "重新连接"
+      && !injectResult.hasTechWords,
+    JSON.stringify({ defaultConnect, injectResult }),
+  );
   await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
   await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel closed (default)");
 
@@ -93,6 +155,65 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
     const panel = document.querySelector('[data-testid="developer-mode-panel"]');
     return { exists: Boolean(box), checked: Boolean(box?.checked), text: (panel?.innerText || "").replace(/\\s+/g, " ") };
   })()`);
+
+  // v2.5.0 Batch 3：设置 → 偏好「上手方式（三选一）」卡片 + 填 API Key 极简退路
+  const setupBefore = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="setup-choices-panel"]');
+    return {
+      exists: Boolean(panel),
+      cards: [...(panel?.querySelectorAll('[data-testid^="setup-choice-"]') || [])].map((el) => el.getAttribute("data-testid")),
+      text: (panel?.innerText || "").replace(/\\s+/g, " "),
+      status: (panel?.querySelector('[data-testid="setup-ai-status"]')?.textContent || "").trim(),
+    };
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="setup-choice-api_key"]')?.click()`);
+  await waitFor(`Boolean(document.querySelector('[data-testid="setup-api-key-form"]'))`, "v2.5 setup api key form");
+  await evaluate(`(() => {
+    const input = document.querySelector('[data-testid="setup-api-key-input"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(input, "short");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await sleep(80);
+  await evaluate(`document.querySelector('[data-testid="setup-api-key-save"]')?.click()`);
+  await waitFor(`Boolean(document.querySelector('[data-testid="setup-api-key-error"]'))`, "v2.5 setup api key invalid error");
+  const keyError = await evaluate(`(document.querySelector('[data-testid="setup-api-key-error"]')?.textContent || "").trim()`);
+  await evaluate(`(() => {
+    const input = document.querySelector('[data-testid="setup-api-key-input"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(input, "sk-qa-deepseek-1234567890");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await sleep(80);
+  await evaluate(`document.querySelector('[data-testid="setup-api-key-save"]')?.click()`);
+  await waitFor(`Boolean(document.querySelector('[data-testid="setup-api-key-saved"]'))`, "v2.5 setup api key saved");
+  const setupAfter = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="setup-choices-panel"]');
+    return {
+      saved: (panel?.querySelector('[data-testid="setup-api-key-saved"]')?.textContent || "").trim(),
+      status: (panel?.querySelector('[data-testid="setup-ai-status"]')?.textContent || "").trim(),
+      calledSave: (window.__qaCalls || []).includes("save_ai_provider"),
+      provider: (window.__qaState?.aiProviders || []).find((p) => p.name === "DeepSeek") || null,
+    };
+  })()`);
+  check(
+    "v2.5.0 B0 设置 → 偏好「上手方式（三选一）」：三张卡片齐全且无技术黑话；选「填一枚通用 API Key」→ 校验拦截过短 Key → 填有效 Key 保存并设为默认",
+    setupBefore.exists
+      && setupBefore.cards.join(",") === "setup-choice-harness,setup-choice-api_key,setup-choice-local"
+      && setupBefore.text.includes("复用电脑上的订阅工具 · 0 额外 API 费")
+      && setupBefore.text.includes("填一枚通用 API Key")
+      && setupBefore.text.includes("纯本地与免费网页 AI")
+      && !/Harness|MCP|Hub|worker_id/.test(setupBefore.text)
+      && keyError.includes("API Key")
+      && setupAfter.calledSave
+      && setupAfter.saved.includes("DeepSeek")
+      && setupAfter.status.includes("已配置：DeepSeek")
+      && setupAfter.provider && setupAfter.provider.isDefault === true
+      && setupAfter.provider.baseUrl === "https://api.deepseek.com/v1"
+      && setupAfter.provider.model === "deepseek-chat",
+    JSON.stringify({ setupBefore, keyError, setupAfter }),
+  );
+
   await evaluate(`document.querySelector('[data-testid="developer-mode-toggle"]')?.click()`);
   await waitFor(`localStorage.getItem("noteforge:developer-mode") === "1"`, "developer mode persisted");
   await closeSettings();
@@ -123,6 +244,34 @@ export async function runV25ModesSmoke({ cdp, url, sleep, evaluate, waitFor, che
   );
   await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
   await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel closed (developer)");
+
+  // v2.5.0 Batch 3：Developer 模式下「接入 Harness」保留向导 + 全部原始 MCP 配置块 / 自检 / HTTP 卡片
+  await evaluate(`document.querySelector('[data-testid="harness-open-btn"]')?.click()`);
+  await waitFor(`document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel reopened (developer)");
+  await evaluate(`document.querySelector('[data-testid="harness-tab-connect"]')?.click()`);
+  await waitFor(`Boolean(document.querySelector('[data-testid="harness-copy-workbuddy"]'))`, "v2.5 developer connect blocks");
+  await sleep(200);
+  const devConnect = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="harness-panel"]');
+    return {
+      hasWizard: Boolean(panel?.querySelector('[data-testid="harness-connect-wizard"]')),
+      hasWorkbuddy: Boolean(panel?.querySelector('[data-testid="harness-copy-workbuddy"]')),
+      hasDsh: Boolean(panel?.querySelector('[data-testid="harness-copy-dsh"]')),
+      hasSelfTest: Boolean(panel?.querySelector('[data-testid="harness-self-test"]')),
+      hasHttpCard: Boolean(panel?.querySelector('[data-testid="harness-http-card"]')),
+      hasPrompt: Boolean(panel?.querySelector('[data-testid="harness-copy-prompt"]')),
+      wizardText: (panel?.querySelector('[data-testid="harness-connect-wizard"]')?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 200),
+    };
+  })()`);
+  check(
+    "v2.5.0 B2b Developer 模式「接入 Harness」：图形化向导 + 原始 MCP 配置块 / 自检 / HTTP / 提示词完整恢复",
+    devConnect.hasWizard && devConnect.hasWorkbuddy && devConnect.hasDsh
+      && devConnect.hasSelfTest && devConnect.hasHttpCard && devConnect.hasPrompt
+      && devConnect.wizardText.includes("Harness") && devConnect.wizardText.includes("MCP"),
+    JSON.stringify(devConnect),
+  );
+  await evaluate(`document.querySelector('[data-testid="harness-close"]')?.click()`);
+  await waitFor(`!document.querySelector('[data-testid="harness-panel"]')`, "v2.5 panel closed after developer connect");
 
   await navigate();
   await enterCourseAll("v2.5 reload");

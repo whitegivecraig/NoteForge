@@ -821,13 +821,14 @@ check("v1.1.1 字号档位读写：localStorage 持久化 + html data-font-scale
 });
 
 // v1.1.1: first-run onboarding steps + flag
-check("v1.1.1 新手引导：4 步覆盖建课导入 / 划词截图手写 / 转闪卡复习 / AI 与 Harness", () => {
+check("v1.1.1 新手引导：4 步覆盖建课导入 / 划词截图手写 / 转闪卡复习 / AI 与整理方式（v2.5.0 起默认文案去技术黑话）", () => {
   assert.equal(ONBOARDING_STEPS.length, 4);
   assert.deepEqual(ONBOARDING_STEPS.map((s) => s.id), ["course", "note", "review", "ai"]);
   const all = ONBOARDING_STEPS.map((s) => `${s.title} ${s.body} ${s.tips.join(" ")}`).join("\n");
-  for (const keyword of ["PDF", "划词", "截图", "手写", "闪卡", "FSRS", "AI 助教", "Harness"]) {
+  for (const keyword of ["PDF", "划词", "截图", "手写", "闪卡", "FSRS", "AI 助教", "电脑整理"]) {
     assert.ok(all.includes(keyword), `引导缺少关键词：${keyword}`);
   }
+  assert.ok(!/Harness|MCP|worker_id/.test(all), "新手引导默认文案不应出现 Harness / MCP / worker_id");
   // 平板反馈修正：第 1 步必须点明「课程空间」入口在哪里（平板在顶栏左上角）。
   assert.ok(ONBOARDING_STEPS[0].body.includes("课程空间"), "首步应说明课程列表入口");
   assert.ok(ONBOARDING_STEPS[0].body.includes("顶栏左上角"), "首步应说明平板入口位置");

@@ -3,6 +3,7 @@ import { normalizeReminderTime } from "../lib/reminder";
 import type { ThemeMode } from "../lib/theme";
 import { FONT_SCALE_OPTIONS, type FontScale } from "../lib/fontScale";
 import { BellIcon, MonitorIcon, MoonIcon, SparkleIcon, SunIcon } from "./Icons";
+import { SetupChoicesPanel } from "./SetupChoicesPanel";
 
 interface PreferencesPanelProps {
   themeMode: ThemeMode;
@@ -16,6 +17,9 @@ interface PreferencesPanelProps {
   onDeveloperModeChange: (enabled: boolean) => void;
   /** Reopens the first-run onboarding cards (v1.1.1). */
   onReplayOnboarding: () => void;
+  /** v2.5.0 P1：三选一卡片里「连上电脑整理」的跳转回调。 */
+  onOpenConnectGuide?: () => void;
+  onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
 const THEME_OPTIONS: Array<{
@@ -43,9 +47,16 @@ export function PreferencesPanel({
   developerMode,
   onDeveloperModeChange,
   onReplayOnboarding,
+  onOpenConnectGuide,
+  onToast,
 }: PreferencesPanelProps) {
   return (
     <div className="space-y-3">
+      <SetupChoicesPanel
+        developerMode={developerMode}
+        onOpenConnectGuide={onOpenConnectGuide}
+        onToast={onToast}
+      />
       <section
         className="card p-4 sm:p-5"
         aria-labelledby="settings-theme-heading"
