@@ -1,7 +1,7 @@
 {
   "name": "noteforge",
   "private": true,
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "NoteForge / 知枢 — local-first study workbench for students",
   "type": "module",
   "scripts": {
