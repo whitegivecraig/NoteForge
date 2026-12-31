@@ -3483,6 +3483,61 @@ fn verify_and_restore_accept_v1_manifest_bundles() {
 }
 
 #[test]
+fn harness_task_question_backfills_only_while_pending() {
+    use noteforge_lib::db::harness;
+    use noteforge_lib::models::CreateHarnessTaskInput;
+
+    let db = Database::open_in_memory().expect("open db");
+    let task_id = db
+        .with_conn(|conn| {
+            let course = repo::create_course(conn, &course_input("拍题回填课"))?;
+            let task = harness::create_task(
+                conn,
+                &CreateHarnessTaskInput {
+                    course_id: Some(course.id.clone()),
+                    title: "拍题 · 01-01 09:30".into(),
+                    question_md: "（图片拍题：离线 OCR 未识别到文字，请看任务截图里的题目。）".into(),
+                    capture_path: Some("D:/clips/clip-question-1.png".into()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(task.id)
+        })
+        .unwrap();
+
+    // 空文本忽略、超长报错。
+    db.with_conn(|conn| {
+        let unchanged = harness::update_task_question(conn, &task_id, "   ")?;
+        assert!(unchanged.question_md.contains("离线 OCR 未识别到文字"));
+        let too_long = "字".repeat(8001);
+        assert!(harness::update_task_question(conn, &task_id, &too_long).is_err());
+        Ok(())
+    })
+    .unwrap();
+
+    // pending 状态回填题面文字。
+    db.with_conn(|conn| {
+        let updated = harness::update_task_question(conn, &task_id, "求极限 lim x→0 sinx/x")?;
+        assert_eq!(updated.status, "pending");
+        assert_eq!(updated.question_md, "求极限 lim x→0 sinx/x");
+        let fetched = harness::get_task(conn, &task_id, false)?;
+        assert_eq!(fetched.question_md, "求极限 lim x→0 sinx/x");
+        Ok(())
+    })
+    .unwrap();
+
+    // 被 Harness 领取后不再覆盖题面。
+    db.with_conn(|conn| {
+        let claimed = harness::claim_task(conn, Some(&task_id), "worker-a", 600)?;
+        assert!(claimed.is_some());
+        let locked = harness::update_task_question(conn, &task_id, "迟到的 OCR 文本")?;
+        assert_eq!(locked.question_md, "求极限 lim x→0 sinx/x");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn harness_tasks_relay_via_feed_with_claim_and_completion() {
     use noteforge_lib::db::harness;
     use noteforge_lib::models::CreateHarnessTaskInput;

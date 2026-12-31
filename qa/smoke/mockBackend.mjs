@@ -488,6 +488,15 @@ export const MOCK_BACKEND = `
         if (task) task.status = "canceled";
         return task || null;
       }
+      case "update_harness_task_question": {
+        const task = state.harnessTasks.find((t) => t.id === args?.id);
+        if (!task) throw new Error("任务不存在");
+        if (task.status === "pending") {
+          task.questionMd = String(args?.questionMd ?? "");
+          task.updatedAt = new Date().toISOString();
+        }
+        return task;
+      }
       case "delete_harness_task": {
         state.harnessTasks = state.harnessTasks.filter((t) => t.id !== args?.id);
         return null;

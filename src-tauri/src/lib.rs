@@ -265,6 +265,7 @@ pub fn run() {
             commands::harness::complete_harness_task,
             commands::harness::fail_harness_task,
             commands::harness::cancel_harness_task,
+            commands::harness::update_harness_task_question,
             commands::harness::delete_harness_task,
             commands::harness::harness_mcp_info,
             commands::harness::get_harness_mcp_http_status,

@@ -51,6 +51,11 @@ const {
   aiHarnessHint,
   aiSendFailedMessage,
   aiStatusText,
+  QUESTION_CROP_MIN_SPAN,
+  applyQuestionCropHandle,
+  clampQuestionCropRect,
+  cropRectToPixels,
+  defaultQuestionCropRect,
 } = pureEnv;
 
 const TECH_WORD_RE = /Harness|MCP|Hub|worker_id/;
@@ -219,5 +224,93 @@ export function runV25() {
     assert.equal(readerSendFailedPrefix(false), "发送失败");
     assert.equal(aiSendLabel(false), "发给电脑整理");
     assert.match(aiStatusText(false, "workbuddy"), /已加入待整理队列/);
+  });
+
+  check("v2.5.0 D defaultQuestionCropRect / clampQuestionCropRect：默认近整图、夹回 [0,1] 且宽高不小于最小占比", () => {
+    const def = defaultQuestionCropRect();
+    assert.deepEqual(def, { left: 0.04, top: 0.04, right: 0.96, bottom: 0.96 });
+    assert.ok(def.left < def.right && def.top < def.bottom);
+
+    // 越界 / 反向 / NaN 输入都能收敛到合法范围与最小宽高。
+    assert.deepEqual(clampQuestionCropRect({ left: -2, top: 3, right: 99, bottom: -1 }), {
+      left: 0,
+      top: 1 - QUESTION_CROP_MIN_SPAN,
+      right: 1,
+      bottom: 1,
+    });
+    const inverted = clampQuestionCropRect({ left: 0.8, top: 0.9, right: 0.2, bottom: 0.5 });
+    assert.ok(inverted.right - inverted.left >= QUESTION_CROP_MIN_SPAN - 1e-9);
+    assert.ok(inverted.bottom - inverted.top >= QUESTION_CROP_MIN_SPAN - 1e-9);
+    assert.ok(inverted.left >= 0 && inverted.right <= 1 && inverted.top >= 0 && inverted.bottom <= 1);
+    const nan = clampQuestionCropRect({ left: Number.NaN, top: 0.5, right: 0.5, bottom: Number.NaN });
+    assert.equal(nan.left, 0);
+    assert.ok(nan.right >= QUESTION_CROP_MIN_SPAN);
+    assert.ok(nan.bottom - nan.top >= QUESTION_CROP_MIN_SPAN - 1e-9);
+  });
+
+  check("v2.5.0 D applyQuestionCropHandle：四边只移对应边、四角同时移两条边，且不能拖到反向或越界", () => {
+    const base = { left: 0.1, top: 0.1, right: 0.9, bottom: 0.9 };
+    // 拖左边到 0.3：只有 left 变
+    assert.deepEqual(applyQuestionCropHandle(base, "left", 0.3, 0.5), {
+      left: 0.3,
+      top: 0.1,
+      right: 0.9,
+      bottom: 0.9,
+    });
+    // 拖底边到 0.6：只有 bottom 变
+    assert.deepEqual(applyQuestionCropHandle(base, "bottom", 0.2, 0.6), {
+      left: 0.1,
+      top: 0.1,
+      right: 0.9,
+      bottom: 0.6,
+    });
+    // 拖左上角到 (0.25, 0.2)：left / top 同时变
+    assert.deepEqual(applyQuestionCropHandle(base, "nw", 0.25, 0.2), {
+      left: 0.25,
+      top: 0.2,
+      right: 0.9,
+      bottom: 0.9,
+    });
+    // 拖右下角到 (0.95, 0.85)：right / bottom 同时变
+    assert.deepEqual(applyQuestionCropHandle(base, "se", 0.95, 0.85), {
+      left: 0.1,
+      top: 0.1,
+      right: 0.95,
+      bottom: 0.85,
+    });
+    // 左边想拖到右边以右：被夹到 right - MIN_SPAN；超出图片的坐标被夹到 0 / 1。
+    const crossed = applyQuestionCropHandle(base, "left", 5, 0.5);
+    assert.equal(crossed.right, 0.9);
+    assert.ok(Math.abs(crossed.left - (0.9 - QUESTION_CROP_MIN_SPAN)) < 1e-3);
+    const clamped = applyQuestionCropHandle(base, "se", -1, 99);
+    assert.equal(clamped.left, 0.1);
+    assert.ok(Math.abs(clamped.right - (0.1 + QUESTION_CROP_MIN_SPAN)) < 1e-6);
+    assert.equal(clamped.bottom, 1);
+    // 原始 rect 不被就地修改
+    assert.deepEqual(base, { left: 0.1, top: 0.1, right: 0.9, bottom: 0.9 });
+  });
+
+  check("v2.5.0 D cropRectToPixels：归一化裁剪框换算像素并夹在图片范围内", () => {
+    assert.deepEqual(cropRectToPixels({ left: 0.25, top: 0.5, right: 0.75, bottom: 0.75 }, 1200, 1600), {
+      x: 300,
+      y: 800,
+      width: 600,
+      height: 400,
+    });
+    // 全图
+    assert.deepEqual(cropRectToPixels({ left: 0, top: 0, right: 1, bottom: 1 }, 640, 480), {
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 480,
+    });
+    // 过小区域先被撑到最小占比，换算成像素后不越界且至少 1×1
+    const edge = cropRectToPixels({ left: 0.9999, top: 0.9999, right: 1, bottom: 1 }, 100, 80);
+    assert.equal(edge.x, 88);
+    assert.equal(edge.width, 12);
+    assert.ok(edge.y >= 0 && edge.y + edge.height <= 80 && edge.height >= 1);
+    const tiny = cropRectToPixels({ left: 600, top: -5, right: -3, bottom: 900 }, 100, 50);
+    assert.ok(tiny.x >= 0 && tiny.y >= 0 && tiny.x + tiny.width <= 100 && tiny.y + tiny.height <= 50);
+    assert.ok(tiny.width >= 1 && tiny.height >= 1);
   });
 }

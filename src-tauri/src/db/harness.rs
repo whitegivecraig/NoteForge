@@ -332,6 +332,28 @@ pub fn get_task(conn: &Connection, id: &str, claim: bool) -> AppResult<HarnessTa
     Ok(task)
 }
 
+/// v2.5.0：手机拍题的离线 OCR 退到后台后，任务可能先以兜底题面入队；
+/// OCR 完成后回填真实题面文字。仅 `pending`（尚未被任何 Harness 领取）时生效，
+/// 已开始处理 / 已结束的任务保持原样直接返回，空文本也忽略。
+pub fn update_task_question(conn: &Connection, id: &str, question_md: &str) -> AppResult<HarnessTask> {
+    let question = question_md.trim();
+    if question.chars().count() > MAX_QUESTION_CHARS {
+        return Err(AppError::Validation(format!(
+            "题目文字过长（最多 {MAX_QUESTION_CHARS} 字）"
+        )));
+    }
+    let existing = task_by_id(conn, id)?
+        .ok_or_else(|| AppError::NotFound(format!("任务 {id} 不存在")))?;
+    if existing.status != "pending" || question.is_empty() {
+        return Ok(existing);
+    }
+    conn.execute(
+        "UPDATE harness_tasks SET question_md = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending'",
+        params![question, now_iso(), id],
+    )?;
+    task_by_id(conn, id)?.ok_or_else(|| AppError::NotFound(format!("任务 {id} 不存在")))
+}
+
 /// Non-destructive listing of tasks a harness may claim right now: `pending`
 /// tasks plus `running` tasks whose lease has expired. Never touches status, so
 /// merely listing tasks from two harnesses cannot double-claim them.

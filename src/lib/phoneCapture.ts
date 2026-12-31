@@ -17,6 +17,13 @@ export interface CapturedQuestionImage {
 
 interface NativeQuestionBridge {
   pickQuestionImage?: (source: string) => void;
+  cropQuestionImage?: (
+    fileName: string,
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+  ) => void;
 }
 
 function questionBridge(): NativeQuestionBridge | null {
@@ -106,6 +113,185 @@ export function captureQuestionImage(source: QuestionCaptureSource): Promise<Cap
 export function buildQuestionTaskTitle(now: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `拍题 · ${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0 极速框选裁剪：归一化裁剪矩形（0..1）纯函数 + 原生裁剪桥
+// ---------------------------------------------------------------------------
+
+export interface QuestionCropRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export type QuestionCropHandle = "left" | "right" | "top" | "bottom" | "nw" | "ne" | "sw" | "se";
+
+/** 裁剪框任一边的最小占比（防止拖成零宽 / 零高）。 */
+export const QUESTION_CROP_MIN_SPAN = 0.12;
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function round4(value: number): number {
+  return Math.round(clamp01(value) * 10000) / 10000;
+}
+
+/** 进入裁剪界面时的默认裁剪框：几乎整张图，留 4% 边方便手指直接拖四角。 */
+export function defaultQuestionCropRect(): QuestionCropRect {
+  return { left: 0.04, top: 0.04, right: 0.96, bottom: 0.96 };
+}
+
+/** 把任意输入夹回 [0,1] 并保证宽 / 高都不小于 QUESTION_CROP_MIN_SPAN。 */
+export function clampQuestionCropRect(rect: QuestionCropRect): QuestionCropRect {
+  let left = clamp01(rect.left);
+  let right = clamp01(rect.right);
+  let top = clamp01(rect.top);
+  let bottom = clamp01(rect.bottom);
+  if (right - left < QUESTION_CROP_MIN_SPAN) {
+    if (left + QUESTION_CROP_MIN_SPAN <= 1) right = left + QUESTION_CROP_MIN_SPAN;
+    else {
+      right = 1;
+      left = 1 - QUESTION_CROP_MIN_SPAN;
+    }
+  }
+  if (bottom - top < QUESTION_CROP_MIN_SPAN) {
+    if (top + QUESTION_CROP_MIN_SPAN <= 1) bottom = top + QUESTION_CROP_MIN_SPAN;
+    else {
+      bottom = 1;
+      top = 1 - QUESTION_CROP_MIN_SPAN;
+    }
+  }
+  return {
+    left: round4(left),
+    top: round4(top),
+    right: round4(right),
+    bottom: round4(bottom),
+  };
+}
+
+/**
+ * 单指拖动裁剪手柄：x / y 为指针在图片显示区域内的归一化坐标（0..1）。
+ * 四边手柄只移动对应边；四角手柄同时移动相邻两边；结果始终夹在图片内且不小于最小宽高。
+ */
+export function applyQuestionCropHandle(
+  rect: QuestionCropRect,
+  handle: QuestionCropHandle,
+  x: number,
+  y: number,
+): QuestionCropRect {
+  const base = clampQuestionCropRect(rect);
+  const px = clamp01(x);
+  const py = clamp01(y);
+  let { left, top, right, bottom } = base;
+  if (handle === "left" || handle === "nw" || handle === "sw") {
+    left = Math.min(px, right - QUESTION_CROP_MIN_SPAN);
+  }
+  if (handle === "right" || handle === "ne" || handle === "se") {
+    right = Math.max(px, left + QUESTION_CROP_MIN_SPAN);
+  }
+  if (handle === "top" || handle === "nw" || handle === "ne") {
+    top = Math.min(py, bottom - QUESTION_CROP_MIN_SPAN);
+  }
+  if (handle === "bottom" || handle === "sw" || handle === "se") {
+    bottom = Math.max(py, top + QUESTION_CROP_MIN_SPAN);
+  }
+  return clampQuestionCropRect({ left, top, right, bottom });
+}
+
+/** 归一化裁剪矩形 → 原图像素矩形（四舍五入，保证至少 1×1 且不越界）。 */
+export function cropRectToPixels(
+  rect: QuestionCropRect,
+  sourceWidth: number,
+  sourceHeight: number,
+): { x: number; y: number; width: number; height: number } {
+  const w = Math.max(1, Math.floor(sourceWidth));
+  const h = Math.max(1, Math.floor(sourceHeight));
+  const clean = clampQuestionCropRect(rect);
+  const x = Math.min(w - 1, Math.max(0, Math.round(clean.left * w)));
+  const y = Math.min(h - 1, Math.max(0, Math.round(clean.top * h)));
+  const x2 = Math.min(w, Math.max(x + 1, Math.round(clean.right * w)));
+  const y2 = Math.min(h, Math.max(y + 1, Math.round(clean.bottom * h)));
+  return { x, y, width: x2 - x, height: y2 - y };
+}
+
+const CROP_TIMEOUT_MS = 60_000;
+
+/**
+ * 调原生按归一化裁剪矩形裁剪刚拍的图片，重新缩放落盘为新的 `clip-question-*.png`。
+ * 返回裁剪后的新图片信息（原生成功后原临时图会被删除）。
+ */
+export function cropQuestionImage(
+  fileName: string,
+  rect: QuestionCropRect,
+): Promise<CapturedQuestionImage> {
+  const bridge = questionBridge();
+  if (!bridge?.cropQuestionImage) {
+    return Promise.reject(new Error("当前环境不支持裁剪（仅 Android APK 可用）"));
+  }
+  const clean = clampQuestionCropRect(rect);
+  return new Promise((resolve, reject) => {
+    const win = window as unknown as { __onNativeQuestionCropped?: (rawJson: string) => void };
+    const prev = win.__onNativeQuestionCropped;
+    let settled = false;
+    const cleanup = () => {
+      if (prev) win.__onNativeQuestionCropped = prev;
+      else delete win.__onNativeQuestionCropped;
+    };
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("裁剪超时，请重试"));
+    }, CROP_TIMEOUT_MS);
+    win.__onNativeQuestionCropped = (rawJson: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cleanup();
+      try {
+        const parsed = JSON.parse(rawJson) as {
+          ok?: boolean;
+          error?: string;
+          fileName?: string;
+          path?: string;
+          width?: number;
+          height?: number;
+        };
+        if (!parsed.ok || !parsed.fileName) {
+          reject(new Error(parsed.error || "裁剪失败，请重试"));
+          return;
+        }
+        resolve({
+          fileName: parsed.fileName,
+          path: parsed.path ?? "",
+          width: parsed.width ?? 0,
+          height: parsed.height ?? 0,
+        });
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error("解析裁剪结果失败"));
+      }
+    };
+    try {
+      bridge.cropQuestionImage?.(
+        fileName,
+        clean.left,
+        clean.top,
+        clean.right,
+        clean.bottom,
+      );
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        cleanup();
+        reject(err instanceof Error ? err : new Error("裁剪失败，请重试"));
+      }
+    }
+  });
 }
 
 /** 题面文字（离线 OCR 结果，可手动改）：去首尾空白并截到 4000 字；没识别到字时给 Harness 一句明确说明。 */

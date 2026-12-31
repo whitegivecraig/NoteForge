@@ -801,7 +801,7 @@ class MainActivity : TauriActivity() {
     /**
      * v2.3.0 手机版「拍题」：拍照 / 从相册选图 → 缩放成最长边 ≤1600px 的 PNG，存进 <data_dir>/clips/clip-question-*.png，
      * 再通过 window.__onNativeQuestionCaptured({ok,fileName,path,width,height}) 回调页面，
-     * 由页面前端继续 OCR → 建 Harness 任务 → 直投云端 MCP 队列。
+     * 由页面前端继续（v2.5.0：先在页面里极速框选裁剪 → 调 cropQuestionImage 重新落盘）→ 后台 OCR → 建 Harness 任务 → 直投云端 MCP 队列。
      * source: "camera" 走系统相机（FileProvider 输出到 cacheDir，不需要 CAMERA 权限）；其它值走系统相册。
      */
     @JavascriptInterface
@@ -864,6 +864,46 @@ class MainActivity : TauriActivity() {
           )
         }
       }
+    }
+
+    /**
+     * v2.5.0 手机版「极速框选裁剪」：按归一化裁剪矩形（left/top/right/bottom ∈ 0..1）裁剪刚拍的图片，
+     * 重新缩放落盘成新的 clips/clip-question-*.png（并删掉未裁剪的临时原图），
+     * 再通过 window.__onNativeQuestionCropped({ok,fileName,path,width,height}) 回调页面。
+     */
+    @JavascriptInterface
+    fun cropQuestionImage(fileName: String, left: Double, top: Double, right: Double, bottom: Double) {
+      Thread {
+        try {
+          val safeName = File(fileName).name
+          if (safeName.isEmpty() || safeName != fileName) {
+            throw IllegalArgumentException("无效的拍题图片名")
+          }
+          val clipsDir = File(filesDir.parentFile ?: filesDir, "clips")
+          val sourceFile = File(clipsDir, safeName)
+          if (!sourceFile.isFile) throw IllegalArgumentException("找不到拍题图片：$safeName")
+          val origin = BitmapFactory.decodeFile(sourceFile.absolutePath)
+            ?: throw IllegalArgumentException("无法读取拍题图片：$safeName")
+          val w = origin.width
+          val h = origin.height
+          val x = (left.coerceIn(0.0, 1.0) * w).toInt().coerceIn(0, maxOf(0, w - 1))
+          val y = (top.coerceIn(0.0, 1.0) * h).toInt().coerceIn(0, maxOf(0, h - 1))
+          val cropW = ((right.coerceIn(0.0, 1.0) * w).toInt() - x).coerceIn(1, w - x)
+          val cropH = ((bottom.coerceIn(0.0, 1.0) * h).toInt() - y).coerceIn(1, h - y)
+          val cropped = Bitmap.createBitmap(origin, x, y, cropW, cropH)
+          val payload = persistQuestionBitmap(cropped)
+          if (cropped !== origin && !origin.isRecycled) origin.recycle()
+          if (payload.optBoolean("ok")) sourceFile.delete()
+          notifyJsQuestionCropped(payload)
+        } catch (err: Exception) {
+          notifyJsQuestionCropped(
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "裁剪失败，请重试")
+            },
+          )
+        }
+      }.start()
     }
 
     /** Offline on-device Chinese + English OCR via bundled ML Kit model. */
@@ -1157,6 +1197,16 @@ class MainActivity : TauriActivity() {
     runOnUiThread {
       bridgeWebView?.evaluateJavascript(
         "window.__onNativeQuestionCaptured && window.__onNativeQuestionCaptured($quoted);",
+        null,
+      )
+    }
+  }
+
+  private fun notifyJsQuestionCropped(payload: JSONObject) {
+    val quoted = JSONObject.quote(payload.toString())
+    runOnUiThread {
+      bridgeWebView?.evaluateJavascript(
+        "window.__onNativeQuestionCropped && window.__onNativeQuestionCropped($quoted);",
         null,
       )
     }

@@ -1229,6 +1229,9 @@ export const api = {
   failHarnessTask: (id: string, reason: string) =>
     invoke<HarnessTask>("fail_harness_task", { id, reason }),
   cancelHarnessTask: (id: string) => invoke<HarnessTask>("cancel_harness_task", { id }),
+  /** v2.5.0 拍题：OCR 在提交之后才完成时，回填待整理任务的题面文字（仅 pending 状态生效）。 */
+  updateHarnessTaskQuestion: (id: string, questionMd: string) =>
+    invoke<HarnessTask>("update_harness_task_question", { id, questionMd }),
   deleteHarnessTask: (id: string) => invoke<void>("delete_harness_task", { id }),
   harnessMcpInfo: () => invoke<HarnessMcpInfo>("harness_mcp_info"),
   getHarnessMcpHttpStatus: () => invoke<McpHttpStatus>("get_harness_mcp_http_status"),

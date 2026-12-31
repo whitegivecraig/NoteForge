@@ -1,6 +1,6 @@
 // v2.3.0 手机版（同源 APK 口袋精简模式）冒烟用例：390×844 手机视口。
 // B1 仅文字同步开关（Android 平台模拟）；B2 isPhoneLayout 底部单手 Tab 栏 + 精简；
-// B3 拍题 → 离线 OCR → Harness 任务 → 直投云端 MCP 队列回执。
+// B3 拍题（v2.5.0 重构：极速框选裁剪 + 默认模式隐藏技术参数 + 后台 OCR 异步回填）→ Harness 任务 → 直投云端 MCP 队列回执。
 export async function runV23PhoneSmoke({ cdp, url, sleep, evaluate, waitFor, check }) {
   const setViewport = async (width, height, mobile) => {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
@@ -127,18 +127,32 @@ export async function runV23PhoneSmoke({ cdp, url, sleep, evaluate, waitFor, che
   );
 
   // ---------------------------------------------------------------------
-  // B3 拍题：拍照 → 离线 OCR → 选课程 → 建 Harness 任务 → 直投云端 MCP 队列
+  // B3 拍题（v2.5.0 重构）：拍照 → 极速框选裁剪 → 选课程 → 建 Harness 任务 → 直投云端 MCP 队列；
+  //    离线 OCR 退后台不阻塞提交，OCR 完成后异步回填题面；默认模式隐藏尺寸 / 文件名 / OCR 文本框。
   // ---------------------------------------------------------------------
-  await evaluate(`(() => {
+  const installCaptureMocks = `(() => {
     window.__qaCalls = window.__qaCalls || [];
+    window.__qaPendingOcr = null;
     const prev = window.NoteForgeNative || {};
     window.NoteForgeNative = Object.assign({}, prev, {
       isOcrAvailable: () => true,
       ocrImageFile: (id, filePath) => {
         window.__qaCalls.push("ocr_question:" + filePath);
-        setTimeout(() => {
+        window.__qaPendingOcr = () => {
           window.__onNativeOcrResult && window.__onNativeOcrResult(id, JSON.stringify({
             ok: true, width: 1200, height: 1600, text: "求极限 lim x→0 sinx/x", lines: [],
+          }));
+        };
+      },
+      cropQuestionImage: (fileName, left, top, right, bottom) => {
+        window.__qaCalls.push("crop_question_image:" + fileName + ":" + [left, top, right, bottom].map((n) => Number(n).toFixed(2)).join(","));
+        setTimeout(() => {
+          window.__onNativeQuestionCropped && window.__onNativeQuestionCropped(JSON.stringify({
+            ok: true,
+            fileName: "clip-question-qa-cropped.png",
+            path: "/data/user/0/com.noteforge.zhishu/clips/clip-question-qa-cropped.png",
+            width: 960,
+            height: 1200,
           }));
         }, 20);
       },
@@ -155,7 +169,8 @@ export async function runV23PhoneSmoke({ cdp, url, sleep, evaluate, waitFor, che
         }, 20);
       },
     });
-  })()`);
+  })()`;
+  await evaluate(installCaptureMocks);
   await evaluate(`document.querySelector('[data-testid="phone-tab-capture"]')?.click()`);
   await waitFor(`Boolean(document.querySelector('[data-testid="phone-capture-panel"]'))`, "phone capture panel opened");
   const captureOpenState = await evaluate(`(() => ({
@@ -167,37 +182,96 @@ export async function runV23PhoneSmoke({ cdp, url, sleep, evaluate, waitFor, che
   }))()`);
   await evaluate(`document.querySelector('[data-testid="phone-capture-camera"]')?.click()`);
   await waitFor(
-    `document.querySelector('[data-testid="phone-capture-text"]')?.value === "求极限 lim x→0 sinx/x"`,
-    "phone capture OCR text filled",
+    `Boolean(document.querySelector('[data-testid="phone-capture-crop"]')) && Boolean(document.querySelector('[data-testid="phone-capture-crop-stage"]'))`,
+    "phone capture crop stage opened after pick",
   );
+  const cropState = await evaluate(`(() => {
+    const crop = document.querySelector('[data-testid="phone-capture-crop"]');
+    const t = (crop?.innerText || "").replace(/\\s+/g, " ");
+    return {
+      stage: Boolean(document.querySelector('[data-testid="phone-capture-crop-stage"]')),
+      handles: document.querySelectorAll('[data-testid="phone-capture-crop-stage"] [data-crop-handle]').length,
+      hint: t.includes("拖动边角，只保留题目"),
+      filenameHidden: !t.includes("clip-question-qa.png") && !t.includes("1200×1600"),
+      skipBtn: Boolean(document.querySelector('[data-testid="phone-capture-crop-skip"]')),
+      confirmBtn: Boolean(document.querySelector('[data-testid="phone-capture-crop-confirm"]')),
+      submitDisabledWhileCrop: document.querySelector('[data-testid="phone-capture-submit"]')?.disabled === true,
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  })()`);
+  // 合成单指拖动右下角手柄 → 裁剪框收到图片中部
+  await evaluate(`(() => {
+    const surface = document.querySelector('[data-testid="phone-capture-crop-stage"]');
+    const handle = surface?.querySelector('[data-crop-handle="se"]');
+    const rect = surface?.getBoundingClientRect();
+    if (!surface || !handle || !rect || !(rect.width > 0) || !(rect.height > 0)) return;
+    const fire = (type, x, y) => handle.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerId: 7, pointerType: "touch", isPrimary: true, clientX: x, clientY: y,
+    }));
+    fire("pointerdown", rect.left + rect.width * 0.96, rect.top + rect.height * 0.96);
+    fire("pointermove", rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+    fire("pointerup", rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+  })()`);
+  await sleep(80);
+  await evaluate(`document.querySelector('[data-testid="phone-capture-crop-confirm"]')?.click()`);
   await waitFor(
-    `Boolean(document.querySelector('[data-testid="phone-capture-panel"] img'))`,
-    "phone capture preview rendered",
+    `!document.querySelector('[data-testid="phone-capture-crop"]') && Boolean(document.querySelector('[data-testid="phone-capture-panel"] img'))`,
+    "phone capture preview rendered after crop",
   );
-  const captureReady = await evaluate(`(() => ({
-    text: document.querySelector('[data-testid="phone-capture-text"]')?.value || "",
-    course: document.querySelector('[data-testid="phone-capture-course"]')?.value || "",
-    preview: Boolean(document.querySelector('[data-testid="phone-capture-panel"] img')),
-    submitEnabled: document.querySelector('[data-testid="phone-capture-submit"]')?.disabled === false,
-    calls: (window.__qaCalls || []).filter((c) => c.startsWith("pick_question_image:") || c.startsWith("ocr_question:")),
-    docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-  }))()`);
+  await sleep(120);
+  const captureReady = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="phone-capture-panel"]');
+    const text = (panel?.innerText || "").replace(/\\s+/g, " ");
+    return {
+      textarea: Boolean(document.querySelector('[data-testid="phone-capture-text"]')),
+      autoHint: (document.querySelector('[data-testid="phone-capture-auto-hint"]')?.textContent || "").trim(),
+      course: document.querySelector('[data-testid="phone-capture-course"]')?.value || "",
+      preview: Boolean(document.querySelector('[data-testid="phone-capture-panel"] img')),
+      submitEnabled: document.querySelector('[data-testid="phone-capture-submit"]')?.disabled === false,
+      calls: (window.__qaCalls || []).filter((c) => c.startsWith("pick_question_image:") || c.startsWith("ocr_question:") || c.startsWith("crop_question_image:")),
+      hidesFileName: !text.includes("clip-question-qa.png") && !text.includes("clip-question-qa-cropped.png") && !text.includes("960×1200"),
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  })()`);
   check(
-    "v2.3.0 B3 手机「拍题」面板：调起拍照桥（pick_question_image:camera）→ 离线 OCR 自动回填题面 → 预览图渲染 → 默认归属首个课程，OCR 未完成前提交按钮禁用",
+    "v2.5.0 拍题 B3：选图后先进裁剪框选（4 角 + 4 边手柄）；确认后按拖动的裁剪框调原生裁剪并重新落盘；默认模式隐藏尺寸/文件名/OCR 文本框，只留预览 + 课程 + 自动解析提示；OCR 未完成时提交按钮仍可用",
     captureOpenState.active && captureOpenState.cameraBtn && captureOpenState.galleryBtn
       && !captureOpenState.unavailable && captureOpenState.submitDisabledBefore
-      && captureReady.text === "求极限 lim x→0 sinx/x" && captureReady.course === "c1"
-      && captureReady.preview && captureReady.submitEnabled
+      && cropState.stage && cropState.handles === 8 && cropState.hint && cropState.filenameHidden
+      && cropState.skipBtn && cropState.confirmBtn && cropState.submitDisabledWhileCrop && cropState.docOverflow <= 1
+      && !captureReady.textarea && captureReady.autoHint.includes("原图直传视觉模型解析，无需手动改字")
+      && captureReady.course === "c1" && captureReady.preview && captureReady.submitEnabled
+      && captureReady.hidesFileName && captureReady.docOverflow <= 1
       && captureReady.calls.includes("pick_question_image:camera")
-      && captureReady.calls.includes("ocr_question:/data/user/0/com.noteforge.zhishu/clips/clip-question-qa.png")
-      && captureReady.docOverflow <= 1,
-    JSON.stringify({ captureOpenState, captureReady }),
+      && captureReady.calls.includes("crop_question_image:clip-question-qa.png:0.04,0.04,0.50,0.50")
+      && captureReady.calls.includes("ocr_question:/data/user/0/com.noteforge.zhishu/clips/clip-question-qa-cropped.png"),
+    JSON.stringify({ captureOpenState, cropState, captureReady }),
   );
+  // OCR 仍挂起时直接提交：先入队兜底题面，面板照常关闭
   await evaluate(`document.querySelector('[data-testid="phone-capture-submit"]')?.click()`);
   await waitFor(`!document.querySelector('[data-testid="phone-capture-panel"]')`, "phone capture panel closed after submit");
   await waitFor(
     `(document.body.innerText || "").includes("电脑暂未连接，题目已暂存在本机，连上电脑后会自动整理")`,
     "phone capture delivery toast shown",
+  );
+  await sleep(120);
+  const beforeOcr = await evaluate(`(() => {
+    const task = (window.__qaState.harnessTasks || [])[0] || {};
+    return {
+      title: task.title || "",
+      questionMd: task.questionMd || "",
+      capturePath: task.capturePath || "",
+      courseId: task.courseId || "",
+      status: task.status || "",
+      calledCreate: (window.__qaCalls || []).includes("create_harness_task"),
+      pendingOcr: typeof window.__qaPendingOcr === "function",
+    };
+  })()`);
+  // OCR 完成 → 异步回填已入队任务的题面文字
+  await evaluate(`window.__qaPendingOcr && window.__qaPendingOcr()`);
+  await waitFor(
+    `((window.__qaState.harnessTasks || [])[0] || {}).questionMd === "求极限 lim x→0 sinx/x"`,
+    "phone capture OCR backfills task question asynchronously",
   );
   const captureResult = await evaluate(`(() => {
     const task = (window.__qaState.harnessTasks || [])[0] || {};
@@ -212,15 +286,80 @@ export async function runV23PhoneSmoke({ cdp, url, sleep, evaluate, waitFor, che
     };
   })()`);
   check(
-    "v2.3.0 B3 拍题直投云端 MCP 队列：生成「拍题 · MM-DD HH:mm」Harness 任务（题面 + 截图路径 + 归属课程），立刻中继同步并在未配置通道时提示已入待整理队列",
-    captureResult.calledCreate
-      && /^拍题 · \d{2}-\d{2} \d{2}:\d{2}$/.test(captureResult.title)
+    "v2.5.0 拍题 B3：OCR 挂起时提交不阻塞——先按兜底题面建「拍题 · MM-DD HH:mm」任务（裁剪后截图路径 + 归属课程），OCR 完成后异步回填题面文字并保持 pending 状态",
+    beforeOcr.calledCreate && beforeOcr.pendingOcr
+      && /^拍题 · \d{2}-\d{2} \d{2}:\d{2}$/.test(beforeOcr.title)
+      && beforeOcr.questionMd.includes("离线 OCR 未识别到文字")
+      && beforeOcr.capturePath.endsWith("/clips/clip-question-qa-cropped.png")
+      && beforeOcr.courseId === "c1" && beforeOcr.status === "pending"
       && captureResult.questionMd === "求极限 lim x→0 sinx/x"
-      && captureResult.capturePath.endsWith("/clips/clip-question-qa.png")
-      && captureResult.courseId === "c1" && captureResult.status === "pending"
       && captureResult.toastNoChannel,
-    JSON.stringify(captureResult),
+    JSON.stringify({ beforeOcr, captureResult }),
   );
+
+  // Developer 模式对照：裁剪页显示文件名/尺寸，可「原图跳过」，OCR 文本框可见并在识别完成后自动回填
+  await evaluate(`window.localStorage.setItem("noteforge:developer-mode", "1")`);
+  await navigatePhone();
+  await evaluate(installCaptureMocks);
+  await evaluate(`document.querySelector('[data-testid="phone-tab-capture"]')?.click()`);
+  await waitFor(`Boolean(document.querySelector('[data-testid="phone-capture-panel"]'))`, "phone capture panel reopened in developer mode");
+  await evaluate(`document.querySelector('[data-testid="phone-capture-gallery"]')?.click()`);
+  await waitFor(
+    `Boolean(document.querySelector('[data-testid="phone-capture-crop"]')) && Boolean(document.querySelector('[data-testid="phone-capture-crop-stage"]'))`,
+    "developer crop stage opened after gallery pick",
+  );
+  const devCrop = await evaluate(`(() => {
+    const crop = document.querySelector('[data-testid="phone-capture-crop"]');
+    const t = (crop?.innerText || "").replace(/\\s+/g, " ");
+    return {
+      title: document.querySelector('[data-testid="phone-capture-panel"] h2')?.textContent || "",
+      hasFile: t.includes("clip-question-qa.png"),
+      hasSize: t.includes("1200×1600"),
+    };
+  })()`);
+  await evaluate(`document.querySelector('[data-testid="phone-capture-crop-skip"]')?.click()`);
+  await waitFor(
+    `Boolean(document.querySelector('[data-testid="phone-capture-text"]')) && Boolean(document.querySelector('[data-testid="phone-capture-panel"] img'))`,
+    "developer capture preview with OCR textarea",
+  );
+  await waitFor(`typeof window.__qaPendingOcr === "function"`, "developer capture OCR pending");
+  const devBefore = await evaluate(`(() => ({
+    disabled: document.querySelector('[data-testid="phone-capture-text"]')?.disabled === true,
+    submitEnabled: document.querySelector('[data-testid="phone-capture-submit"]')?.disabled === false,
+    calledOcr: (window.__qaCalls || []).includes("ocr_question:/data/user/0/com.noteforge.zhishu/clips/clip-question-qa.png"),
+    calledCrop: (window.__qaCalls || []).some((c) => c.startsWith("crop_question_image:")),
+  }))()`);
+  await evaluate(`window.__qaPendingOcr && window.__qaPendingOcr()`);
+  await waitFor(
+    `document.querySelector('[data-testid="phone-capture-text"]')?.value === "求极限 lim x→0 sinx/x"`,
+    "developer OCR textarea filled",
+  );
+  const devReady = await evaluate(`(() => {
+    const panel = document.querySelector('[data-testid="phone-capture-panel"]');
+    const t = (panel?.innerText || "").replace(/\\s+/g, " ");
+    const ta = document.querySelector('[data-testid="phone-capture-text"]');
+    return {
+      title: document.querySelector('[data-testid="phone-capture-panel"] h2')?.textContent || "",
+      hasFile: t.includes("clip-question-qa.png") && t.includes("1200×1600"),
+      textarea: Boolean(ta),
+      value: ta?.value || "",
+      textareaEnabled: ta ? !ta.disabled : false,
+      autoHint: Boolean(document.querySelector('[data-testid="phone-capture-auto-hint"]')),
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  })()`);
+  check(
+    "v2.5.0 拍题 Developer 模式对照：保留「拍题 · 直投 MCP 队列」标题与裁剪页文件名/尺寸；「原图跳过」直接使用原图并后台 OCR；OCR 文本框可见、识别完成自动回填且可修改",
+    devCrop.title === "拍题 · 直投 MCP 队列" && devCrop.hasFile && devCrop.hasSize
+      && devBefore.disabled && devBefore.submitEnabled && devBefore.calledOcr && !devBefore.calledCrop
+      && devReady.title === "拍题 · 直投 MCP 队列" && devReady.hasFile && devReady.textarea
+      && devReady.value === "求极限 lim x→0 sinx/x" && devReady.textareaEnabled && !devReady.autoHint
+      && devReady.docOverflow <= 1,
+    JSON.stringify({ devCrop, devBefore, devReady }),
+  );
+  await evaluate(`document.querySelector('[data-testid="phone-capture-close"]')?.click()`);
+  await waitFor(`!document.querySelector('[data-testid="phone-capture-panel"]')`, "developer capture panel closed");
+  await evaluate(`window.localStorage.removeItem("noteforge:developer-mode")`);
 
   // ---------------------------------------------------------------------
   // B1 Android 平台模拟：「仅同步文字」开关（设置 → 同步 → 局域网客户端 / WebDAV 共用同一设置）
