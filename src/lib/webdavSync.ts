@@ -1,7 +1,7 @@
 import { emit } from "@tauri-apps/api/event";
 
 import { api, type LanSyncInfo, type SyncBundle } from "./api";
-import { errorMessage } from "./format";
+import { describeLanSyncDocs, errorMessage } from "./format";
 
 export interface DeviceSyncResult {
   ok: boolean;
@@ -16,6 +16,8 @@ interface NativeSyncPayload {
   downloaded?: number;
   uploadedDocs?: number;
   downloadedDocs?: number;
+  /** v2.3.0：仅文字同步时原生侧跳过的书籍/附件数量。 */
+  skippedDocs?: number;
   captureUploaded?: number;
   captureDownloaded?: number;
   clipUploaded?: number;
@@ -30,6 +32,7 @@ interface NativeSyncBridge {
     localBundleJson: string,
     username: string,
     password: string,
+    syncAttachments?: boolean,
   ) => void;
   syncNativeInk?: (baseUrl: string) => void;
 }
@@ -99,6 +102,7 @@ function callNativeSync(
   localBundleJson: string,
   username: string,
   password: string,
+  syncAttachments: boolean,
 ): Promise<NativeSyncPayload> {
   return new Promise((resolve, reject) => {
     const win = window as unknown as SyncWindow;
@@ -127,7 +131,7 @@ function callNativeSync(
       });
     };
     try {
-      bridge.syncNativeAll?.(baseUrl, localBundleJson, username, password);
+      bridge.syncNativeAll?.(baseUrl, localBundleJson, username, password, syncAttachments);
     } catch (error) {
       finish(() => reject(error instanceof Error ? error : new Error(String(error))));
     }
@@ -237,12 +241,22 @@ async function runLanSyncOnce(): Promise<DeviceSyncResult> {
       password = "";
     }
   }
+  // v2.3.0：Android 局域网 / 云端 Hub 的原生同步沿用「同步 PDF / 图片附件」开关
+  // （与 WebDAV 云存储同一个设置）：关闭 = 仅文字同步，原生侧不再拉取全量 PDF。
+  let syncAttachments = true;
+  try {
+    const cloudConfig = await api.getWebDavConfig();
+    syncAttachments = cloudConfig.syncAttachments !== false;
+  } catch {
+    syncAttachments = true;
+  }
   const payload = await callNativeSync(
     bridge,
     baseUrl,
     JSON.stringify(bundle),
     "",
     password,
+    syncAttachments,
   );
   let mergeNote = "";
   if (payload.remoteBundle && payload.remoteBundle.trim().startsWith("{")) {
@@ -277,7 +291,7 @@ async function runLanSyncOnce(): Promise<DeviceSyncResult> {
       : "";
   return {
     ok: true,
-    message: `局域网同步完成：书籍/附件 上传 ${payload.uploadedDocs ?? 0} / 下载 ${payload.downloadedDocs ?? 0}，笔迹 上传 ${payload.uploaded ?? 0} / 下载 ${payload.downloaded ?? 0}${capNote}${clipNote}${mergeNote}`,
+    message: `局域网同步完成：${describeLanSyncDocs(payload, syncAttachments)}，笔迹 上传 ${payload.uploaded ?? 0} / 下载 ${payload.downloaded ?? 0}${capNote}${clipNote}${mergeNote}`,
     warnings: [],
     dataChanged: true,
   };

@@ -793,8 +793,8 @@ export function NotePanel({
   return (
     <>
       <section className="card p-4 sm:p-5" aria-labelledby="notes-heading">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 basis-[13rem] items-center gap-2.5">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-amber-400/25 text-amber-600">
             <PenLineIcon className="h-4 w-4" />
           </span>
@@ -814,7 +814,7 @@ export function NotePanel({
           </div>
         </div>
         {noteView === "list" && (
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+        <div className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5">
           {(mistakeNotesForPractice.length > 0 || typeFilter === "mistake") && (
             <>
               <button

@@ -315,3 +315,14 @@ export function SpeakerOffIcon({ className }: IconProps) {
     </Svg>
   );
 }
+
+/** 手机底部 Tab「我的」（设置 / 同步 / 账户信息入口，v2.3.0 手机版）。 */
+export function UserIcon({ className }: IconProps) {
+  return (
+    <Svg className={className}>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 20a8 8 0 0 1 16 0" />
+    </Svg>
+  );
+}
+

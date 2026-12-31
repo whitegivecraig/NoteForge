@@ -7,13 +7,15 @@ export interface FocusTimerDockProps {
   hidden: boolean;
   /** 点击胶囊回到首页专注卡片。 */
   onOpenHome: () => void;
+  /** v2.3.0 手机版：底部有单手 Tab 栏时向上抬，避免与底栏重叠。 */
+  phone?: boolean;
 }
 
 /**
  * 全局专注计时浮窗：在课程 / 单词本 / 学习 Web 等非首页视图继续显示
  * 正在走的番茄钟 / 正计时，可暂停 / 继续，或一键回首页看完整卡片。
  */
-export function FocusTimerDock({ hidden, onOpenHome }: FocusTimerDockProps) {
+export function FocusTimerDock({ hidden, onOpenHome, phone = false }: FocusTimerDockProps) {
   const timer = useFocusTimer();
   if (hidden || timer.status === "idle") return null;
 
@@ -27,7 +29,11 @@ export function FocusTimerDock({ hidden, onOpenHome }: FocusTimerDockProps) {
   return (
     <div
       data-testid="focus-dock"
-      className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-30 flex items-center gap-1 rounded-2xl border border-ocean-500/30 bg-paper-50/95 p-1 pl-1.5 shadow-lift backdrop-blur"
+      className={`fixed right-4 z-30 flex items-center gap-1 rounded-2xl border border-ocean-500/30 bg-paper-50/95 p-1 pl-1.5 shadow-lift backdrop-blur ${
+        phone
+          ? "bottom-[calc(env(safe-area-inset-bottom)+5.25rem)]"
+          : "bottom-[max(1rem,env(safe-area-inset-bottom))]"
+      }`}
     >
       <button
         type="button"

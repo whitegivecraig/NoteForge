@@ -145,7 +145,7 @@ export function SettingsModal({
             role="tablist"
             aria-label="设置分组"
             aria-orientation="vertical"
-            className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 lg:mx-0 lg:w-48 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0"
+            className="mx-auto flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 lg:mx-0 lg:w-48 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0"
           >
             {GROUPS.map((group) => {
               const selected = active === group.id;

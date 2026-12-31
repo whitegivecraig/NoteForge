@@ -139,7 +139,7 @@ export function TodayBar({
           </div>
         </div>
 
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-xs leading-relaxed text-ink-600">
+        <div className="order-3 flex min-w-0 flex-1 basis-full flex-wrap items-center gap-x-4 gap-y-1 text-xs leading-relaxed text-ink-600 sm:order-none sm:basis-auto">
           {loading && stats.totalCards === 0 ? (
             <span className="text-ink-400">正在整理今天的学习计划…</span>
           ) : empty ? (
@@ -193,7 +193,7 @@ export function TodayBar({
             type="button"
             data-testid="today-open-flashcards"
             onClick={onOpenFlashcards}
-            className="btn-secondary shrink-0 !px-3 !py-2 text-xs"
+            className="btn-secondary order-2 ml-auto shrink-0 !px-3 !py-2 text-xs sm:order-none sm:ml-0"
           >
             去新建闪卡
           </button>
@@ -202,7 +202,7 @@ export function TodayBar({
             type="button"
             data-testid="today-start-review"
             onClick={() => onStartReview(stats.dueNow > 0)}
-            className="btn-primary shrink-0 !px-3.5 !py-2 text-xs"
+            className="btn-primary order-2 ml-auto shrink-0 !px-3.5 !py-2 text-xs sm:order-none sm:ml-0"
           >
             <PlayIcon className="h-3.5 w-3.5" />
             {startLabel}

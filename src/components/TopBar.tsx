@@ -45,6 +45,8 @@ interface TopBarProps {
   onOpenTimetable?: () => void;
   /** 首页顶栏直达「学习 Web」空间。 */
   onOpenWeb?: () => void;
+  /** v2.3.0 手机版（< 640px）：主导航已换成底部单手 Tab 栏，顶栏精简（隐藏分屏入口）。 */
+  phoneLayout?: boolean;
 }
 
 export function TopBar({
@@ -68,6 +70,7 @@ export function TopBar({
   onOpenHarness,
   onOpenTimetable,
   onOpenWeb,
+  phoneLayout = false,
 }: TopBarProps) {
   const tabs: Array<{ id: WorkspaceTab; label: string; count?: number }> = [
     { id: "notes", label: "笔记" },
@@ -383,7 +386,7 @@ export function TopBar({
                     <span>学习 Web</span>
                   </button>
                 )}
-                {isCourse && (
+                {isCourse && !phoneLayout && (
                   <button
                     type="button"
                     role="menuitem"

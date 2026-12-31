@@ -47,6 +47,8 @@ class MainActivity : TauriActivity() {
   private var bridgeWebView: WebView? = null
   private val syncBusy = AtomicBoolean(false)
   private val discoverBusy = AtomicBoolean(false)
+  /** v2.3.0 拍题：系统相机输出到 cacheDir 的临时文件（Activity 回传前暂存）。 */
+  private var pendingQuestionCameraFile: File? = null
   private var ttsEngine: TextToSpeech? = null
   @Volatile private var ttsReady = false
   @Volatile private var pendingTts: Triple<String, String, Float>? = null
@@ -258,9 +260,12 @@ class MainActivity : TauriActivity() {
     /**
      * Bidirectional native ink JSON + library PDF/book + sync-bundle.json sync over HTTP/WebDAV.
      * Works 100% natively on Android via HttpURLConnection (no curl CLI, 64KB streaming for huge PDFs).
+     *
+     * v2.3.0 手机版：syncAttachments = false 时走「仅文字同步」——跳过第 3 步书籍/附件（PDF/电子书）
+     * 的上传与下载，只同步文字数据、手写笔迹、任务截图与笔记截图，防止自动拉取全量 PDF 占满手机存储。
      */
     @JavascriptInterface
-    fun syncNativeAll(baseUrl: String, localBundleJson: String, username: String, password: String) {
+    fun syncNativeAll(baseUrl: String, localBundleJson: String, username: String, password: String, syncAttachments: Boolean) {
       val cleanBase = baseUrl.trim().trimEnd('/')
       val auth = authHeader(username, password)
       if (!syncBusy.compareAndSet(false, true)) {
@@ -276,6 +281,7 @@ class MainActivity : TauriActivity() {
         var downloadedInk = 0
         var uploadedDocs = 0
         var downloadedDocs = 0
+        var skippedDocs = 0
         var captureUploaded = 0
         var captureDownloaded = 0
         var clipUploaded = 0
@@ -428,28 +434,33 @@ class MainActivity : TauriActivity() {
           }
 
           // 3. Stream-sync library PDFs / ebooks / attachments (64KB buffer, atomic .part writes)
-          for (fname in docNames) {
-            val encodedName = java.net.URLEncoder.encode(fname, "UTF-8").replace("+", "%20")
-            val remoteUrl = "$cleanBase/noteforge/library/$encodedName"
-            val localFile = File(libDir, fname)
+          // v2.3.0：仅文字同步（syncAttachments = false）时整段跳过，只统计会跳过多少本用于回执文案。
+          if (syncAttachments) {
+            for (fname in docNames) {
+              val encodedName = java.net.URLEncoder.encode(fname, "UTF-8").replace("+", "%20")
+              val remoteUrl = "$cleanBase/noteforge/library/$encodedName"
+              val localFile = File(libDir, fname)
 
-            if (localFile.exists() && localFile.isFile) {
-              // HEAD first: missing remotely -> upload local; same size -> up to date;
-              // different size -> PC is the source of truth, pull the PC copy atomically.
-              val (headCode, remoteLen) = headRemote(remoteUrl)
-              if (headCode in 200..299) {
-                if (remoteLen >= 0 && remoteLen != localFile.length()) {
-                  if (downloadToFile(remoteUrl, localFile, "附件 $fname")) downloadedDocs += 1
+              if (localFile.exists() && localFile.isFile) {
+                // HEAD first: missing remotely -> upload local; same size -> up to date;
+                // different size -> PC is the source of truth, pull the PC copy atomically.
+                val (headCode, remoteLen) = headRemote(remoteUrl)
+                if (headCode in 200..299) {
+                  if (remoteLen >= 0 && remoteLen != localFile.length()) {
+                    if (downloadToFile(remoteUrl, localFile, "附件 $fname")) downloadedDocs += 1
+                  }
+                } else if (headCode == 404) {
+                  uploadLocalFile(remoteUrl, localFile, "上传附件 $fname")
+                  uploadedDocs += 1
+                } else {
+                  throw IllegalStateException("检查附件 $fname 失败：${httpHint(headCode)}")
                 }
-              } else if (headCode == 404) {
-                uploadLocalFile(remoteUrl, localFile, "上传附件 $fname")
-                uploadedDocs += 1
               } else {
-                throw IllegalStateException("检查附件 $fname 失败：${httpHint(headCode)}")
+                if (downloadToFile(remoteUrl, localFile, "附件 $fname")) downloadedDocs += 1
               }
-            } else {
-              if (downloadToFile(remoteUrl, localFile, "附件 $fname")) downloadedDocs += 1
             }
+          } else {
+            skippedDocs = docNames.size
           }
 
           // 3.5 Harness task screenshots (<data_dir>/clips, relayed via /harness-captures/)
@@ -663,6 +674,7 @@ class MainActivity : TauriActivity() {
             put("downloaded", downloadedInk)
             put("uploadedDocs", uploadedDocs)
             put("downloadedDocs", downloadedDocs)
+            put("skippedDocs", skippedDocs)
             put("captureUploaded", captureUploaded)
             put("captureDownloaded", captureDownloaded)
             put("clipUploaded", clipUploaded)
@@ -697,7 +709,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun syncNativeInk(baseUrl: String) {
-      syncNativeAll(baseUrl, "", "", "")
+      syncNativeAll(baseUrl, "", "", "", true)
     }
 
     /**
@@ -782,6 +794,74 @@ class MainActivity : TauriActivity() {
           Thread {
             importUriToLibrary(courseId, uri)
           }.start()
+        }
+      }
+    }
+
+    /**
+     * v2.3.0 手机版「拍题」：拍照 / 从相册选图 → 缩放成最长边 ≤1600px 的 PNG，存进 <data_dir>/clips/clip-question-*.png，
+     * 再通过 window.__onNativeQuestionCaptured({ok,fileName,path,width,height}) 回调页面，
+     * 由页面前端继续 OCR → 建 Harness 任务 → 直投云端 MCP 队列。
+     * source: "camera" 走系统相机（FileProvider 输出到 cacheDir，不需要 CAMERA 权限）；其它值走系统相册。
+     */
+    @JavascriptInterface
+    fun pickQuestionImage(source: String) {
+      runOnUiThread {
+        try {
+          if (source == "camera") {
+            val cacheDir = File(cacheDir, "question-capture").apply { if (!exists()) mkdirs() }
+            val shot = File(cacheDir, "question-${System.currentTimeMillis()}.jpg")
+            pendingQuestionCameraFile = shot
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+              this@MainActivity,
+              "${packageName}.fileprovider",
+              shot,
+            )
+            val intent = Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).apply {
+              putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri)
+              addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            launchActivityForResult(intent) { result ->
+              val file = pendingQuestionCameraFile
+              pendingQuestionCameraFile = null
+              if (result?.resultCode != Activity.RESULT_OK || file == null || !file.isFile || file.length() <= 0L) {
+                file?.delete()
+                notifyJsQuestionCaptured(
+                  JSONObject().apply {
+                    put("ok", false)
+                    put("cancelled", true)
+                  },
+                )
+                return@launchActivityForResult
+              }
+              Thread { saveQuestionImageFromFile(file) }.start()
+            }
+          } else {
+            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+              addCategory(Intent.CATEGORY_OPENABLE)
+              type = "image/*"
+            }
+            launchActivityForResult(intent) { result ->
+              val uri = result?.data?.data
+              if (result?.resultCode != Activity.RESULT_OK || uri == null) {
+                notifyJsQuestionCaptured(
+                  JSONObject().apply {
+                    put("ok", false)
+                    put("cancelled", true)
+                  },
+                )
+                return@launchActivityForResult
+              }
+              Thread { saveQuestionImageFromUri(uri) }.start()
+            }
+          }
+        } catch (err: Exception) {
+          notifyJsQuestionCaptured(
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "无法打开相机 / 相册")
+            },
+          )
         }
       }
     }
@@ -1069,6 +1149,83 @@ class MainActivity : TauriActivity() {
         "window.__onNativeFileImported && window.__onNativeFileImported($quoted);",
         null,
       )
+    }
+  }
+
+  private fun notifyJsQuestionCaptured(payload: JSONObject) {
+    val quoted = JSONObject.quote(payload.toString())
+    runOnUiThread {
+      bridgeWebView?.evaluateJavascript(
+        "window.__onNativeQuestionCaptured && window.__onNativeQuestionCaptured($quoted);",
+        null,
+      )
+    }
+  }
+
+  /** 拍题（相机）：读取 cacheDir 里的原图 → 落盘 PNG → 回调页面，成功后删掉临时原图。 */
+  private fun saveQuestionImageFromFile(source: File) {
+    try {
+      val bmp = BitmapFactory.decodeFile(source.absolutePath)
+        ?: throw IllegalArgumentException("无法读取刚拍的照片")
+      val payload = persistQuestionBitmap(bmp)
+      source.delete()
+      notifyJsQuestionCaptured(payload)
+    } catch (err: Exception) {
+      source.delete()
+      notifyJsQuestionCaptured(
+        JSONObject().apply {
+          put("ok", false)
+          put("error", err.message ?: "保存拍题图片失败")
+        },
+      )
+    }
+  }
+
+  /** 拍题（相册）：从 SAF Uri 解码 → 落盘 PNG → 回调页面。 */
+  private fun saveQuestionImageFromUri(uri: Uri) {
+    try {
+      val bmp = contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input)
+      } ?: throw IllegalArgumentException("无法读取所选图片")
+      notifyJsQuestionCaptured(persistQuestionBitmap(bmp))
+    } catch (err: Exception) {
+      notifyJsQuestionCaptured(
+        JSONObject().apply {
+          put("ok", false)
+          put("error", err.message ?: "保存拍题图片失败")
+        },
+      )
+    }
+  }
+
+  /** 把拍题位图缩放到最长边 ≤1600px 后存成 clips/clip-question-<ts>.png（与阅读器截图同一个目录与命名规则）。 */
+  private fun persistQuestionBitmap(source: Bitmap): JSONObject {
+    val maxSide = 1600
+    val longest = maxOf(source.width, source.height).coerceAtLeast(1)
+    val scale = minOf(1f, maxSide.toFloat() / longest.toFloat())
+    val outW = (source.width * scale).toInt().coerceAtLeast(1)
+    val outH = (source.height * scale).toInt().coerceAtLeast(1)
+    val scaled = if (scale < 1f) Bitmap.createScaledBitmap(source, outW, outH, true) else source
+    try {
+      val clipsDir = File(filesDir.parentFile ?: filesDir, "clips")
+      if (!clipsDir.exists()) clipsDir.mkdirs()
+      val safeName = "clip-question-${System.currentTimeMillis()}.png"
+      val dest = File(clipsDir, safeName)
+      val bytes = ByteArrayOutputStream()
+      if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, bytes)) {
+        throw IllegalArgumentException("图片编码失败")
+      }
+      dest.writeBytes(bytes.toByteArray())
+      return JSONObject().apply {
+        put("ok", true)
+        put("fileName", safeName)
+        put("path", dest.absolutePath)
+        put("width", outW)
+        put("height", outH)
+      }
+    } finally {
+      if (scaled !== source && !scaled.isRecycled) scaled.recycle()
+      if (!source.isRecycled) source.recycle()
     }
   }
 

@@ -53,7 +53,7 @@ export function Toast({ toast, onDismiss }: ToastProps) {
         : "bg-ink-800 text-paper-50";
 
   return (
-    <div className={`pointer-events-none fixed inset-x-0 bottom-0 flex justify-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))] ${underModal ? "z-30" : "z-50"}`}>
+    <div className={`nf-toast-layer pointer-events-none fixed inset-x-0 bottom-0 flex justify-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))] ${underModal ? "z-30" : "z-50"}`}>
       <div
         role={toast.kind === "error" ? "alert" : "status"}
         aria-live={toast.kind === "error" ? "assertive" : "polite"}

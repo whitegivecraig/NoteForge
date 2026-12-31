@@ -19,6 +19,7 @@ import {
   type MasteryLevel,
 } from "../lib/knowledgeMap";
 import { SearchIcon, XIcon } from "./Icons";
+import { useIsPhoneLayout } from "../lib/useMediaQuery";
 
 const GRAPH_W = 800;
 const GRAPH_H = 600;
@@ -366,6 +367,12 @@ export function KnowledgeMapPanel({
   const [masteryFilter, setMasteryFilter] = useState<MasteryFilter>("all");
   const [query, setQuery] = useState("");
   const [panelView, setPanelView] = useState<PanelView>("tree");
+  // v2.3.0 手机版（< 640px）：默认隐藏复杂力导向关系图谱，手机端只用知识树 / 盲区矩阵。
+  const isPhone = useIsPhoneLayout();
+  const effectiveView: PanelView = isPhone ? "tree" : panelView;
+  useEffect(() => {
+    if (isPhone && panelView === "graph") setPanelView("tree");
+  }, [isPhone, panelView]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [camera, setCamera] = useState({ zoom: 1, x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
@@ -430,7 +437,7 @@ export function KnowledgeMapPanel({
 
   // 鼠标滚轮缩放：原生监听 + passive:false 才能阻止页面跟着滚动。
   useEffect(() => {
-    if (panelView !== "graph") return;
+    if (effectiveView !== "graph") return;
     const svg = svgRef.current;
     if (!svg) return;
     const handleWheel = (event: WheelEvent) => {
@@ -449,7 +456,7 @@ export function KnowledgeMapPanel({
     };
     svg.addEventListener("wheel", handleWheel, { passive: false });
     return () => svg.removeEventListener("wheel", handleWheel);
-  }, [panelView]);
+  }, [effectiveView]);
 
   const zoomTo = (nextZoom: number) => {
     setCamera((prev) => {
@@ -590,7 +597,7 @@ export function KnowledgeMapPanel({
     <div
       data-testid="knowledge-map-panel"
       data-ready={excerptsLoading ? "false" : "true"}
-      data-view={panelView}
+      data-view={effectiveView}
       className="mt-4 space-y-3"
     >
       {/* 掌握度概览 + 筛选 + 视图切换 */}
@@ -662,31 +669,41 @@ export function KnowledgeMapPanel({
             <button
               type="button"
               role="tab"
-              aria-selected={panelView === "tree"}
+              aria-selected={effectiveView === "tree"}
               data-testid="knowledge-view-tree"
               onClick={() => setPanelView("tree")}
               className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                panelView === "tree"
+                effectiveView === "tree"
                   ? "bg-ink-900 text-paper-50 shadow-sm"
                   : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
               }`}
             >
               知识树 / 盲区矩阵
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={panelView === "graph"}
-              data-testid="knowledge-view-graph"
-              onClick={() => setPanelView("graph")}
-              className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                panelView === "graph"
-                  ? "bg-ink-900 text-paper-50 shadow-sm"
-                  : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
-              }`}
-            >
-              关系图谱
-            </button>
+            {isPhone ? (
+              <span
+                data-testid="knowledge-graph-phone-hidden"
+                className="inline-flex min-h-[36px] items-center rounded-lg px-3 py-1.5 text-meta font-medium text-ink-400"
+                title="关系图谱节点密集、需要拖拽缩放，手机端默认隐藏，请在平板或电脑上查看"
+              >
+                关系图谱（大屏可用）
+              </span>
+            ) : (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveView === "graph"}
+                data-testid="knowledge-view-graph"
+                onClick={() => setPanelView("graph")}
+                className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  effectiveView === "graph"
+                    ? "bg-ink-900 text-paper-50 shadow-sm"
+                    : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
+                }`}
+              >
+                关系图谱
+              </button>
+            )}
           </div>
           <div className="relative min-w-[180px] flex-1 sm:max-w-[260px]">
             <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
@@ -748,7 +765,7 @@ export function KnowledgeMapPanel({
             清除筛选
           </button>
         </div>
-      ) : panelView === "tree" ? (
+      ) : effectiveView === "tree" ? (
         <div data-testid="knowledge-tree-view" className="space-y-3">
           {KNOWLEDGE_MASTERY_SEQUENCE.map((mastery) => {
             const meta = KNOWLEDGE_MASTERY_META[mastery];

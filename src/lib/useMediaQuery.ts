@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { PHONE_LAYOUT_MAX_WIDTH } from "./layoutMode";
 
 /** 订阅 CSS 媒体查询，窗口尺寸 / 旋转 / 设备模拟变化时实时更新。 */
 export function useMediaQuery(query: string): boolean {
@@ -37,4 +38,9 @@ export function useIsLgViewport(): boolean {
 /** 是否为触屏粗指针（Android 平板 / 手机）：决定笔记 Master-Detail 是否启用，桌面细指针保持原卡片流。 */
 export function useIsCoarsePointer(): boolean {
   return useMediaQuery("(pointer: coarse)");
+}
+
+/** v2.3.0 手机版：视口宽度 < 640px 时启用底部单手 Tab 栏与口袋精简模式。 */
+export function useIsPhoneLayout(): boolean {
+  return useMediaQuery(`(max-width: ${PHONE_LAYOUT_MAX_WIDTH - 0.02}px)`);
 }

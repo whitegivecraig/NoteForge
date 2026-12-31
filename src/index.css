@@ -611,3 +611,9 @@ html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-paper-"] {
   outline: 1px solid rgb(var(--c-ink-900) / 0.07);
   outline-offset: -1px;
 }
+/* v2.3.0 手机版（< 640px）：底部单手 Tab 栏出现时，Toast 上移避免被底栏遮住。 */
+@media (max-width: 639.98px) {
+  .nf-toast-layer {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 4.75rem);
+  }
+}

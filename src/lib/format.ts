@@ -347,3 +347,19 @@ export function errorMessage(error: unknown): string {
 export function errorDetail(error: unknown): string {
   return errorMessage(error).replace(/^(参数无效：)+/, "");
 }
+
+/**
+ * v2.3.0：Android 局域网 / 云端 Hub 原生同步（syncNativeAll）的书籍附件进度文案。
+ * 关闭「同步 PDF / 图片附件」（仅同步文字）时明确告知跳过了多少本附件，
+ * 让手机用户知道没有被强行拉取全量教材占满存储。
+ */
+export function describeLanSyncDocs(
+  payload: { uploadedDocs?: number; downloadedDocs?: number; skippedDocs?: number },
+  syncAttachments: boolean,
+): string {
+  if (!syncAttachments) {
+    return `仅同步文字（本次跳过书籍/附件 ${payload.skippedDocs ?? 0} 本，可在设置→同步打开「同步 PDF / 图片附件」）`;
+  }
+  return `书籍/附件 上传 ${payload.uploadedDocs ?? 0} / 下载 ${payload.downloadedDocs ?? 0}`;
+}
+

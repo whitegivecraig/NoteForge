@@ -127,8 +127,13 @@ export const MOCK_BACKEND = `
     ],
   };
   window.__qaState = state;
+  // v2.3.0 手机版：允许用例在 localStorage 里预置 noteforge:qa-platform=android，
+  // 让设置面板渲染 Android 专属的局域网客户端 / 「仅文字同步」开关。
+  const qaPlatform = (() => {
+    try { return window.localStorage.getItem("noteforge:qa-platform") || ""; } catch { return ""; }
+  })();
   const info = {
-    appVersion: "0.3.0", platform: "windows", arch: "x86_64", dbPath: "/tmp/noteforge.db",
+    appVersion: "0.3.0", platform: qaPlatform || "windows", arch: "x86_64", dbPath: "/tmp/noteforge.db",
     sqliteVersion: "3.53.1", journalMode: "wal", walEnabled: true, foreignKeys: true,
     schemaVersion: 5, migrationCount: 5, tableCount: 21, fts5Enabled: true,
     courseCount: 1, noteCount: 2, dbSizeBytes: 131072,
@@ -271,6 +276,12 @@ export const MOCK_BACKEND = `
       case "get_lan_sync_info": return { running: state.lanRunning, port: 8765, urls: state.lanRunning ? ["http://192.168.1.20:8765"] : [], error: null, requirePairing: state.lanRunning, pairingCode: state.lanRunning ? "482913" : null };
       case "start_lan_sync": state.lanRunning = true; return { running: true, port: 8765, urls: ["http://192.168.1.20:8765"], error: null, requirePairing: true, pairingCode: "482913" };
       case "stop_lan_sync": state.lanRunning = false; return { running: false, port: 8765, urls: [], error: null, requirePairing: false, pairingCode: null };
+      case "get_lan_client_config": return { url: state.lanClientUrl || "", hasPassword: Boolean(state.lanClientHasPass) };
+      case "save_lan_client_config": {
+        if (typeof args?.url === "string") state.lanClientUrl = args.url;
+        if (typeof args?.password === "string" && args.password) state.lanClientHasPass = true;
+        return { url: state.lanClientUrl || "", hasPassword: Boolean(state.lanClientHasPass) };
+      }
       case "list_backups": return state.backups.slice();
       case "verify_backup": {
         const b = state.backups.find((x) => x.fileName === args?.fileName);

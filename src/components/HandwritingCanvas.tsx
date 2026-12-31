@@ -157,6 +157,8 @@ export interface HandwritingCanvasProps {
   railMode?: boolean;
   /** Optional flex-row host element in the parent reader so the rail sits cleanly below the top bar without overlapping content. */
   railContainer?: HTMLElement | null;
+  /** v2.3.0 手机版：手写工具栏默认收起时为 true —— 仍渲染画布，但不渲染左侧笔栏（由阅读器的「笔栏」按钮展开）。 */
+  railHidden?: boolean;
   /**
    * Unified reader rail (parity with the Android native ink page's left rail):
    * adds a top 「划词」 entry and, while 划词 mode is active, lets tapping any
@@ -195,6 +197,7 @@ export function HandwritingCanvas({
   onUndoLast,
   railMode = false,
   railContainer = null,
+  railHidden = false,
   selectMode,
   hideChrome = false,
   externalTool,
@@ -903,7 +906,7 @@ export function HandwritingCanvas({
     const ensureInkMode = () => {
       if (inSelectMode) selectMode?.onEnterInk();
     };
-    const railEl = enabled ? (
+    const railEl = enabled && !railHidden ? (
       <aside
         aria-label="手写工具栏"
         className={

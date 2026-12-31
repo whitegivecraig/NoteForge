@@ -1222,6 +1222,24 @@ export function SyncSettingsPanel({
                   </button>
                 </div>
               </div>
+              <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-ink-900/[0.07] bg-paper-50/70 px-2.5 py-2 text-meta">
+                <input
+                  type="checkbox"
+                  data-testid="lan-sync-attachments"
+                  checked={davSyncAttachments}
+                  disabled={davAttachSaving}
+                  onChange={(e) => void handleToggleAttachments(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-ocean-600"
+                />
+                <span className="min-w-0 leading-relaxed text-ink-700">
+                  <span className="font-semibold">
+                    同步 PDF / 图片附件（{davSyncAttachments ? "文字 + 附件" : "仅文字同步"}）
+                  </span>
+                  <span className="block text-ink-400">
+                    关闭后局域网 / 云端 Hub 同步只传笔记、闪卡、手写与截图，不再把电脑端全量 PDF 拉到手机占满存储；与下方 WebDAV 开关是同一个设置。
+                  </span>
+                </span>
+              </label>
               <div className="mt-2 flex items-center justify-between gap-2">
                 <p className="text-meta text-ink-400">
                   配对码持久化，电脑重启后无需重输；与下方 WebDAV 云存储独立保存

@@ -60,6 +60,7 @@ import {
 } from "../lib/handwritingIndex";
 import { pushBackHandler } from "../lib/backStack";
 import { MISTAKE_REASONS, buildMistakeNoteDraft } from "../lib/mistake";
+import { useIsPhoneLayout } from "../lib/useMediaQuery";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -236,6 +237,10 @@ export function DocumentReader({
   // Shared pen tool state for continuous multi-page PDF handwriting.
   const [pdfToolMode, setPdfToolMode] = useState<DrawMode>("pen");
   const [inkRailHost, setInkRailHost] = useState<HTMLDivElement | null>(null);
+  // v2.3.0 手机版：手写工具栏默认收起（避免窄屏被左笔栏占掉宽度），点「笔栏」按钮再展开；平板 / 桌面保持常显。
+  const isPhoneLayout = useIsPhoneLayout();
+  const [inkRailOpen, setInkRailOpen] = useState<boolean>(() => !isPhoneLayout);
+  const inkRailVisible = !isPhoneLayout || inkRailOpen;
   const [pdfToolColor, setPdfToolColor] = useState<string>("#142238");
   const [pdfToolWidth, setPdfToolWidth] = useState<LineWidth>(4);
   // Real measured scroll-container width so PDFs never fall back to a stale 820px guess.
@@ -2898,6 +2903,25 @@ export function DocumentReader({
           <ReaderOverlays {...{ clipMode, clipTarget, setClipTarget, clipMistakeReason, setClipMistakeReason, clipSaving, harnessSending, sendClipRegionToHarness, pageNumber, captureClipAsMistake, captureClipRegion, setClipMode, error, findOpen, bookmarksOpen, runFind, findQuery, setFindQuery, findBusy, loading, findProgress, findResults, findIndex, stepFind, findDone, setFindOpen, setFindFocus, jumpToFindHit, bookmarkTab, setBookmarkTab, bookmarks, handwritingPages, toggleBookmarkHere, setBookmarksOpen, jumpToPage, removeBookmark }} />
         </div>
 
+        {/* v2.3.0 手机版：手写工具栏默认隐藏，仅露一个「笔栏 / 收起笔栏」开关，需要换笔 / 颜色 / 线宽时再展开 */}
+        {isPhoneLayout && inkEnabled && (
+          <button
+            type="button"
+            data-testid="reader-ink-rail-toggle"
+            aria-pressed={inkRailOpen}
+            onClick={() => setInkRailOpen((open) => !open)}
+            title="手写工具栏默认收起，点击展开或收起笔 / 荧光笔 / 橡皮 / 颜色 / 线宽"
+            className={`absolute bottom-3 left-2 z-40 inline-flex h-10 items-center gap-1 rounded-full border px-3 text-xs font-semibold shadow-lift backdrop-blur transition ${
+              inkRailOpen
+                ? "border-ink-900/20 bg-ink-900 text-paper-50"
+                : "border-ink-900/15 bg-paper-50/95 text-ink-700"
+            }`}
+          >
+            <PenLineIcon className="h-4 w-4" />
+            {inkRailOpen ? "收起笔栏" : "笔栏"}
+          </button>
+        )}
+
 
       {loading ? (
         <div className="flex min-h-[360px] items-center justify-center gap-2 text-xs text-ink-400">
@@ -2910,7 +2934,7 @@ export function DocumentReader({
           {/* 独立浮层承载划词操作栏与提示，避免增减 DOM 高度导致阅读器滚动区抖动。 */}
           <ReaderSelectionPanels {...{ selectedText, selectionNotice, savingSelection, handleSaveHighlight, handleSaveExcerpt, penOnly, askAiAboutSelection, vocabOpen, openVocabDraft, selectionMistakeSaving, selectionMistakeOpen, setSelectionMistakeOpen, setVocabOpen, closeQuickLookup, quickLookupMode, quickLookupLoading, runQuickLookup, quickLookupOpen, quickLookupResult, quickLookupError, quickTranslation, selectionMistakeReason, setSelectionMistakeReason, pageNumber, handleSaveSelectionMistake, vocabWord, closeVocabDraft, vocabDuplicate, setVocabWord, vocabPhonetic, setVocabPhonetic, vocabMeaning, setVocabMeaning, vocabRoots, setVocabRoots, vocabSentence, setVocabSentence, vocabPage, vocabAiBusy, vocabSaving, runVocabAiComplete, handleSaveVocab, vocabNotice }} />
           <div ref={setInkRailHost} className="contents" />
-          {pdfDocRef.current && inkEnabled && (
+          {pdfDocRef.current && inkEnabled && inkRailVisible && (
             <aside
               aria-label="PDF 手写工具栏"
               className="flex w-12 shrink-0 flex-col items-center overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-2.5"
@@ -3199,6 +3223,7 @@ export function DocumentReader({
                   onUndoLast={handleUndoLast}
                   railMode={!embedded}
                   railContainer={inkRailHost}
+                  railHidden={!inkRailVisible}
                   selectMode={
                     !penOnly && !isScratch
                       ? {

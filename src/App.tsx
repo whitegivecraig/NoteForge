@@ -98,7 +98,10 @@ import {
 } from "./lib/theme";
 import { readFontScale, saveFontScale, type FontScale } from "./lib/fontScale";
 import { isOnboardingDone, markOnboardingDone } from "./lib/onboarding";
-import { shouldOverlaySidebar } from "./lib/layoutMode";
+import { shouldOverlaySidebar, phoneTabActive, type PhoneTabId } from "./lib/layoutMode";
+import { useIsPhoneLayout } from "./lib/useMediaQuery";
+import { PhoneTabBar } from "./components/PhoneTabBar";
+import { PhoneCapturePanel } from "./components/PhoneCapturePanel";
 import {
   dismissReminderForDay,
   isReminderDismissedForDay,
@@ -178,6 +181,9 @@ export default function App() {
   const [sidebarOverlay, setSidebarOverlay] = useState<boolean>(() => sidebarShouldOverlay());
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !sidebarShouldOverlay());
   const [toolsOpen, setToolsOpen] = useState(false);
+  // v2.3.0 手机版：底部 Tab「拍题」打开的全屏拍题 / 剪藏面板（仅 < 640px 使用）。
+  const [phoneCaptureOpen, setPhoneCaptureOpen] = useState(false);
+  const isPhone = useIsPhoneLayout();
   const [flashcards, setFlashcards] = useState<Flashcard[]>([]);
   const [flashcardsLoading, setFlashcardsLoading] = useState(false);
   const [dueOnly, setDueOnly] = useState(true);
@@ -548,6 +554,13 @@ export default function App() {
       coarse.removeEventListener("change", sync);
     };
   }, []);
+
+  // v2.3.0 手机版（< 640px）：进入手机布局时强制关闭分屏（手机不做左右分屏）；
+  // 回到平板 / 桌面宽度时收起仅有手机入口的拍题面板。
+  useEffect(() => {
+    if (isPhone) setSplitMode(false);
+    else setPhoneCaptureOpen(false);
+  }, [isPhone]);
 
   // 旋转联动：竖屏转横屏（overlay true → false）自动展开常驻左课程栏（分屏态除外）；
   // 横屏转竖屏（false → true）自动收起抽屉，避免切回竖屏突然盖住内容。
@@ -1605,6 +1618,32 @@ export default function App() {
     handleStartTodayReview(true);
   }, [handleStartTodayReview]);
 
+  // v2.3.0 手机版底部单手 Tab（今日 / 复习 / 单词 / 拍题 / 我的）：
+  // 复用首页已有的入口，不新增页面——今日回首页、复习进全部课程到期队列、单词进单词本练习、
+  // 拍题打开拍题面板、我的一键打开设置（同步 / 备份 / 偏好都在里面）。
+  const handlePhoneTab = useCallback(
+    (tab: PhoneTabId) => {
+      if (tab === "today") {
+        handleExitToHome();
+        return;
+      }
+      if (tab === "review") {
+        handleStartHomeReview();
+        return;
+      }
+      if (tab === "vocab") {
+        void handleStartHomeVocab();
+        return;
+      }
+      if (tab === "capture") {
+        setPhoneCaptureOpen(true);
+        return;
+      }
+      setToolsOpen(true);
+    },
+    [handleExitToHome, handleStartHomeReview, handleStartHomeVocab],
+  );
+
   // 首页「今日行动流」去处理 DDL：进入课程工作区笔记页并定位截止事项清单。
   const handleOpenHomeDeadlines = useCallback(() => {
     setViewMode("course");
@@ -2630,6 +2669,7 @@ export default function App() {
         }}
         theme={resolvedTheme}
         onToggleTheme={handleToggleTheme}
+        phoneLayout={isPhone}
       />
 
       {bootError && info && (
@@ -2885,7 +2925,7 @@ export default function App() {
                 onHarnessChanged={handleHarnessChanged}
                 onSendToReading={handleSendClippedToReading}
               />
-            ) : splitMode ? (
+            ) : splitMode && !isPhone ? (
               <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
                 <div className="min-w-0">
                   <DocumentPanel
@@ -3251,7 +3291,30 @@ export default function App() {
       )}
 
       {/* 专注计时浮窗：切到课程 / 单词本 / 学习 Web 时番茄钟继续走，可暂停/继续或回首页 */}
-      <FocusTimerDock hidden={viewMode === "home"} onOpenHome={handleExitToHome} />
+      <FocusTimerDock hidden={viewMode === "home"} onOpenHome={handleExitToHome} phone={isPhone} />
+
+      {/* v2.3.0 手机版：底部单手 Tab 栏（今日 / 复习 / 单词 / 拍题 / 我的），仅 < 640px 出现 */}
+      {isPhone && (
+        <PhoneTabBar
+          active={phoneTabActive({
+            viewMode,
+            activeTab,
+            captureOpen: phoneCaptureOpen,
+            toolsOpen,
+          })}
+          onSelect={handlePhoneTab}
+        />
+      )}
+
+      {/* v2.3.0 手机版「拍题」：拍照 / 相册 → 离线 OCR → 建 Harness 任务 → 直投云端 MCP 队列 */}
+      {isPhone && phoneCaptureOpen && (
+        <PhoneCapturePanel
+          courses={courses}
+          onClose={() => setPhoneCaptureOpen(false)}
+          onHarnessChanged={handleHarnessChanged}
+          onToast={showToast}
+        />
+      )}
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>
