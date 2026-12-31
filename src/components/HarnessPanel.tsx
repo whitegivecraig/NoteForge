@@ -12,6 +12,22 @@ import {
 import { buildMcpHttpBlocks } from "../lib/harness";
 import { errorDetail } from "../lib/format";
 import { isVocabCard } from "../lib/vocab";
+import { useDeveloperMode } from "../lib/useDeveloperMode";
+import {
+  harnessCardsQueuedToast,
+  harnessConnectTabLabel,
+  harnessFlashcardsEmptyHint,
+  harnessFlashcardsLead,
+  harnessFlashcardsTabLabel,
+  harnessPanelSubtitle,
+  harnessPanelTitle,
+  harnessPickCardsHint,
+  harnessQueueEmptyConnectLabel,
+  harnessQueueEmptyHint,
+  harnessQueueTabLabel,
+  harnessWorkerAnyLabel,
+  taskStatusLabel,
+} from "../lib/uiLabels";
 import { CheckIcon, LoaderIcon, RefreshIcon, SparkleIcon, TrashIcon, XIcon } from "./Icons";
 
 export type HarnessSection = "queue" | "flashcards" | "connect";
@@ -41,27 +57,12 @@ interface HarnessPanelProps {
   onClose: () => void;
 }
 
-const STATUS_META: Record<HarnessTaskStatus, { label: string; pill: string }> = {
-  pending: {
-    label: "等待 Harness",
-    pill: "border-amber-500/30 bg-amber-400/[0.14] text-amber-700",
-  },
-  running: {
-    label: "Harness 处理中",
-    pill: "border-sky-600/25 bg-sky-500/10 text-sky-700",
-  },
-  done: {
-    label: "已完成",
-    pill: "border-emerald-600/25 bg-emerald-500/10 text-emerald-700",
-  },
-  failed: {
-    label: "失败",
-    pill: "border-vermilion-500/30 bg-vermilion-500/10 text-vermilion-600",
-  },
-  canceled: {
-    label: "已取消",
-    pill: "border-ink-900/15 bg-ink-900/[0.05] text-ink-500",
-  },
+const STATUS_PILL: Record<HarnessTaskStatus, string> = {
+  pending: "border-amber-500/30 bg-amber-400/[0.14] text-amber-700",
+  running: "border-sky-600/25 bg-sky-500/10 text-sky-700",
+  done: "border-emerald-600/25 bg-emerald-500/10 text-emerald-700",
+  failed: "border-vermilion-500/30 bg-vermilion-500/10 text-vermilion-600",
+  canceled: "border-ink-900/15 bg-ink-900/[0.05] text-ink-500",
 };
 
 const WORKER_PRESETS: Array<{ value: string; label: string }> = [
@@ -125,6 +126,7 @@ export function HarnessPanel({
   onClose,
 }: HarnessPanelProps) {
   const [section, setSection] = useState<HarnessSection>(initialSection);
+  const developer = useDeveloperMode();
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -320,7 +322,7 @@ export function HarnessPanel({
     if (sending) return;
     const ids = sortedCards.filter((card) => selectedIds.has(card.id)).map((card) => card.id);
     if (ids.length === 0) {
-      onToast("info", "先勾选要交给 Harness 整理的闪卡");
+      onToast("info", harnessPickCardsHint(developer));
       return;
     }
     setSending(true);
@@ -341,12 +343,7 @@ export function HarnessPanel({
       });
       setSelectedIds(new Set());
       setInstruction("");
-      onToast(
-        "success",
-        targetWorker
-          ? `已把 ${ids.length} 张闪卡指派给「${targetWorker}」`
-          : `已把 ${ids.length} 张闪卡放入待整理队列`,
-      );
+      onToast("success", harnessCardsQueuedToast(developer, ids.length, targetWorker));
       setSection("queue");
       await onRefresh();
       onChanged();
@@ -363,9 +360,7 @@ export function HarnessPanel({
         <div className="rounded-2xl border border-dashed border-ink-900/15 bg-paper-100/60 px-4 py-6 text-center">
           <p className="text-sm font-semibold text-ink-800">待整理队列是空的</p>
           <p className="mx-auto mt-1.5 max-w-md text-meta leading-relaxed text-ink-500">
-            在阅读器点「交给 Harness」把当前页（含手写批注的整页截图）放进队列；在 AI 助教点「交给
-            Harness 整理」发送题目；或到「发送闪卡」勾选闪卡列表。然后在 WorkBuddy / DeepSeek
-            Harness 里说一句「帮我整理待整理任务」，解答笔记与闪卡会自动写回知枢。
+            {harnessQueueEmptyHint(developer)}
           </p>
           <div className="mt-3 flex justify-center gap-2">
             <button
@@ -380,7 +375,7 @@ export function HarnessPanel({
               onClick={() => setSection("connect")}
               className="btn-ghost !px-3 !py-1.5 text-xs"
             >
-              查看接入方式
+              {harnessQueueEmptyConnectLabel(developer)}
             </button>
           </div>
         </div>
@@ -389,7 +384,7 @@ export function HarnessPanel({
     return (
       <ul className="space-y-2" data-testid="harness-task-list">
         {tasks.map((task) => {
-          const meta = STATUS_META[task.status] ?? STATUS_META.pending;
+          const pill = STATUS_PILL[task.status] ?? STATUS_PILL.pending;
           const open = task.status === "pending" || task.status === "running";
           const courseName = task.courseId ? courseNameById.get(task.courseId) : null;
           const noteTitle = task.result?.noteTitle ?? null;
@@ -407,12 +402,12 @@ export function HarnessPanel({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
                       data-testid="harness-task-status"
-                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-meta font-semibold ${meta.pill}`}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-meta font-semibold ${pill}`}
                     >
                       {task.status === "running" && (
                         <LoaderIcon className="h-3 w-3 animate-spin" />
                       )}
-                      {meta.label}
+                      {taskStatusLabel(task.status, developer)}
                     </span>
                     <span className="truncate text-sm font-semibold text-ink-900">
                       {task.title}
@@ -423,12 +418,12 @@ export function HarnessPanel({
                     {task.sourcePage != null && <span>第 {task.sourcePage} 页</span>}
                     {task.capturePath && <span>含页面截图</span>}
                     {task.flashcardCount > 0 && <span>{task.flashcardCount} 张闪卡</span>}
-                    {task.targetWorker && (
+                    {developer && task.targetWorker && (
                       <span className="rounded border border-violet-500/25 bg-violet-500/[0.08] px-1.5 py-0.5 font-medium text-violet-700">
                         指定：{task.targetWorker}
                       </span>
                     )}
-                    {task.claimedBy && (
+                    {developer && task.claimedBy && (
                       <span className="rounded border border-ink-900/10 bg-paper-100 px-1.5 py-0.5 font-medium text-ink-600">
                         处理：{task.claimedBy}
                       </span>
@@ -508,14 +503,14 @@ export function HarnessPanel({
     if (sortedCards.length === 0) {
       return (
         <div className="rounded-2xl border border-dashed border-ink-900/15 bg-paper-100/60 px-4 py-6 text-center text-meta text-ink-500">
-          还没有闪卡。先到「闪卡」标签新建几张，再回来发送给 Harness 补充背面或整理成体系。
+          {harnessFlashcardsEmptyHint(developer)}
         </div>
       );
     }
     return (
       <div className="space-y-3">
         <p className="text-meta leading-relaxed text-ink-500">
-          勾选需要 Harness 处理的闪卡（正面、背面与学习记录会一起提供给 Harness），可一键选用「近义词/相近词例句对比」或自定义要求。
+          {harnessFlashcardsLead(developer)}
         </p>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -619,36 +614,38 @@ export function HarnessPanel({
             );
           })}
         </ul>
-        <div className="grid gap-2 sm:grid-cols-2">
-          <label className="block">
-            <span className="text-meta font-bold text-ink-600">指定处理 Harness（可选）</span>
-            <select
-              data-testid="harness-target-worker"
-              value={targetWorkerPreset}
-              onChange={(event) => setTargetWorkerPreset(event.target.value)}
-              className="field mt-1 w-full text-xs"
-            >
-              {WORKER_PRESETS.map((preset) => (
-                <option key={preset.value || "any"} value={preset.value}>
-                  {preset.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          {targetWorkerPreset === "__custom__" && (
+        {developer && (
+          <div className="grid gap-2 sm:grid-cols-2">
             <label className="block">
-              <span className="text-meta font-bold text-ink-600">自定义 worker_id</span>
-              <input
-                type="text"
-                value={customWorker}
-                onChange={(event) => setCustomWorker(event.target.value)}
-                maxLength={80}
-                placeholder="例如：deepseek-r1 / qoder / trae"
+              <span className="text-meta font-bold text-ink-600">指定处理 Harness（可选）</span>
+              <select
+                data-testid="harness-target-worker"
+                value={targetWorkerPreset}
+                onChange={(event) => setTargetWorkerPreset(event.target.value)}
                 className="field mt-1 w-full text-xs"
-              />
+              >
+                {WORKER_PRESETS.map((preset) => (
+                  <option key={preset.value || "any"} value={preset.value}>
+                    {preset.value === "" ? harnessWorkerAnyLabel(developer) : preset.label}
+                  </option>
+                ))}
+              </select>
             </label>
-          )}
-        </div>
+            {targetWorkerPreset === "__custom__" && (
+              <label className="block">
+                <span className="text-meta font-bold text-ink-600">自定义 worker_id</span>
+                <input
+                  type="text"
+                  value={customWorker}
+                  onChange={(event) => setCustomWorker(event.target.value)}
+                  maxLength={80}
+                  placeholder="例如：deepseek-r1 / qoder / trae"
+                  className="field mt-1 w-full text-xs"
+                />
+              </label>
+            )}
+          </div>
+        )}
         <label className="block">
           <span className="text-meta font-bold text-ink-600">补充要求 / 题目（可选）</span>
           <div className="mt-1 flex flex-wrap gap-1.5">
@@ -1169,11 +1166,10 @@ export function HarnessPanel({
         <div className="flex items-start justify-between gap-3 border-b border-ink-900/10 px-4 py-3 sm:px-5">
           <div className="min-w-0">
             <h3 id="harness-panel-title" className="font-display text-base font-bold text-ink-900">
-              交给 Harness 整理
+              {harnessPanelTitle(developer)}
             </h3>
             <p className="mt-0.5 text-meta leading-relaxed text-ink-500">
-              把题目 / 页面截图 / 闪卡列表放进队列（平板与电脑自动同步），电脑上的 WorkBuddy、Gemini CLI
-              等 MCP 客户端领取后写回解答笔记与闪卡。
+              {harnessPanelSubtitle(developer)}
             </p>
           </div>
           <button
@@ -1191,9 +1187,9 @@ export function HarnessPanel({
           <div className="flex gap-1 rounded-xl bg-ink-900/[0.05] p-0.5" role="tablist">
             {(
               [
-                { id: "queue", label: `待整理队列${openCount > 0 ? ` (${openCount})` : ""}` },
-                { id: "flashcards", label: "发送闪卡" },
-                { id: "connect", label: "接入 Harness" },
+                { id: "queue", label: harnessQueueTabLabel(openCount) },
+                { id: "flashcards", label: harnessFlashcardsTabLabel(developer) },
+                { id: "connect", label: harnessConnectTabLabel(developer) },
               ] as Array<{ id: HarnessSection; label: string }>
             ).map((tab) => (
               <button

@@ -15,6 +15,16 @@ import {
   type ReviewFlashcardInput,
 } from "../lib/api";
 import { errorDetail } from "../lib/format";
+import { useDeveloperMode } from "../lib/useDeveloperMode";
+import {
+  readerClipNoteTitle,
+  readerDragHarnessPrompt,
+  readerQueuedNotice,
+  readerQueuedToast,
+  readerSendFailedPrefix,
+  readerSendLabel,
+  readerSendTitle,
+} from "../lib/uiLabels";
 import { hasVocabTag, serializeVocabEntry } from "../lib/vocab";
 import { vocabKeyFromFront } from "../lib/vocabImport";
 import {
@@ -195,6 +205,7 @@ export function DocumentReader({
     !penOnly && (initialTool === "select" || (androidEnv && textSelectable)),
   );
   // Region screenshot -> image_crop excerpt + insert into the side note.
+  const developer = useDeveloperMode();
   const [clipMode, setClipMode] = useState(false);
   const [clipTarget, setClipTarget] = useState<"note" | "harness" | "mistake">("note");
   const [clipMistakeReason, setClipMistakeReason] = useState<string>(MISTAKE_REASONS[0]);
@@ -2086,17 +2097,14 @@ export function DocumentReader({
         capturePath: saved.imagePath,
         flashcardIds: [],
       });
-      setSelectionNotice(`已把第 ${pageNum} 页（含手写批注的整页截图）交给 Harness，待整理队列 +1（不写入摘录）`);
+      setSelectionNotice(readerQueuedNotice(developer, pageNum, "page"));
       onDataChanged?.();
       onHarnessChanged?.();
-      onToast?.(
-        "success",
-        "已交给 Harness：页面截图进入待整理队列（不写入摘录），在 Harness 里说「帮我整理待整理任务」即可",
-      );
+      onToast?.("success", readerQueuedToast(developer, "page"));
     } catch (err) {
       const message = errorDetail(err);
-      setError(`交给 Harness 失败：${message}`);
-      onToast?.("error", `交给 Harness 失败：${message}`);
+      setError(`${readerSendFailedPrefix(developer)}：${message}`);
+      onToast?.("error", `${readerSendFailedPrefix(developer)}：${message}`);
     } finally {
       setHarnessSending(false);
     }
@@ -2134,17 +2142,14 @@ export function DocumentReader({
         capturePath: saved.imagePath,
         flashcardIds: [],
       });
-      setSelectionNotice(`已把第 ${pageNum} 页的区域截图交给 Harness，待整理队列 +1（不写入摘录）`);
+      setSelectionNotice(readerQueuedNotice(developer, pageNum, "clip"));
       onDataChanged?.();
       onHarnessChanged?.();
-      onToast?.(
-        "success",
-        "已交给 Harness：区域截图进入待整理队列（不写入摘录），在 Harness 里说「帮我整理待整理任务」即可",
-      );
+      onToast?.("success", readerQueuedToast(developer, "clip"));
     } catch (err) {
       const message = errorDetail(err);
-      setError(`交给 Harness 失败：${message}`);
-      onToast?.("error", `交给 Harness 失败：${message}`);
+      setError(`${readerSendFailedPrefix(developer)}：${message}`);
+      onToast?.("error", `${readerSendFailedPrefix(developer)}：${message}`);
     } finally {
       setHarnessSending(false);
     }
@@ -2808,7 +2813,7 @@ export function DocumentReader({
                 if (clipMode) setClipMode(false);
                 else enterClipMode();
               }}
-              title="截图记笔记：点此拖拽框选（存为图片摘录 + 插入笔记），或长按页面 / Ctrl+Shift+S 进入；只存档为摘录，不会发给 Harness"
+              title={readerClipNoteTitle(developer)}
               aria-label={clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}
               className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition disabled:opacity-50 ${
                 embedded ? "w-10 px-0" : "w-10 px-0 lg:w-auto lg:px-3"
@@ -2832,8 +2837,8 @@ export function DocumentReader({
             data-testid="reader-send-harness"
             disabled={harnessSending}
             onClick={() => void sendPageToHarness(pageNumber)}
-            title="交给 Harness 整理：把当前页（含手写批注的整页截图与文字）放进待整理队列，由电脑上的 WorkBuddy / DeepSeek Harness 解题并写回笔记与闪卡；仅作为 Harness 任务截图，不写入你的摘录"
-            aria-label={harnessSending ? "发送中…" : "交给 Harness"}
+            title={readerSendTitle(developer)}
+            aria-label={harnessSending ? "发送中…" : readerSendLabel(developer)}
             className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-emerald-600/30 bg-emerald-500/10 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50 ${
               embedded ? "w-10 px-0" : "w-10 px-0 lg:w-auto lg:px-3"
             }`}
@@ -2843,7 +2848,7 @@ export function DocumentReader({
             ) : (
               <SparkleIcon className="h-4 w-4" />
             )}
-            <span className={embedded ? "hidden" : "hidden lg:inline"}>{harnessSending ? "发送中…" : "交给 Harness"}</span>
+            <span className={embedded ? "hidden" : "hidden lg:inline"}>{harnessSending ? "发送中…" : readerSendLabel(developer)}</span>
           </button>
 
           {!embedded && (
@@ -3103,7 +3108,7 @@ export function DocumentReader({
                         clipMode={clipMode}
                         clipHint={
                           clipTarget === "harness"
-                            ? "拖拽框选要发给 Harness 的区域"
+                            ? readerDragHarnessPrompt(developer, "page")
                             : clipTarget === "mistake"
                               ? "拖拽框选要收入错题本的区域"
                               : "拖拽框选要记入笔记的区域"
@@ -3244,8 +3249,8 @@ export function DocumentReader({
                 hint={
                   clipTarget === "harness"
                     ? isScratch
-                      ? "拖拽框选要发给 Harness 的手写区域"
-                      : "拖拽框选要发给 Harness 的图片区域"
+                      ? readerDragHarnessPrompt(developer, "ink")
+                      : readerDragHarnessPrompt(developer, "image")
                     : clipTarget === "mistake"
                       ? isScratch
                         ? "拖拽框选要收入错题本的手写区域"

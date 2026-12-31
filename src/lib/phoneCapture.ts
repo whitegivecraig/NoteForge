@@ -114,17 +114,34 @@ export function buildQuestionMarkdown(text: string): string {
   return trimmed || "（图片拍题：离线 OCR 未识别到文字，请看任务截图里的题目。）";
 }
 
-/** 投递回执文案：直投云端 MCP 队列成功 vs 已入待整理队列但暂未投递。 */
-export function describeQuestionDelivery(result: { ok: boolean; message?: string }): { ok: boolean; text: string } {
+/**
+ * 投递回执文案：
+ * - developer = false（默认学习模式）：白话提示「已发给电脑 / 暂存在本机」，不暴露 MCP / Hub / 同步通道等术语；
+ * - developer = true（Developer 模式）：保留原有的直投云端 MCP 队列回执原文。
+ */
+export function describeQuestionDelivery(
+  result: { ok: boolean; message?: string },
+  developer = false,
+): { ok: boolean; text: string } {
+  if (developer) {
+    if (result.ok) {
+      return { ok: true, text: `已直投云端 MCP 队列：${result.message || "同步完成"}` };
+    }
+    const reason = (result.message || "").trim();
+    if (reason.includes("未配置同步通道")) {
+      return { ok: false, text: "已加入待整理队列；还没有配置云端 / 局域网同步 Hub，配置后会自动投递" };
+    }
+    return {
+      ok: false,
+      text: `已加入待整理队列，但暂未投递成功${reason ? `（${reason}）` : ""}；稍后自动同步会重试`,
+    };
+  }
   if (result.ok) {
-    return { ok: true, text: `已直投云端 MCP 队列：${result.message || "同步完成"}` };
+    return { ok: true, text: "已发给电脑，整理好后会把笔记和闪卡写回知枢" };
   }
   const reason = (result.message || "").trim();
   if (reason.includes("未配置同步通道")) {
-    return { ok: false, text: "已加入待整理队列；还没有配置云端 / 局域网同步 Hub，配置后会自动投递" };
+    return { ok: false, text: "电脑暂未连接，题目已暂存在本机，连上电脑后会自动整理" };
   }
-  return {
-    ok: false,
-    text: `已加入待整理队列，但暂未投递成功${reason ? `（${reason}）` : ""}；稍后自动同步会重试`,
-  };
+  return { ok: false, text: "电脑暂时连不上，题目已暂存在本机，稍后会自动重试" };
 }

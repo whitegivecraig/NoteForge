@@ -61,20 +61,29 @@ export function countOpenHarnessTasks(tasks: Array<{ status: string }>): number 
   return tasks.filter((task) => task.status === "pending" || task.status === "running").length;
 }
 
-/** Toast sentence shown when a task finishes. */
-export function describeHarnessCompletion(task: {
-  title: string;
-  result?: { noteTitle?: string | null; cardsCreated?: number } | null;
-}): string {
+/** Toast sentence shown when a task finishes (developer=false 输出默认学习模式白话文案). */
+export function describeHarnessCompletion(
+  task: {
+    title: string;
+    result?: { noteTitle?: string | null; cardsCreated?: number } | null;
+  },
+  developer = false,
+): string {
   const parts: string[] = [];
   const noteTitle = task.result?.noteTitle?.trim();
   if (noteTitle) parts.push(`笔记「${noteTitle}」`);
   const cards = task.result?.cardsCreated ?? 0;
   if (cards > 0) parts.push(`${cards} 张闪卡`);
-  if (parts.length > 0) {
-    return `Harness 已完成「${task.title}」：${parts.join("、")}已写回`;
+  if (developer) {
+    if (parts.length > 0) {
+      return `Harness 已完成「${task.title}」：${parts.join("、")}已写回`;
+    }
+    return `Harness 已完成「${task.title}」`;
   }
-  return `Harness 已完成「${task.title}」`;
+  if (parts.length > 0) {
+    return `已整理好「${task.title}」：${parts.join("、")}已写回`;
+  }
+  return `已整理好「${task.title}」`;
 }
 
 export interface McpHttpEndpointInfo {

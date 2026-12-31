@@ -66,15 +66,25 @@ export function runV23() {
     assert.equal(buildQuestionMarkdown("   "), "（图片拍题：离线 OCR 未识别到文字，请看任务截图里的题目。）");
     assert.equal(buildQuestionMarkdown("x".repeat(5000)).length, 4000);
   });
-  check("v2.3.0 B3 投递回执：成功=已直投云端 MCP 队列；未配置通道 / 失败=已入待整理队列", () => {
+  check("v2.3.0 B3 投递回执：默认学习模式白话（已发给电脑 / 暂存在本机）；Developer 模式保留直投 MCP 原文", () => {
     const ok = describeQuestionDelivery({ ok: true, message: "局域网同步完成：仅同步文字（本次跳过书籍/附件 3 本）" });
     assert.equal(ok.ok, true);
-    assert.match(ok.text, /^已直投云端 MCP 队列：局域网同步完成/);
+    assert.equal(ok.text, "已发给电脑，整理好后会把笔记和闪卡写回知枢");
     const noChannel = describeQuestionDelivery({ ok: false, message: "未配置同步通道" });
     assert.equal(noChannel.ok, false);
-    assert.match(noChannel.text, /已加入待整理队列；还没有配置云端 \/ 局域网同步 Hub，配置后会自动投递/);
+    assert.equal(noChannel.text, "电脑暂未连接，题目已暂存在本机，连上电脑后会自动整理");
     const failed = describeQuestionDelivery({ ok: false, message: "网络超时" });
     assert.equal(failed.ok, false);
-    assert.match(failed.text, /已加入待整理队列，但暂未投递成功（网络超时）；稍后自动同步会重试/);
+    assert.equal(failed.text, "电脑暂时连不上，题目已暂存在本机，稍后会自动重试");
+
+    const devOk = describeQuestionDelivery({ ok: true, message: "局域网同步完成" }, true);
+    assert.equal(devOk.ok, true);
+    assert.equal(devOk.text, "已直投云端 MCP 队列：局域网同步完成");
+    const devNoChannel = describeQuestionDelivery({ ok: false, message: "未配置同步通道" }, true);
+    assert.equal(devNoChannel.ok, false);
+    assert.match(devNoChannel.text, /已加入待整理队列；还没有配置云端 \/ 局域网同步 Hub，配置后会自动投递/);
+    const devFailed = describeQuestionDelivery({ ok: false, message: "网络超时" }, true);
+    assert.equal(devFailed.ok, false);
+    assert.match(devFailed.text, /已加入待整理队列，但暂未投递成功（网络超时）；稍后自动同步会重试/);
   });
 }

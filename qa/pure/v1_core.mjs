@@ -543,13 +543,24 @@ check("H-03 countOpenHarnessTasks 只统计等待中 / 处理中", () => {
   assert.equal(countOpenHarnessTasks([]), 0);
 });
 
-check("H-04 describeHarnessCompletion 汇总写回的笔记与闪卡", () => {
+check("H-04 describeHarnessCompletion 汇总写回的笔记与闪卡（默认学习模式白话；Developer 模式保留原文案）", () => {
   assert.equal(
     describeHarnessCompletion({ title: "第 9 页", result: { noteTitle: "矩阵的秩：解答", cardsCreated: 2 } }),
+    "已整理好「第 9 页」：笔记「矩阵的秩：解答」、2 张闪卡已写回",
+  );
+  assert.equal(describeHarnessCompletion({ title: "第 9 页", result: { cardsCreated: 1 } }), "已整理好「第 9 页」：1 张闪卡已写回");
+  assert.equal(describeHarnessCompletion({ title: "第 9 页", result: null }), "已整理好「第 9 页」");
+  assert.equal(
+    describeHarnessCompletion(
+      { title: "第 9 页", result: { noteTitle: "矩阵的秩：解答", cardsCreated: 2 } },
+      true,
+    ),
     "Harness 已完成「第 9 页」：笔记「矩阵的秩：解答」、2 张闪卡已写回",
   );
-  assert.equal(describeHarnessCompletion({ title: "第 9 页", result: { cardsCreated: 1 } }), "Harness 已完成「第 9 页」：1 张闪卡已写回");
-  assert.equal(describeHarnessCompletion({ title: "第 9 页", result: null }), "Harness 已完成「第 9 页」");
+  assert.equal(
+    describeHarnessCompletion({ title: "第 9 页", result: null }, true),
+    "Harness 已完成「第 9 页」",
+  );
 });
 
 check("H-05 buildMcpHttpBlocks 生成带 Bearer 鉴权的 WorkBuddy / Gemini CLI / Claude Code 配置", () => {

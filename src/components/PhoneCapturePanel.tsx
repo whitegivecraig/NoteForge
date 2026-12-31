@@ -4,6 +4,14 @@ import { errorDetail } from "../lib/format";
 import { isVocabCourse } from "../lib/vocab";
 import { pushBackHandler } from "../lib/backStack";
 import { runHarnessRelaySyncNow } from "../lib/webdavSync";
+import { useDeveloperMode } from "../lib/useDeveloperMode";
+import {
+  captureFootnote,
+  captureSubmitLabel,
+  captureSubmittingLabel,
+  captureSubtitle,
+  captureTitle,
+} from "../lib/uiLabels";
 import {
   buildQuestionMarkdown,
   buildQuestionTaskTitle,
@@ -30,6 +38,7 @@ export interface PhoneCapturePanelProps {
  */
 export function PhoneCapturePanel({ courses, onClose, onHarnessChanged, onToast }: PhoneCapturePanelProps) {
   const nativeReady = useMemo(() => canCaptureQuestionImage(), []);
+  const developer = useDeveloperMode();
   const pickableCourses = useMemo(() => courses.filter((course) => !isVocabCourse(course)), [courses]);
   const [courseId, setCourseId] = useState<string>(() => pickableCourses[0]?.id ?? "");
   const [image, setImage] = useState<CapturedQuestionImage | null>(null);
@@ -102,9 +111,9 @@ export function PhoneCapturePanel({ courses, onClose, onHarnessChanged, onToast 
       onHarnessChanged();
       let delivery: { ok: boolean; text: string };
       try {
-        delivery = describeQuestionDelivery(await runHarnessRelaySyncNow());
+        delivery = describeQuestionDelivery(await runHarnessRelaySyncNow(), developer);
       } catch (err) {
-        delivery = describeQuestionDelivery({ ok: false, message: errorDetail(err) });
+        delivery = describeQuestionDelivery({ ok: false, message: errorDetail(err) }, developer);
       }
       onToast(delivery.ok ? "success" : "info", delivery.text);
       onClose();
@@ -125,8 +134,8 @@ export function PhoneCapturePanel({ courses, onClose, onHarnessChanged, onToast 
     >
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-ink-900/10 px-4 py-2.5">
         <div className="min-w-0">
-          <h2 className="text-base font-bold text-ink-900">拍题 · 直投 MCP 队列</h2>
-          <p className="text-meta text-ink-400">拍照或选图 → 离线 OCR → 立刻推给云端 / 局域网 Hub</p>
+          <h2 className="text-base font-bold text-ink-900">{captureTitle(developer)}</h2>
+          <p className="text-meta text-ink-400">{captureSubtitle(developer)}</p>
         </div>
         <button
           type="button"
@@ -226,10 +235,7 @@ export function PhoneCapturePanel({ courses, onClose, onHarnessChanged, onToast 
           </p>
         )}
 
-        <p className="text-meta leading-relaxed text-ink-400">
-          提交后会生成一条 Harness 待整理任务：已配局域网电脑时优先局域网快传，否则走 WebDAV 云端 Hub；
-          电脑端的 MCP 直接处理这条队列。
-        </p>
+        <p className="text-meta leading-relaxed text-ink-400">{captureFootnote(developer)}</p>
       </div>
 
       <footer className="shrink-0 border-t border-ink-900/10 bg-paper-50/95 px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-3 backdrop-blur">
@@ -243,10 +249,10 @@ export function PhoneCapturePanel({ courses, onClose, onHarnessChanged, onToast 
           {submitting ? (
             <>
               <LoaderIcon className="h-5 w-5 animate-spin" />
-              正在直投云端 MCP 队列…
+              {captureSubmittingLabel(developer)}
             </>
           ) : (
-            "直投云端 MCP 队列"
+            captureSubmitLabel(developer)
           )}
         </button>
       </footer>

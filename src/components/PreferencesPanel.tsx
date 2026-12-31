@@ -11,6 +11,9 @@ interface PreferencesPanelProps {
   onFontScaleChange: (scale: FontScale) => void;
   reminder: ReminderSettings;
   onReminderChange: (settings: ReminderSettings) => void;
+  /** v2.5.0 开发者视图（Developer 模式）本机开关。 */
+  developerMode: boolean;
+  onDeveloperModeChange: (enabled: boolean) => void;
   /** Reopens the first-run onboarding cards (v1.1.1). */
   onReplayOnboarding: () => void;
 }
@@ -37,6 +40,8 @@ export function PreferencesPanel({
   onFontScaleChange,
   reminder,
   onReminderChange,
+  developerMode,
+  onDeveloperModeChange,
   onReplayOnboarding,
 }: PreferencesPanelProps) {
   return (
@@ -186,6 +191,37 @@ export function PreferencesPanel({
               ? `每天 ${reminder.time} 起，若今日计划未完成则提醒`
               : "开启后按设定时间提醒"}
           </span>
+        </div>
+      </section>
+
+      <section
+        className="card p-4 sm:p-5"
+        aria-labelledby="settings-developer-heading"
+        data-testid="developer-mode-panel"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2
+              id="settings-developer-heading"
+              className="font-display text-lg font-bold leading-tight text-ink-900"
+            >
+              开发者视图（Developer 模式）
+            </h2>
+            <p className="mt-0.5 text-xs leading-relaxed text-ink-400">
+              开启后显示 MCP、Harness 队列、worker_id 等技术细节，适合自己配置外部工具时使用；
+              默认关闭时界面只保留普通学习文案。仅保存在本机，不同步、不上传。
+            </p>
+          </div>
+          <label className="flex shrink-0 cursor-pointer items-center gap-2 text-label font-semibold text-ink-700">
+            <input
+              type="checkbox"
+              data-testid="developer-mode-toggle"
+              checked={developerMode}
+              onChange={(event) => onDeveloperModeChange(event.target.checked)}
+              className="h-4 w-4 accent-ink-900"
+            />
+            {developerMode ? "已开启" : "未开启"}
+          </label>
         </div>
       </section>
 

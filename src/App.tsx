@@ -97,6 +97,9 @@ import {
   type ThemeMode,
 } from "./lib/theme";
 import { readFontScale, saveFontScale, type FontScale } from "./lib/fontScale";
+import { readDeveloperMode, saveDeveloperMode } from "./lib/developerMode";
+import { useDeveloperMode } from "./lib/useDeveloperMode";
+import { harnessQuestionQueuedToast, readerSendFailedPrefix } from "./lib/uiLabels";
 import { isOnboardingDone, markOnboardingDone } from "./lib/onboarding";
 import { shouldOverlaySidebar, phoneTabActive, type PhoneTabId } from "./lib/layoutMode";
 import { useIsPhoneLayout } from "./lib/useMediaQuery";
@@ -229,6 +232,8 @@ export default function App() {
   const [reminder, setReminder] = useState<ReminderSettings>(() => readReminderSettings());
   // v1.1.1 global font scale (local-only) — initial attribute already set by main.tsx.
   const [fontScale, setFontScale] = useState<FontScale>(() => readFontScale());
+  // v2.5.0 渐进式披露：默认学习模式 / Developer 模式（本机开关，不参与同步）。
+  const developerMode = useDeveloperMode();
   // v1.1.1 first-run onboarding — shown once, reopenable from 设置 → 偏好.
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !isOnboardingDone());
   const [pendingLinkedSync, setPendingLinkedSync] = useState<{
@@ -995,7 +1000,7 @@ export default function App() {
           });
       }
       for (const task of finished) {
-        showToast("success", describeHarnessCompletion(task));
+        showToast("success", describeHarnessCompletion(task, readDeveloperMode()));
       }
     },
     [bumpAll, showToast],
@@ -1114,10 +1119,7 @@ export default function App() {
           flashcardIds: [],
           targetWorker: payload.targetWorker ?? null,
         });
-        showToast(
-          "success",
-          `已放入待整理队列${payload.targetWorker ? `（目标：${payload.targetWorker}）` : ""}，在 Harness 里说「帮我整理待整理任务」即可`,
-        );
+        showToast("success", harnessQuestionQueuedToast(readDeveloperMode(), payload.targetWorker));
         handleHarnessChanged();
         return true;
       } catch (error) {
@@ -1393,6 +1395,11 @@ export default function App() {
 
   const handleFontScaleChange = useCallback((scale: FontScale) => {
     setFontScale(saveFontScale(scale));
+  }, []);
+
+  const handleDeveloperModeChange = useCallback((enabled: boolean) => {
+    saveDeveloperMode(enabled);
+    // useDeveloperMode() 订阅了保存时派发的变更事件，这里无需额外 setState。
   }, []);
 
   const handleCloseOnboarding = useCallback(() => {
@@ -1882,7 +1889,7 @@ export default function App() {
         handleHarnessChanged();
         return true;
       } catch (error) {
-        showToast("error", `交给 Harness 失败：${errorMessage(error)}`);
+        showToast("error", `${readerSendFailedPrefix(readDeveloperMode())}：${errorMessage(error)}`);
         return false;
       }
     },
@@ -3226,6 +3233,8 @@ export default function App() {
           onFontScaleChange={handleFontScaleChange}
           reminder={reminder}
           onReminderChange={handleReminderChange}
+          developerMode={developerMode}
+          onDeveloperModeChange={handleDeveloperModeChange}
           onReplayOnboarding={handleReplayOnboarding}
         />
       )}

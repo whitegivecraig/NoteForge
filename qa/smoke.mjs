@@ -15,6 +15,7 @@ import {
 import { MOCK_BACKEND } from "./smoke/mockBackend.mjs";
 import { runV12ToV20Smoke } from "./smoke/v12_v20.mjs";
 import { runV23PhoneSmoke } from "./smoke/v23_phone.mjs";
+import { runV25ModesSmoke } from "./smoke/v25_modes.mjs";
 
 const results = [];
 
@@ -2757,6 +2758,16 @@ async function run() {
       evaluate,
       waitFor,
       check,
+    });
+
+    await runV25ModesSmoke({
+      cdp,
+      url,
+      sleep,
+      evaluate,
+      waitFor,
+      check,
+      enterCourseAll,
     });
 
     // Final: no runtime errors accumulated during the whole flow.

@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import type { SystemInfo } from "../lib/api";
+import { useDeveloperMode } from "../lib/useDeveloperMode";
+import {
+  harnessEntryAria,
+  harnessEntryLabel,
+  harnessEntryMenuLabel,
+  harnessEntryTitle,
+} from "../lib/uiLabels";
 import {
   CalendarIcon,
   DatabaseIcon,
@@ -82,6 +89,7 @@ export function TopBar({
   const isHome = viewMode === "home";
   const isVocab = viewMode === "vocab";
   const isWeb = viewMode === "web";
+  const developer = useDeveloperMode();
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
 
@@ -294,12 +302,12 @@ export function TopBar({
                 type="button"
                 data-testid="harness-open-btn"
                 onClick={onOpenHarness}
-                title="交给 Harness 整理：待整理队列与 MCP 接入"
-                aria-label="交给 Harness 整理"
+                title={harnessEntryTitle(developer)}
+                aria-label={harnessEntryAria(developer)}
                 className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-ink-900/10 bg-paper-50 px-3 text-xs font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] lg:gap-1 lg:px-2 xl:gap-1.5 xl:px-3"
               >
                 <SparkleIcon className="h-4 w-4 shrink-0 text-ocean-600" />
-                <span className="hidden xl:inline">Harness</span>
+                <span className="hidden xl:inline">{harnessEntryLabel(developer)}</span>
                 {harnessOpenCount > 0 && (
                   <span
                     data-testid="harness-badge"
@@ -424,7 +432,7 @@ export function TopBar({
                     type="button"
                     role="menuitem"
                     data-testid="harness-open-btn"
-                    aria-label="交给 Harness 整理"
+                    aria-label={harnessEntryAria(developer)}
                     onClick={() => {
                       setMoreOpen(false);
                       onOpenHarness();
@@ -432,7 +440,7 @@ export function TopBar({
                     className={menuItemClass}
                   >
                     <SparkleIcon className="h-4 w-4 shrink-0 text-ocean-600" />
-                    <span>Harness 队列</span>
+                    <span>{harnessEntryMenuLabel(developer)}</span>
                     {harnessOpenCount > 0 && (
                       <span
                         data-testid="harness-badge"

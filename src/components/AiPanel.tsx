@@ -12,6 +12,19 @@ import {
 } from "../lib/api";
 import type { FeynmanSeed } from "../lib/knowledgeMap";
 import { FeynmanExaminerPanel } from "./FeynmanExaminerPanel";
+import { useDeveloperMode } from "../lib/useDeveloperMode";
+import {
+  aiHarnessHint,
+  aiHarnessPlaceholder,
+  aiModeToggleLabel,
+  aiQueueOptionLabel,
+  aiSendFailedMessage,
+  aiSendLabel,
+  aiSendSubmitLabel,
+  aiSendTitle,
+  aiStatusRoleLabel,
+  aiStatusText,
+} from "../lib/uiLabels";
 import {
   aiAnswerNoteTitle,
   distillAiFlashcardAnswer,
@@ -105,6 +118,7 @@ export function AiPanel({
   onToast,
 }: AiPanelProps) {
   const isMobilePlatform = platform === "android" || platform === "ios";
+  const developer = useDeveloperMode();
   const [aiMode, setAiMode] = useState<AiPanelMode>(() => (feynmanSeed ? "feynman" : "chat"));
   const handledFeynmanSeedRef = useRef(feynmanSeed?.nonce ?? 0);
   const [providers, setProviders] = useState<AiProvider[]>([]);
@@ -712,7 +726,7 @@ export function AiPanel({
             })
           : false;
         if (!ok) {
-          setErrorMsg("提交 Harness 队列失败，请检查本地服务或目标 Worker 设置");
+          setErrorMsg(aiSendFailedMessage(developer));
           return;
         }
         let convId = activeConvId;
@@ -729,7 +743,7 @@ export function AiPanel({
         const workerLabel =
           HARNESS_WORKERS.find((w) => w.value === harnessTargetWorker)?.label ||
           harnessTargetWorker;
-        const statusText = `已放入 Harness 待整理队列（目标：${workerLabel}），电脑端 Harness 处理完并同步后将生成笔记与闪卡`;
+        const statusText = aiStatusText(developer, workerLabel);
         const statusMsg = await api.appendAiMessage(convId, "assistant", statusText);
         setMessages((prev) =>
           prev.some((m) => m.id === userMsg.id) ? prev : [...prev, userMsg, statusMsg],
@@ -844,7 +858,7 @@ export function AiPanel({
               className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/25 bg-emerald-500/[0.07] px-2.5 py-1.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/[0.14]"
             >
               <ArrowUpRightIcon className="h-3.5 w-3.5" />
-              {harnessMode ? "切回模型问答" : "切到 Harness 引擎"}
+              {harnessMode ? "切回模型问答" : aiModeToggleLabel(developer)}
             </button>
           )}
           {hasProvider && (
@@ -1316,14 +1330,14 @@ export function AiPanel({
                     </option>
                   ))}
                   <option value={HARNESS_PROVIDER_ID}>
-                    外部 Harness 队列 · 交给 WorkBuddy 等处理
+                    {aiQueueOptionLabel(developer)}
                   </option>
                 </select>
               </>
             ) : (
               <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/25 bg-emerald-500/[0.08] px-2.5 py-1 font-semibold text-emerald-800">
                 <ArrowUpRightIcon className="h-3.5 w-3.5" />
-                外部 Harness 队列 · 交给 WorkBuddy 等处理
+                {aiQueueOptionLabel(developer)}
               </span>
             )}
             {harnessMode && (
@@ -1515,7 +1529,9 @@ export function AiPanel({
                 ? [...messages.slice(0, idx)].reverse().find((x) => x.role === "user")
                 : undefined;
             const prevUserQuestion = prevUser?.contentMd.trim() ?? "";
-            const isHarnessStatus = m.contentMd.startsWith("已放入 Harness 待整理队列");
+            const isHarnessStatus =
+              m.contentMd.startsWith("已放入 Harness 待整理队列") ||
+              m.contentMd.startsWith("已加入待整理队列");
             return (
               <div
                 key={m.id}
@@ -1526,7 +1542,7 @@ export function AiPanel({
                 }`}
               >
                 <div className="mb-1 flex items-center justify-between gap-2 text-meta font-bold uppercase tracking-wider text-ink-400">
-                  <span>{m.role === "user" ? "你" : isHarnessStatus ? "Harness 队列" : "AI 助教"}</span>
+                  <span>{m.role === "user" ? "你" : isHarnessStatus ? aiStatusRoleLabel(developer) : "AI 助教"}</span>
                   {m.role === "assistant" && targetCourseId && !isHarnessStatus && (
                     <div className="flex items-center gap-2.5">
                       {onSaveAsFlashcard && (
@@ -1583,10 +1599,10 @@ export function AiPanel({
                               targetWorker: harnessTargetWorker || undefined,
                             })
                           }
-                          title="把这道题放进待整理队列，交给电脑上的 Harness（WorkBuddy / Claude Code / Gemini CLI 等）解题并写回笔记与闪卡"
+                          title={aiSendTitle(developer)}
                           className="font-semibold text-emerald-700 hover:underline"
                         >
-                          交给 Harness 整理
+                          {aiSendLabel(developer)}
                         </button>
                       )}
                     </div>
@@ -1686,7 +1702,7 @@ export function AiPanel({
           aria-label="向 AI 助教提问"
           placeholder={
             harnessMode
-              ? "输入题目或问题，交给 Harness 队列处理…"
+              ? aiHarnessPlaceholder(developer)
               : hasProvider
                 ? "例如：帮我总结二叉树层序遍历的要点，或出 3 道自测题…"
                 : "配置模型后即可在这里提问"
@@ -1702,7 +1718,7 @@ export function AiPanel({
           {harnessMode
             ? submittingHarness
               ? "提交中…"
-              : "交给 Harness"
+              : aiSendSubmitLabel(developer)
             : sending
               ? "思考中…"
               : "发送"}
@@ -1710,7 +1726,7 @@ export function AiPanel({
       </form>
       <p className="mt-1.5 text-meta leading-relaxed text-ink-400">
         {harnessMode
-          ? "Harness 模式：提问与自动检索到的相关笔记标题/摘要将放入本机待整理队列，由电脑端 Harness 处理并写回笔记与闪卡。"
+          ? aiHarnessHint(developer)
           : !hasProvider
             ? "配置后可选择本地 Ollama（0 费用、内容不出本机）或订阅网关（仅发送检索到的笔记片段）。"
             : isLocalModelEndpoint(

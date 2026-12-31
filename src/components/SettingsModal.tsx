@@ -26,7 +26,7 @@ const GROUPS: { id: SettingsGroupId; label: string; hint: string }[] = [
   { id: "sync", label: "同步", hint: "局域网直连 · WebDAV · 冲突处理" },
   { id: "backup", label: "备份与导出", hint: "完整备份 · Markdown · 开放格式" },
   { id: "data", label: "数据与回收站", hint: "删掉的笔记、闪卡、摘录和文档" },
-  { id: "preferences", label: "偏好", hint: "外观主题 · 字号 · 提醒 · 新手引导" },
+  { id: "preferences", label: "偏好", hint: "外观主题 · 字号 · 提醒 · 开发者视图" },
   { id: "diagnostics", label: "诊断", hint: "存储位置 · 读写自检 · 检查更新" },
 ];
 
@@ -64,6 +64,9 @@ interface SettingsModalProps {
   onFontScaleChange: (scale: FontScale) => void;
   reminder: ReminderSettings;
   onReminderChange: (settings: ReminderSettings) => void;
+  /** v2.5.0 开发者视图（Developer 模式）本机开关。 */
+  developerMode: boolean;
+  onDeveloperModeChange: (enabled: boolean) => void;
   onReplayOnboarding: () => void;
 }
 
@@ -101,6 +104,8 @@ export function SettingsModal({
   onFontScaleChange,
   reminder,
   onReminderChange,
+  developerMode,
+  onDeveloperModeChange,
   onReplayOnboarding,
 }: SettingsModalProps) {
   const [active, setActive] = useState<SettingsGroupId>("sync");
@@ -245,6 +250,8 @@ export function SettingsModal({
                 onFontScaleChange={onFontScaleChange}
                 reminder={reminder}
                 onReminderChange={onReminderChange}
+                developerMode={developerMode}
+                onDeveloperModeChange={onDeveloperModeChange}
                 onReplayOnboarding={onReplayOnboarding}
               />
             </div>

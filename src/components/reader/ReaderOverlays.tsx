@@ -3,6 +3,13 @@
 import { SpeakButton } from ".././SpeakButton";
 import { CameraIcon, LoaderIcon, SparkleIcon, XIcon } from ".././Icons";
 import { MISTAKE_REASONS } from "../../lib/mistake";
+import { useDeveloperMode } from "../../lib/useDeveloperMode";
+import {
+  readerClipPrompt,
+  readerClipTargetLabel,
+  readerClipTargetTitle,
+  readerClipWholePageLabel,
+} from "../../lib/uiLabels";
 export interface ReaderOverlaysDeps {
   clipMode: any;
   clipTarget: any;
@@ -81,13 +88,14 @@ export function ReaderOverlays(props: ReaderOverlaysDeps) {
     jumpToPage,
     removeBookmark,
   } = props;
+  const developer = useDeveloperMode();
   return (
     <>
           {clipMode && (
             <div className="pointer-events-auto flex max-h-[45vh] w-full max-w-4xl flex-wrap items-center justify-between gap-2 overflow-y-auto rounded-xl border border-amber-500/30 bg-paper-50/95 px-3 py-2 text-xs text-amber-900 shadow-lg backdrop-blur-md">
               <span className="min-w-0 flex-1">
                 {clipTarget === "harness"
-                  ? "框选发给 Harness：拖拽框选区域（只作为 Harness 任务截图，不写入摘录；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"
+                  ? readerClipPrompt(developer)
                   : clipTarget === "mistake"
                     ? "收入错题本：拖拽框选题目区域（自动创建错题笔记 + 1 张重刷闪卡，并附原文页码回跳；按 Esc 取消）"
                     : "截图记笔记：拖拽框选区域（存为图片摘录并插入笔记；长按页面或 Ctrl+Shift+S 也可进入；按 Esc 取消）"}
@@ -117,14 +125,14 @@ export function ReaderOverlays(props: ReaderOverlaysDeps) {
                     aria-pressed={clipTarget === "harness"}
                     data-testid="clip-target-harness"
                     onClick={() => setClipTarget("harness")}
-                    title="交给 Harness：只创建待整理任务截图，不写入摘录"
+                    title={readerClipTargetTitle(developer)}
                     className={`nf-compact-btn rounded-md px-2 py-1 text-meta font-semibold transition ${
                       clipTarget === "harness"
                         ? "bg-emerald-500/30 text-emerald-900"
                         : "text-amber-800/70 hover:text-amber-900"
                     }`}
                   >
-                    交给 Harness
+                    {readerClipTargetLabel(developer)}
                   </button>
                   <button
                     type="button"
@@ -179,7 +187,7 @@ export function ReaderOverlays(props: ReaderOverlaysDeps) {
                     <CameraIcon className="h-4 w-4" />
                   )}
                   {clipTarget === "harness"
-                    ? "整页交给 Harness"
+                    ? readerClipWholePageLabel(developer)
                     : clipTarget === "mistake"
                       ? "整页收入错题本"
                       : "整页截图"}

@@ -196,7 +196,7 @@ export async function runV23PhoneSmoke({ cdp, url, sleep, evaluate, waitFor, che
   await evaluate(`document.querySelector('[data-testid="phone-capture-submit"]')?.click()`);
   await waitFor(`!document.querySelector('[data-testid="phone-capture-panel"]')`, "phone capture panel closed after submit");
   await waitFor(
-    `(document.body.innerText || "").includes("已加入待整理队列；还没有配置云端 / 局域网同步 Hub")`,
+    `(document.body.innerText || "").includes("电脑暂未连接，题目已暂存在本机，连上电脑后会自动整理")`,
     "phone capture delivery toast shown",
   );
   const captureResult = await evaluate(`(() => {
@@ -208,7 +208,7 @@ export async function runV23PhoneSmoke({ cdp, url, sleep, evaluate, waitFor, che
       courseId: task.courseId || "",
       status: task.status || "",
       calledCreate: (window.__qaCalls || []).includes("create_harness_task"),
-      toastNoChannel: (document.body.innerText || "").includes("已加入待整理队列；还没有配置云端 / 局域网同步 Hub"),
+      toastNoChannel: (document.body.innerText || "").includes("电脑暂未连接，题目已暂存在本机，连上电脑后会自动整理"),
     };
   })()`);
   check(
