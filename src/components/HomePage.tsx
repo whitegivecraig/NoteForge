@@ -17,7 +17,7 @@ import {
   type TimetableConfig,
   type TimetableSlot,
 } from "../lib/timetable";
-import { computeVocabToday, isVocabCard, isVocabCourse, isVocabTag } from "../lib/vocab";
+import { computeVocabToday, isVocabCard, isVocabCourse, isVocabKilled, isVocabKilledTag, isVocabTag } from "../lib/vocab";
 import { loadWebBookmarks } from "../lib/webHub";
 import { STARTER_PROFILES, type StarterProfileId } from "../lib/starterProfiles";
 import {
@@ -368,10 +368,10 @@ export function HomePage({
     const tagCount = new Map<string, number>();
     const courseCount = new Map<string, number>();
     for (const card of flashcards) {
-      if (!isVocabCard(card)) continue;
+      if (!isVocabCard(card) || isVocabKilled(card)) continue;
       for (const raw of card.tags ?? []) {
         const tag = raw.trim();
-        if (!tag || isVocabTag(tag)) continue;
+        if (!tag || isVocabTag(tag) || isVocabKilledTag(tag)) continue;
         tagCount.set(tag, (tagCount.get(tag) ?? 0) + 1);
       }
       const courseName = courseById.get(card.courseId)?.name;
