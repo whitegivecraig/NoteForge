@@ -8,7 +8,9 @@
 - **PDF 误映射省略号归一化**：`src/lib/pdfText.ts` 的 `CHAR_REPLACEMENTS` 新增 `U+1001BA → …`（保留既有 `U+A3AC → ，`），`sanitizePdfText` 改为先替换已知映射、再丢弃未知 PUA/控制字符（否则 `U+1001BA` 会先被丢弃）；`buildPdfCleanText` 同样在丢弃判断前查映射并落图，摘录/错题/高亮/页内查找不再把省略号丢成方框或截断。
 - **测试**：`qa/pure/v1_core.mjs` 新增 2 条 v2.4.1 断言（PDF 清洗私有区逗号与省略号、错因规范化与无错因草稿不生成标签）；`qa/pure/env.mjs` 导出 `normalizeMistakeReason`。
 - **校验**：`npx tsc -p tsconfig.json --noEmit` 0 错；`npm run qa` pure **182/182**（原 180/180 + 新增 2 条）、smoke **207/207**；`cargo test --offline` **73** 单测 + **68** 集成（1 ignored）；`npm run check:licenses` 通过；`cargo check --offline` 同步刷新 `src-tauri/Cargo.lock` 版本为 2.4.1。
-- **范围说明**：仅修复体验走查中仍适用于当前 `main` 的两处问题（错因兜底、PDF 误映射省略号）；2.5 原生 PDF 划词专属问题（单指翻页、PdfBox 回退行尾丢字、文字层 LRU 驱逐等）不在本补丁范围；本轮未重新打三端安装包。
+- **范围说明**：仅修复体验走查中仍适用于当前 `main` 的两处问题（错因兜底、PDF 误映射省略号）；2.5 原生 PDF 划词专属问题（单指翻页、PdfBox 回退行尾丢字、文字层 LRU 驱逐等）不在本补丁范围。
+- **发布结果（2027-01-01）**：已推送 `main`（`ce301ab`）与注释 tag `v2.4.1`，CI 与 Release Windows / Linux / Android 三条流水线全绿；GitHub Release 已发布 <https://github.com/whitegivecraig/NoteForge/releases/tag/v2.4.1>，正文首行 `<!-- noteforge:policy=notice -->`（提醒更新），中文标题与正文由 `gh release edit --notes-file` 覆盖。
+- **产物**（均由 `v2.4.1` tag 的 GitHub Actions 从公开源码构建，SHA-256 见 Release 附件 `SHA256SUMS*.txt`）：Windows `NoteForge_2.4.1_x64-setup.exe`（6.8 MB，`b8bf19349bd8931651509d7df186e578e39d3cbd2a0810b8498a4e9cffda4105`）、`NoteForge_2.4.1_x64_en-US.msi`（8.5 MB，`87344bc846e9d6008dcbb62640570d11471ab6836246bbdd3728e1870c78f207`）、`noteforge-mcp.exe`（2.7 MB，`bb5828f0bd2a1cc9f0c35c70b03259918f86aa736ce3a44a4b0eeaa0e0ff75a0`）；Linux `NoteForge_2.4.1_amd64.deb`（8.7 MB，`7627f5a0458abb49d4694149730b15b141cae56c36982805c0543343cd70fa79`）、`NoteForge_2.4.1_amd64.AppImage`（83.3 MB，`bf4a01eb8c4318cae42ce6ddd2982f7b05eb58f75b36fb031498c7647ebe8d2a`）、`noteforge-mcp-2.4.1-linux-x86_64.tar.gz`（1.2 MB，`fd48359fb56c85dc2ec6a6ffdd5a14a1a134cb1d57279309c76af97df9afb30d`）；Android `NoteForge_2.4.1_android_app-universal-release.apk`（17.1 MB / 17,920,201 字节，`b46cf05fcddb719bb0815632909dd40ed970a522ef60b289ece86b3effcf09c5`）。
 
 ## v2.4.0（2027-01-01）— 体验收口：精读同步、同步加固、词书打磨与阅读器三项收口（次版本）
 
