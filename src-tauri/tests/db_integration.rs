@@ -34,6 +34,8 @@ const EXPECTED_TABLES: &[&str] = &[
     "deadlines",
     "reading_articles",
     "reading_translations",
+    "study_goals",
+    "sync_kv",
 ];
 
 fn course_input(name: &str) -> CreateCourseInput {
@@ -915,6 +917,11 @@ fn reading_library_articles_and_translations_sync_via_feed() {
             deleted_at: None,
         }],
         reading_translations: vec![],
+        study_goals: vec![],
+        kv_states: vec![],
+        ai_conversations: vec![],
+        ai_messages: vec![],
+        note_revisions: vec![],
         export_warnings: vec![],
     };
     device_b
@@ -922,6 +929,218 @@ fn reading_library_articles_and_translations_sync_via_feed() {
             sync::import_sync_bundle(conn, &stale_bundle)?;
             let lib = reading::list_library(conn)?;
             assert_eq!(lib.articles[0].title, "Deliberate Practice");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn study_goals_sync_via_feed_and_bundle_with_lww() {
+    use noteforge_lib::db::{study_goals, sync, sync_v2};
+    use noteforge_lib::models::SyncStudyGoalRow;
+
+    let device_a = Database::open_in_memory().expect("open device A");
+    let device_b = Database::open_in_memory().expect("open device B");
+
+    device_a
+        .with_conn(|conn| {
+            study_goals::upsert_goal(
+                conn,
+                &SyncStudyGoalRow {
+                    id: "vocab_daily_goal".into(),
+                    value: 45,
+                    updated_at: 1_700_000_000_000,
+                },
+            )?;
+            study_goals::upsert_goal(
+                conn,
+                &SyncStudyGoalRow {
+                    id: "flashcard_daily_goal".into(),
+                    value: 60,
+                    updated_at: 1_700_000_000_000,
+                },
+            )?;
+            let changes: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sync_changes WHERE entity_type = 'study_goal'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(changes, 2, "study goal writes must be logged as sync changes");
+            Ok(())
+        })
+        .unwrap();
+
+    let feed = device_a
+        .with_conn(|conn| sync_v2::export_sync_feed(conn))
+        .unwrap();
+    assert_eq!(feed.bundle.study_goals.len(), 2);
+    let report = device_b
+        .with_conn(|conn| sync_v2::import_sync_feed(conn, &feed, None))
+        .unwrap();
+    assert!(report.merge.changed_rows >= 2);
+    device_b
+        .with_conn(|conn| {
+            let goals = study_goals::list_goals(conn)?;
+            let vocab = goals.iter().find(|g| g.id == "vocab_daily_goal").unwrap();
+            let flash = goals.iter().find(|g| g.id == "flashcard_daily_goal").unwrap();
+            assert_eq!(vocab.value, 45);
+            assert_eq!(flash.value, 60);
+            Ok(())
+        })
+        .unwrap();
+
+    // B 调高单词目标后，通过同步包 LWW 回到 A；A 的旧包不会覆盖 B 的新值。
+    device_b
+        .with_conn(|conn| {
+            study_goals::upsert_goal(
+                conn,
+                &SyncStudyGoalRow {
+                    id: "vocab_daily_goal".into(),
+                    value: 80,
+                    updated_at: 1_700_000_000_500,
+                },
+            )?;
+            let bundle = sync::export_sync_bundle(conn, None)?;
+            assert_eq!(bundle.study_goals.len(), 2);
+            Ok(bundle)
+        })
+        .map(|bundle| {
+            device_a
+                .with_conn(|conn| {
+                    sync::import_sync_bundle(conn, &bundle)?;
+                    let goals = study_goals::list_goals(conn)?;
+                    let vocab = goals.iter().find(|g| g.id == "vocab_daily_goal").unwrap();
+                    assert_eq!(vocab.value, 80);
+                    Ok(())
+                })
+                .unwrap();
+            device_b
+                .with_conn(|conn| {
+                    let old_bundle = sync::export_sync_bundle(conn, None)?;
+                    let stale = noteforge_lib::models::SyncBundle {
+                        study_goals: vec![SyncStudyGoalRow {
+                            id: "vocab_daily_goal".into(),
+                            value: 45,
+                            updated_at: 1_700_000_000_000,
+                        }],
+                        ..old_bundle
+                    };
+                    sync::import_sync_bundle(conn, &stale)?;
+                    let goals = study_goals::list_goals(conn)?;
+                    let vocab = goals.iter().find(|g| g.id == "vocab_daily_goal").unwrap();
+                    assert_eq!(vocab.value, 80, "older goal bundle must not overwrite newer value");
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .unwrap();
+}
+
+#[test]
+fn user_state_kv_ai_history_and_note_revisions_sync() {
+    use noteforge_lib::db::{sync_kv, sync, sync_v2};
+    use noteforge_lib::models::SyncKvRow;
+
+    let device_a = Database::open_in_memory().expect("open device A");
+    let device_b = Database::open_in_memory().expect("open device B");
+
+    device_a
+        .with_conn(|conn| {
+            let course = repo::create_course(conn, &course_input("同步测试课程"))?;
+            let note = repo::create_note(conn, &note_input(&course.id, "旧标题", "旧内容"))?;
+            sync_kv::upsert_row(
+                conn,
+                &SyncKvRow {
+                    id: "timetable".into(),
+                    value: "{\"slots\":[]}".into(),
+                    updated_at: 1_700_000_000_000,
+                },
+            )?;
+            sync_kv::upsert_row(
+                conn,
+                &SyncKvRow {
+                    id: "bookmarks:doc-1".into(),
+                    value: "[{\"page\":3,\"createdAt\":\"2026-01-01\"}]".into(),
+                    updated_at: 1_700_000_000_100,
+                },
+            )?;
+            conn.execute(
+                "INSERT INTO ai_conversations
+                    (id, course_id, note_id, provider_id, title, created_at, updated_at)
+                 VALUES ('conv-1', ?1, ?2, NULL, '同步对话', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                rusqlite::params![course.id, note.id],
+            )?;
+            conn.execute(
+                "INSERT INTO ai_messages
+                    (id, conversation_id, role, content_md, attachments_json, created_at, updated_at)
+                 VALUES ('msg-1', 'conv-1', 'user', '你好', '[]', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO note_revisions
+                    (id, note_id, course_id, title, content_md, note_type, tags_json, source, created_at)
+                 VALUES ('rev-1', ?1, ?2, '旧标题', '旧内容', 'note', '[]', 'update', '2026-01-01T00:00:02.000Z')",
+                rusqlite::params![note.id, course.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let feed = device_a
+        .with_conn(|conn| sync_v2::export_sync_feed(conn))
+        .unwrap();
+    device_b
+        .with_conn(|conn| sync_v2::import_sync_feed(conn, &feed, None))
+        .unwrap();
+
+    device_b
+        .with_conn(|conn| {
+            let kv = sync_kv::list_rows(conn)?;
+            assert_eq!(kv.len(), 2);
+            assert_eq!(kv.iter().find(|r| r.id == "timetable").unwrap().value, "{\"slots\":[]}");
+            assert_eq!(
+                kv.iter().find(|r| r.id == "bookmarks:doc-1").unwrap().value,
+                "[{\"page\":3,\"createdAt\":\"2026-01-01\"}]"
+            );
+            let (conv_title, msg_content): (String, String) = conn.query_row(
+                "SELECT c.title, m.content_md FROM ai_conversations c
+                   JOIN ai_messages m ON m.conversation_id = c.id
+                  WHERE c.id = 'conv-1' AND m.id = 'msg-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(conv_title, "同步对话");
+            assert_eq!(msg_content, "你好");
+            let rev_title: String = conn.query_row(
+                "SELECT title FROM note_revisions WHERE id = 'rev-1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(rev_title, "旧标题");
+
+            // 旧 KV 时间戳不得覆盖 B 上较新的值。
+            sync_kv::upsert_row(
+                conn,
+                &SyncKvRow {
+                    id: "timetable".into(),
+                    value: "{\"slots\":[{\"id\":\"new\"}]}".into(),
+                    updated_at: 1_800_000_000_000,
+                },
+            )?;
+            let old_bundle = sync::export_sync_bundle(conn, None)?;
+            let stale = noteforge_lib::models::SyncBundle {
+                kv_states: vec![SyncKvRow {
+                    id: "timetable".into(),
+                    value: "{\"slots\":[]}".into(),
+                    updated_at: 1_700_000_000_000,
+                }],
+                ..old_bundle
+            };
+            sync::import_sync_bundle(conn, &stale)?;
+            assert_eq!(
+                sync_kv::get_value(conn, "timetable")?.as_deref(),
+                Some("{\"slots\":[{\"id\":\"new\"}]}")
+            );
             Ok(())
         })
         .unwrap();
@@ -1584,7 +1803,7 @@ fn sync_v2_v4_database_upgrades_to_latest_with_snapshot_and_data() {
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute("DELETE FROM schema_migrations WHERE version >= 5", []).unwrap();
-        conn.execute_batch("DROP TABLE harness_tasks; DELETE FROM sync_changes WHERE entity_type = 'harness_task'; DROP TABLE sync_peer_bases; DROP TABLE deadlines;").unwrap();
+        conn.execute_batch("DROP TABLE harness_tasks; DELETE FROM sync_changes WHERE entity_type = 'harness_task'; DELETE FROM sync_changes WHERE entity_type NOT IN ('course', 'note', 'flashcard', 'document', 'excerpt', 'annotation', 'review_log'); DROP TABLE sync_peer_bases; DROP TABLE deadlines;").unwrap();
         conn.pragma_update(None, "user_version", 4i64).unwrap();
     }
 

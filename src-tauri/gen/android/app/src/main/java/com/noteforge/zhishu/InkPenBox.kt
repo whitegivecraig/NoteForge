@@ -28,6 +28,7 @@ data class InkPen(
 object InkPenBox {
   const val PREFS = NativeInkActivity.PREFS_INK
   const val KEY_LIST = "pen_box_v1"
+  const val KEY_UPDATED_AT = "pen_box_v1_updated_at"
   const val KEY_LAST = "pen_box_last_v1"
   const val MAX_PENS = 12
 
@@ -134,8 +135,17 @@ object InkPenBox {
     return if (parsed != null && parsed.isNotEmpty()) parsed else defaultPens()
   }
 
+  fun updatedAt(prefs: SharedPreferences): Long = prefs.getLong(KEY_UPDATED_AT, 0L)
+
   fun save(prefs: SharedPreferences, pens: List<InkPen>) {
-    prefs.edit().putString(KEY_LIST, toJson(pens.take(MAX_PENS))).apply()
+    saveAt(prefs, pens, System.currentTimeMillis())
+  }
+
+  fun saveAt(prefs: SharedPreferences, pens: List<InkPen>, updatedAt: Long) {
+    prefs.edit()
+      .putString(KEY_LIST, toJson(pens.take(MAX_PENS)))
+      .putLong(KEY_UPDATED_AT, if (updatedAt > 0L) updatedAt else System.currentTimeMillis())
+      .apply()
   }
 
   fun findMatching(pens: List<InkPen>, tool: InkCanvasView.Tool, color: Int, width: Float): InkPen? {

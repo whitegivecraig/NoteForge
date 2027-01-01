@@ -90,6 +90,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0015_sync_conflict_dismissed",
         sql: include_str!("../../migrations/0015_sync_conflict_dismissed.sql"),
     },
+    Migration {
+        version: 16,
+        name: "0016_sync_study_goals",
+        sql: include_str!("../../migrations/0016_sync_study_goals.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "0017_sync_user_state",
+        sql: include_str!("../../migrations/0017_sync_user_state.sql"),
+    },
 ];
 
 /// Applies all migrations that are not yet recorded in `schema_migrations`.

@@ -2923,6 +2923,11 @@ export async function runV12ToV20Smoke({
         { id: "fc-b2-1", courseId: "c1", noteId: null, excerptId: null, frontMd: "eigenvalue", backMd: "释义：特征值\\n音标：/ˈaɪɡənˌvæljuː/\\n例句：Every square matrix has at least one complex eigenvalue.", sourceType: "manual", tags: ["vocab", "math"], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: now, updatedAt: now },
         { id: "fc-b2-2", courseId: "c1", noteId: null, excerptId: null, frontMd: "orthogonal", backMd: "释义：正交的\\n例句：Two vectors are orthogonal if their dot product is zero.", sourceType: "manual", tags: ["vocab"], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: now, updatedAt: now }
       );
+      // v2.4 P2-1 回归用：3 天后才到期的词——在词库（词单速览）里，但不在今日练习队列
+      window.__qaState.flashcards.push({
+        id: "fc-b2-future", courseId: "c1", noteId: null, excerptId: null, frontMd: "ubiquitous", backMd: "释义：无处不在的\\n例句：Smartphones are ubiquitous in daily life.",
+        sourceType: "manual", tags: ["vocab"], state: 2, due: new Date(Date.now() + 3 * 86400000).toISOString(), stability: 5, difficulty: 4, reps: 2, lapses: 0, lastReview: now, createdAt: now, updatedAt: now,
+      });
     })()`);
     await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
     await waitFor(`Boolean(document.querySelector('[data-testid="vocab-center"]')) && Boolean(document.querySelector('[data-testid="wordbook-workbench"]'))`, "vocab workbench open at 1238x826");
@@ -2959,6 +2964,47 @@ export async function runV12ToV20Smoke({
         && wordbookLg.docOverflow <= 1,
       JSON.stringify(wordbookLg),
     );
+
+    // 2b) v2.4 P2-1 回归：词单速览点到不在今日队列的词（3 天后才到期）不再死胡同
+    await evaluate(`(() => {
+      const pressed = [...document.querySelectorAll('button[aria-pressed="true"]')].find((b) => (b.textContent || "").includes("仅看到期"));
+      pressed?.click();
+    })()`);
+    await sleep(150);
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-testid="wordbook-side"] [data-testid="vocab-search-input"]');
+      if (!input) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(input, "ubiquitous");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="wordbook-quick-item-fc-b2-future"]'))`, "wordbook quick list future item");
+    await evaluate(`document.querySelector('[data-testid="wordbook-quick-item-fc-b2-future"]')?.click()`);
+    await sleep(220);
+    const quickJump = await evaluate(`(() => {
+      const main = document.querySelector('[data-testid="wordbook-main"]');
+      const text = (main?.innerText || "").replace(/\\s+/g, " ");
+      return {
+        word: document.querySelector('[data-testid="wordbook-word"]')?.textContent?.trim() || "",
+        extraHint: Boolean(document.querySelector('[data-testid="wordbook-extra-hint"]')),
+        hasRatings: text.includes("不认识") && text.includes("模糊") && text.includes("认识"),
+        deadEnd: text.includes("不在当前列表里"),
+      };
+    })()`);
+    check(
+      "v2.4.0 修复 P2-1 单词本词单速览跳转：点到不在今日队列的词照常显示词卡与评分按钮并标注「不在今日队列」，不再出现无按钮死胡同",
+      quickJump.word === "ubiquitous" && quickJump.extraHint && quickJump.hasRatings && !quickJump.deadEnd,
+      JSON.stringify(quickJump),
+    );
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-testid="wordbook-side"] [data-testid="vocab-search-input"]');
+      if (!input) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      window.__qaState.flashcards = window.__qaState.flashcards.filter((c) => c.id !== "fc-b2-future");
+    })()`);
+    await sleep(120);
 
     // 3) 英文精读：左正文 + 右常驻词典侧栏（点词直接在右栏出释义，不再弹遮挡正文的浮层）
     await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);

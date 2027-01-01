@@ -1,6 +1,7 @@
 use tauri::State;
 
 use crate::db::selftest;
+use crate::db::sync_kv;
 use crate::db::system;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -448,24 +449,50 @@ pub async fn extract_timetable_from_web_window(app: tauri::AppHandle) -> AppResu
 #[tauri::command]
 pub fn get_timetable(state: State<'_, AppState>) -> AppResult<Option<String>> {
     state.db.with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = 'timetable_v1'")?;
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
-            let val: String = row.get(0)?;
-            Ok(Some(val))
-        } else {
-            Ok(None)
+        if let Some(value) = sync_kv::get_value(conn, "timetable")? {
+            return Ok(Some(value));
         }
+        // 兼容旧库：读取 app_settings.timetable_v1 并顺带迁入 sync_kv 进入同步流。
+        let legacy: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'timetable_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(value) = legacy.as_deref().filter(|v| !v.trim().is_empty()) {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let _ = sync_kv::upsert_row(
+                conn,
+                &crate::models::SyncKvRow {
+                    id: "timetable".to_string(),
+                    value: value.to_string(),
+                    updated_at: now_ms,
+                },
+            );
+            return Ok(Some(value.to_string()));
+        }
+        Ok(None)
     })
 }
 
 #[tauri::command]
 pub fn save_timetable(state: State<'_, AppState>, payload_json: String) -> AppResult<()> {
     state.db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO app_settings (key, value) VALUES ('timetable_v1', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![payload_json],
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        sync_kv::upsert_row(
+            conn,
+            &crate::models::SyncKvRow {
+                id: "timetable".to_string(),
+                value: payload_json,
+                updated_at: now_ms,
+            },
         )?;
         Ok(())
     })

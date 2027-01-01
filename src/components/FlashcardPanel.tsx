@@ -10,6 +10,7 @@ import {
   UpdateFlashcardInput,
 } from "../lib/api";
 import { errorMessage, formatRelativeTime } from "../lib/format";
+import { STUDY_GOALS_CHANGED_EVENT, pushStudyGoal } from "../lib/studyGoalSync";
 import { parseDocWikilink } from "../lib/harness";
 import { cardHasTag, rankWeakTags } from "../lib/weakTags";
 import { useIsLgViewport, useIsPhoneLayout } from "../lib/useMediaQuery";
@@ -46,7 +47,6 @@ import {
   parseVocabCard,
   pickVocabKillLine,
   readVocabDailyGoal,
-  saveVocabDailyGoal,
   vocabDocLink,
   type VocabEntry,
 } from "../lib/vocab";
@@ -238,10 +238,15 @@ export function FlashcardPanel({
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const articleFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // v1.2 单词本：每日词量目标独立于学科闪卡日目标，本机 localStorage 存储、不进同步。
+  // v1.2 单词本：每日词量目标独立于学科闪卡日目标；localStorage 缓存 + SQLite 同步。
   const [vocabGoal, setVocabGoal] = useState<number>(() => readVocabDailyGoal());
+  useEffect(() => {
+    const onGoalsChanged = () => setVocabGoal(readVocabDailyGoal());
+    window.addEventListener(STUDY_GOALS_CHANGED_EVENT, onGoalsChanged);
+    return () => window.removeEventListener(STUDY_GOALS_CHANGED_EVENT, onGoalsChanged);
+  }, []);
   const changeVocabGoal = (delta: number) => {
-    setVocabGoal(saveVocabDailyGoal(vocabGoal + delta));
+    setVocabGoal(pushStudyGoal("vocab", vocabGoal + delta));
   };
 
   // 冷启动进入独立单词本时默认看全部单词：否则「仅看到期」会让刚导入的新词看起来像没导进去
@@ -2371,6 +2376,7 @@ export function FlashcardPanel({
               {vocabPracticeCards.length > 0 ? (
                 <WordbookPanel
                   cards={vocabPracticeCards}
+                  allCards={vocabLive}
                   totalCount={vocabLive.length}
                   busy={Boolean(reviewingId)}
                   dueOnly={dueOnly}
@@ -2584,6 +2590,7 @@ export function FlashcardPanel({
             {vocabPracticeCards.length > 0 ? (
               <WordbookPanel
                 cards={vocabPracticeCards}
+                allCards={vocabLive}
                 totalCount={vocabLive.length}
                 busy={Boolean(reviewingId)}
                 dueOnly={dueOnly}

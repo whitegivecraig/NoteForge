@@ -6,6 +6,7 @@ import { runV13V15 } from "./pure/v13_v15.mjs";
 import { runV20 } from "./pure/v20.mjs";
 import { runV23 } from "./pure/v23.mjs";
 import { runV24ReaderPerf } from "./pure/v24_reader_perf.mjs";
+import { runV24UserStateMerge } from "./pure/v24_user_state_merge.mjs";
 import { runVisualEffects } from "./pure/visual_effects.mjs";
 import { runVocabMastery } from "./pure/vocab_mastery.mjs";
 
@@ -15,6 +16,7 @@ await runV13V15();
 await runV20();
 await runV23();
 await runV24ReaderPerf();
+await runV24UserStateMerge();
 await runVisualEffects();
 await runVocabMastery();
 

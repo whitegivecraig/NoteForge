@@ -1,5 +1,7 @@
 import { isSelectableTextDocument } from "../../lib/handwritingIndex";
 import { api, type DocumentItem } from "../../lib/api";
+import { reportUserStateWrite } from "../../lib/userStateBus";
+import { applyBookmarkList } from "../../lib/userStateMerge";
 
 // 阅读器本地小工具：平台能力探测 + 页码/书签本地存储 + 侧栏评分样式。
 
@@ -39,6 +41,20 @@ export function loadSavedPage(docId: string): number {
   }
 }
 
+/** 写入阅读页码并登记同步（值未变化时不重复打时间戳/上传）。 */
+export function saveSavedPage(docId: string, page: number): void {
+  const normalized = Math.max(1, Math.floor(Number.isFinite(page) ? page : 1));
+  const raw = String(normalized);
+  const key = `noteforge:reader-page:${docId}`;
+  try {
+    if (localStorage.getItem(key) === raw) return;
+    localStorage.setItem(key, raw);
+  } catch {
+    return;
+  }
+  reportUserStateWrite(`reader-page:${docId}`, { debounceMs: 800 });
+}
+
 export interface ReaderBookmark {
   page: number;
   createdAt: string;
@@ -62,7 +78,11 @@ export function loadBookmarks(docId: string): ReaderBookmark[] {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((item): item is { page: number; createdAt?: string } => {
-        return Boolean(item) && typeof (item as { page?: unknown }).page === "number";
+        if (!item || typeof item !== "object") return false;
+        if (typeof (item as { page?: unknown }).page !== "number") return false;
+        // 带 deletedAt 墓碑的是已删书签，不参与展示，只用于同步合并时压住对端旧值。
+        const deletedAt = Number((item as { deletedAt?: unknown }).deletedAt);
+        return !(Number.isFinite(deletedAt) && deletedAt > 0);
       })
       .map((item) => ({ page: Math.max(1, Math.floor(item.page)), createdAt: item.createdAt ?? "" }))
       .sort((a, b) => a.page - b.page);
@@ -72,11 +92,18 @@ export function loadBookmarks(docId: string): ReaderBookmark[] {
 }
 
 export function saveBookmarks(docId: string, list: ReaderBookmark[]): void {
+  let raw = JSON.stringify(list);
   try {
-    localStorage.setItem(bookmarkStorageKey(docId), JSON.stringify(list));
+    const prevRaw = localStorage.getItem(bookmarkStorageKey(docId));
+    // 删除的页码写成墓碑（deletedAt）而不是直接消失，否则同步按页码合并时会被对端旧值「复活」。
+    raw = applyBookmarkList(prevRaw, list, Date.now());
+    if (prevRaw === raw) return;
+    localStorage.setItem(bookmarkStorageKey(docId), raw);
   } catch {
     // localStorage 不可用时书签只在本次会话内有效
+    return;
   }
+  reportUserStateWrite(`bookmarks:${docId}`);
 }
 
 /** 协同侧栏「闪卡」页签的沉浸复习评分按钮样式（与 FlashcardPanel 同一套 FSRS 四档配色）。 */

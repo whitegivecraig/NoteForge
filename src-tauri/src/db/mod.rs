@@ -9,6 +9,8 @@ pub mod reading;
 pub mod recycle;
 pub mod repo;
 pub mod selftest;
+pub mod study_goals;
+pub mod sync_kv;
 pub mod sync;
 pub mod sync_v2;
 pub mod system;

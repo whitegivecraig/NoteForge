@@ -46,6 +46,7 @@ import {
   api,
   isTauriRuntime,
   type AppUpdateInfo,
+  type BackupResult,
   type BackupVerifyReport,
   type Course,
   type CreateCourseInput,
@@ -79,7 +80,18 @@ import {
   describeHarnessCompletion,
   harnessTaskSignature,
 } from "./lib/harness";
-import { clampDailyGoal, computeStudyStats, readDailyGoal, saveDailyGoal } from "./lib/studyStats";
+import { computeStudyStats, readDailyGoal } from "./lib/studyStats";
+import {
+  STUDY_GOALS_CHANGED_EVENT,
+  pullStudyGoals,
+  pushStudyGoal,
+} from "./lib/studyGoalSync";
+import {
+  USER_STATE_CHANGED_EVENT,
+  markUserStateChanged,
+  pullUserStates,
+  readUserStateTimestamp,
+} from "./lib/userStateSync";
 import { VOCAB_COURSE_NAME, hasVocabTag, isVocabCourse, withVocabKilled } from "./lib/vocab";
 import { STARTER_PROFILES, planStarterCourses, type StarterProfileId } from "./lib/starterProfiles";
 import {
@@ -247,6 +259,44 @@ export default function App() {
   } | null>(null);
   const [reminderNow, setReminderNow] = useState<number>(() => Date.now());
   const [reminderDismissNonce, setReminderDismissNonce] = useState(0);
+  // 每日目标（单词本词量 + 闪卡日目标）随 SQLite 同步：启动与同步完成后对齐，
+  // 收到远端更新时刷新 React 状态（HomePage 也通过 reminderNow 重算今日进度）。
+  useEffect(() => {
+    if (booting || bootError) return;
+    void pullStudyGoals();
+    void pullUserStates();
+    const onRefreshed = () => {
+      void pullStudyGoals();
+      void pullUserStates();
+    };
+    const onGoalsChanged = () => {
+      setDailyGoal(readDailyGoal());
+      setReminderNow(Date.now());
+    };
+    // 从原生手写页返回 / 窗口重新获得焦点时，把原生 SharedPreferences 的新变化拉进同步流。
+    const onWindowFocus = () => {
+      void pullUserStates();
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        void pullUserStates();
+      }
+    };
+    window.addEventListener("nf-data-refreshed", onRefreshed);
+    window.addEventListener(STUDY_GOALS_CHANGED_EVENT, onGoalsChanged);
+    window.addEventListener("focus", onWindowFocus);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      window.removeEventListener("nf-data-refreshed", onRefreshed);
+      window.removeEventListener(STUDY_GOALS_CHANGED_EVENT, onGoalsChanged);
+      window.removeEventListener("focus", onWindowFocus);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [booting, bootError]);
   // SG-06 deadline checklist (local table).
   const [deadlines, setDeadlines] = useState<Deadline[]>([]);
   const [deadlinesLoading, setDeadlinesLoading] = useState(true);
@@ -278,6 +328,17 @@ export default function App() {
       .getTimetable()
       .then((raw) => {
         if (!raw) return;
+        // 本机有较新的未同步课表改动时不要用数据库旧值覆盖，交给 pullUserStates 按时间戳对齐。
+        try {
+          if (
+            window.localStorage.getItem(TIMETABLE_STORAGE_KEY) !== null &&
+            readUserStateTimestamp("timetable") > 0
+          ) {
+            return;
+          }
+        } catch {
+          // ignore
+        }
         const parsed = normalizeTimetableConfig(JSON.parse(raw));
         setTimetableConfig(parsed);
         try {
@@ -304,6 +365,25 @@ export default function App() {
     } catch {
       // ignore in browser preview
     }
+    markUserStateChanged("timetable");
+  }, []);
+
+  // 跨端同步拉到更新的课表后刷新 React 状态。
+  useEffect(() => {
+    const onUserStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+      const ids = detail?.ids;
+      if (!Array.isArray(ids) || !ids.includes("timetable")) return;
+      try {
+        const raw = window.localStorage.getItem(TIMETABLE_STORAGE_KEY);
+        if (!raw) return;
+        setTimetableConfig(normalizeTimetableConfig(JSON.parse(raw)));
+      } catch {
+        // ignore malformed timetable payload
+      }
+    };
+    window.addEventListener(USER_STATE_CHANGED_EVENT, onUserStateChanged);
+    return () => window.removeEventListener(USER_STATE_CHANGED_EVENT, onUserStateChanged);
   }, []);
 
   const handleEnsureTimetableCourses = useCallback(
@@ -1543,12 +1623,9 @@ export default function App() {
     }
   };
 
-  // Daily goal (SG-01): a per-device study preference kept in localStorage;
-  // never synced and never uploaded.
+  // Daily goal (SG-01): localStorage 作本机缓存，同时写入 SQLite 并随同步包同步到其它端。
   const handleChangeDailyGoal = useCallback((goal: number) => {
-    const next = clampDailyGoal(goal);
-    setDailyGoal(next);
-    saveDailyGoal(next);
+    setDailyGoal(pushStudyGoal("flashcard", goal));
   }, []);
 
   const handleCreateFlashcard = async (input: CreateFlashcardInput): Promise<boolean> => {
@@ -2317,9 +2394,9 @@ export default function App() {
     }
   };
 
-  const handleBackupDatabase = async () => {
+  const handleBackupDatabase = async (): Promise<BackupResult | null> => {
     bumpUsage("export");
-    if (backingUp) return;
+    if (backingUp) return null;
     setBackingUp(true);
     try {
       const res = await api.backupDatabase();
@@ -2327,9 +2404,15 @@ export default function App() {
       if (res.clipCount > 0) parts.push(`截图 ${res.clipCount}`);
       if (res.inkCount > 0) parts.push(`手写 ${res.inkCount}`);
       if (res.reusedCount > 0) parts.push(`复用 ${res.reusedCount} 个未变文件`);
-      showToast("success", `已创建完整迁移备份至 ${res.path}（${parts.join("，")}）`);
+      const target =
+        info?.platform === "android"
+          ? "已创建完整迁移备份（可在「备份与导出」里点「导出完整备份到…」保存为 .zip）"
+          : `已创建完整迁移备份至 ${res.path}`;
+      showToast("success", `${target}（${parts.join("，")}）`);
+      return res;
     } catch (error) {
       showToast("error", `本地备份失败：${errorMessage(error)}`);
+      return null;
     } finally {
       setBackingUp(false);
     }

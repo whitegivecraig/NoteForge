@@ -229,7 +229,19 @@ export function HomePage({
   onToast,
 }: HomePageProps) {
   const nowMs = now ?? Date.now();
-  const webShortcuts = useMemo(() => loadWebBookmarks().slice(0, 6), []);
+  const [webHubSyncTick, setWebHubSyncTick] = useState(0);
+  useEffect(() => {
+    const onUserStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+      const ids = detail?.ids;
+      if (Array.isArray(ids) && ids.includes("web-hub")) {
+        setWebHubSyncTick((n) => n + 1);
+      }
+    };
+    window.addEventListener("nf-user-state-changed", onUserStateChanged);
+    return () => window.removeEventListener("nf-user-state-changed", onUserStateChanged);
+  }, []);
+  const webShortcuts = useMemo(() => loadWebBookmarks().slice(0, 6), [webHubSyncTick]);
 
   // 行内绑定面板：当前展开的时段 id / 是否正在保存
   const [bindingSlotId, setBindingSlotId] = useState<string | null>(null);

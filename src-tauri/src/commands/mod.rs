@@ -7,5 +7,7 @@ pub mod flashcards;
 pub mod harness;
 pub mod notes;
 pub mod reading;
+pub mod study_goals;
+pub mod sync_kv;
 pub mod sync;
 pub mod system;

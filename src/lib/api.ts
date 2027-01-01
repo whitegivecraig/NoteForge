@@ -299,6 +299,11 @@ export interface SyncBundle {
   aiProviders?: unknown[];
   readingArticles?: unknown[];
   readingTranslations?: unknown[];
+  studyGoals?: unknown[];
+  kvStates?: unknown[];
+  aiConversations?: unknown[];
+  aiMessages?: unknown[];
+  noteRevisions?: unknown[];
   /** 导出端容错提示：对方导出同步包时有异常行（如文本编码非法）被跳过时出现。 */
   exportWarnings?: string[];
 }
@@ -325,6 +330,20 @@ export interface ReadingTranslationRow {
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
+}
+
+/** 学习每日目标同步行（id = vocab_daily_goal / flashcard_daily_goal）。 */
+export interface StudyGoalRow {
+  id: string;
+  value: number;
+  updatedAt: number;
+}
+
+/** 通用用户状态 KV 同步行（课表 / 专注记录 / 高频生词 / RSS / Web 书签 / 笔盒 / 书签与页码）。 */
+export interface SyncedKvRow {
+  id: string;
+  value: string;
+  updatedAt: number;
 }
 
 export interface ReadingLibraryView {
@@ -450,6 +469,8 @@ export interface SyncStatusView {
   deviceId: string;
   pendingChanges: number;
   latestSeq: number;
+  /** `sync_changes` 实际行数（历史行清理后仍准确；latestSeq 只是自增高水位）。 */
+  changesTotal: number;
   lastFeedSeq: number;
   lastSyncAt: string | null;
   openConflicts: number;
@@ -1173,6 +1194,10 @@ export const api = {
   deleteReadingArticle: (id: string) => invoke<number>("delete_reading_article", { id }),
   saveReadingTranslations: (rows: ReadingTranslationRow[]) =>
     invoke<number>("save_reading_translations", { rows }),
+  listStudyGoals: () => invoke<StudyGoalRow[]>("list_study_goals"),
+  saveStudyGoal: (row: StudyGoalRow) => invoke<number>("save_study_goal", { row }),
+  listSyncedKv: () => invoke<SyncedKvRow[]>("list_synced_kv"),
+  saveSyncedKv: (row: SyncedKvRow) => invoke<number>("save_synced_kv", { row }),
   getWebDavConfig: () => invoke<WebDavConfigView>("get_webdav_config"),
   getWebDavPassword: () => invoke<string | null>("get_webdav_password"),
   saveWebDavConfig: (url: string, username: string, password?: string | null) =>

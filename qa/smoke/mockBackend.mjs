@@ -56,6 +56,8 @@ export const MOCK_BACKEND = `
     aiProviders: [],
     readingArticles: [],
     readingTranslations: [],
+    studyGoals: [],
+    syncedKv: [],
     backups: [
       { fileName: "noteforge-backup-2026-12-26T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-26T10-00-00-000Z", kind: "bundle", bytes: 2900000000, createdAt: "2026-12-26T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 2, inkCount: 4 },
       { fileName: "noteforge-backup-2026-12-25T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-25T10-00-00-000Z", kind: "bundle", bytes: 2800000000, createdAt: "2026-12-25T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 1, inkCount: 4 },
@@ -323,6 +325,51 @@ export const MOCK_BACKEND = `
         }
         return (args?.rows || []).length;
       }
+      case "list_study_goals": return (state.studyGoals || []).map((g) => ({ ...g }));
+      case "save_study_goal": {
+        state.studyGoals = state.studyGoals || [];
+        const row = args?.row || {};
+        const id = typeof row.id === "string" ? row.id.trim() : "";
+        if (!id) return 0;
+        const rawValue = Number(row.value);
+        const value = Math.min(200, Math.max(5, Math.round(Number.isFinite(rawValue) ? rawValue : 20)));
+        const rawUpdated = Number(row.updatedAt);
+        const updatedAt = Math.floor(Number.isFinite(rawUpdated) && rawUpdated > 0 ? rawUpdated : Date.now());
+        const idx = state.studyGoals.findIndex((g) => g.id === id);
+        const next = { id, value, updatedAt };
+        if (idx >= 0) {
+          const prev = state.studyGoals[idx];
+          if (updatedAt > prev.updatedAt || (updatedAt === prev.updatedAt && value !== prev.value)) {
+            state.studyGoals[idx] = next;
+            return 1;
+          }
+          return 0;
+        }
+        state.studyGoals.push(next);
+        return 1;
+      }
+      case "list_synced_kv": return (state.syncedKv || []).map((r) => ({ ...r }));
+      case "save_synced_kv": {
+        state.syncedKv = state.syncedKv || [];
+        const row = args?.row || {};
+        const id = typeof row.id === "string" ? row.id.trim() : "";
+        if (!id || id.length > 200) return 0;
+        const value = typeof row.value === "string" ? row.value : String(row.value ?? "");
+        const rawUpdated = Number(row.updatedAt);
+        const updatedAt = Math.floor(Number.isFinite(rawUpdated) && rawUpdated > 0 ? rawUpdated : Date.now());
+        const idx = state.syncedKv.findIndex((r) => r.id === id);
+        const next = { id, value, updatedAt };
+        if (idx >= 0) {
+          const prev = state.syncedKv[idx];
+          if (updatedAt > prev.updatedAt || (updatedAt === prev.updatedAt && value !== prev.value)) {
+            state.syncedKv[idx] = next;
+            return 1;
+          }
+          return 0;
+        }
+        state.syncedKv.push(next);
+        return 1;
+      }
       case "webdav_sync_now": return {
         merge: { coursesInserted: 0, coursesUpdated: 0, notesInserted: 0, notesUpdated: 0, flashcardsInserted: 0, flashcardsUpdated: 0, reviewLogsInserted: 0, skippedOlder: 0, changedRows: 0 },
         uploadedFiles: 0, downloadedFiles: 0, syncedAt: now, conflictsDetected: 0, peersSynced: 0, warnings: [], autoMergedFields: 0,
@@ -338,6 +385,27 @@ export const MOCK_BACKEND = `
         return { url: state.lanClientUrl || "", hasPassword: Boolean(state.lanClientHasPass) };
       }
       case "list_backups": return state.backups.slice();
+      case "backup_database": {
+        const stamp = "noteforge-backup-2027-01-01T05-00-00-000Z";
+        if (!state.backups.some((b) => b.fileName === stamp)) {
+          state.backups.unshift({
+            fileName: stamp, path: "/mock/backups/" + stamp, kind: "bundle", bytes: 1024000,
+            createdAt: "2027-01-01T05:00:00.000Z", schemaVersion: 16, attachmentCount: 2, clipCount: 1, inkCount: 0,
+          });
+        }
+        return {
+          path: "/mock/backups/" + stamp, bytes: 1024000, createdAt: "2027-01-01T05:00:00.000Z",
+          attachmentCount: 2, clipCount: 1, inkCount: 0, reusedCount: 1, reusedBytes: 512000,
+        };
+      }
+      case "restore_backup": {
+        const b = state.backups.find((x) => x.fileName === args?.fileName);
+        if (!b) throw new Error("备份不存在");
+        return {
+          restoredFrom: b.fileName, safetyBackupPath: "/mock/backups/noteforge-backup-safety",
+          schemaVersion: b.schemaVersion, attachmentCount: b.attachmentCount,
+        };
+      }
       case "verify_backup": {
         const b = state.backups.find((x) => x.fileName === args?.fileName);
         if (!b) throw new Error("备份文件不存在");
@@ -424,7 +492,7 @@ export const MOCK_BACKEND = `
       case "export_workspace_obsidian": return { files: [], courseCount: 1, noteCount: 2 };
       case "export_flashcards_anki_csv": return { content: "#separator:Comma\\n", cardCount: 0 };
       case "get_sync_status": return {
-        deviceId: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", pendingChanges: 3, latestSeq: 12,
+        deviceId: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", pendingChanges: 3, latestSeq: 12, changesTotal: 12,
         lastFeedSeq: 9, lastSyncAt: "2026-12-21T09:00:00.000Z", openConflicts: state.conflicts.length,
         peers: [{ peerDeviceId: "peer-device-abcdef12", lastSeq: 5, lastHlc: "00000000000000000001-0000000001-peer", lastSyncedAt: "2026-12-21T09:00:00.000Z" }],
       };

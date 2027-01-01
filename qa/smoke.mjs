@@ -15,6 +15,7 @@ import {
 import { MOCK_BACKEND } from "./smoke/mockBackend.mjs";
 import { runV12ToV20Smoke } from "./smoke/v12_v20.mjs";
 import { runV23PhoneSmoke } from "./smoke/v23_phone.mjs";
+import { runV24AndroidBackupSmoke } from "./smoke/v24_android_backup.mjs";
 
 const results = [];
 
@@ -2900,6 +2901,15 @@ async function run() {
     });
 
     await runV23PhoneSmoke({
+      cdp,
+      url,
+      sleep,
+      evaluate,
+      waitFor,
+      check,
+    });
+
+    await runV24AndroidBackupSmoke({
       cdp,
       url,
       sleep,

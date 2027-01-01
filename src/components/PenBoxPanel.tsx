@@ -98,6 +98,18 @@ export function PenBoxPanel({ open, current, onPick, onClose }: PenBoxPanelProps
     setNotice(null);
   }, [open]);
 
+  // 同步拉到其它设备的笔盒预设后刷新当前面板列表。
+  useEffect(() => {
+    const onUserStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+      const ids = detail?.ids;
+      if (!Array.isArray(ids) || !ids.includes("pen-box")) return;
+      setPens(loadPenBox());
+    };
+    window.addEventListener("nf-user-state-changed", onUserStateChanged);
+    return () => window.removeEventListener("nf-user-state-changed", onUserStateChanged);
+  }, []);
+
   if (!open) return null;
 
   const activePen = findMatchingPen(pens, current.tool, current.color, current.width);

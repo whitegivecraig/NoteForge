@@ -155,6 +155,11 @@ function VocabMeaningLines({
 interface WordbookPanelProps {
   /** 今日可练队列（待复习优先 + 按每日目标解锁的新词）。 */
   cards: Flashcard[];
+  /**
+   * 词库全量词卡（可选）：右侧词单速览点到的词可能不在今日队列，靠它在这里照常显示释义并评分，
+   * 不再落到「这张词卡已经不在当前列表里」的死胡同。
+   */
+  allCards?: Flashcard[];
   /** 词库总词数（只用于顶部「词库共 N 词」，不参与练习队列）。 */
   totalCount?: number;
   /** 有评分正在保存：禁用所有判题 / 评分按钮。 */
@@ -174,6 +179,7 @@ interface WordbookPanelProps {
 
 export function WordbookPanel({
   cards,
+  allCards,
   totalCount,
   busy,
   dueOnly,
@@ -215,6 +221,8 @@ export function WordbookPanel({
   // 缓存卡片对象，递进到下一词之前的那一帧也能照常渲染。
   const killedIdsRef = useRef<Set<string>>(new Set());
   const killedCardsRef = useRef<Map<string, Flashcard>>(new Map());
+  // 从右侧词单速览跳进来的词（可能不在今日队列）：队列重排时一并保留，等用户评完分。
+  const jumpedIdsRef = useRef<Set<string>>(new Set());
 
   // 卡片集合变化（导入 / 删除 / 评分后到期时间变了）时同步队列：保留已排好的顺序与进度，
   // 只移除消失的卡、追加新卡，避免刚评完一张就被重新排序跳回第一张。
@@ -244,7 +252,10 @@ export function WordbookPanel({
     const prevIndex = indexRef.current;
     const kept = prev.filter(
       (id) =>
-        orderedSet.has(id) || reviewedIdsRef.current.has(id) || killedIdsRef.current.has(id),
+        orderedSet.has(id) ||
+        reviewedIdsRef.current.has(id) ||
+        killedIdsRef.current.has(id) ||
+        (jumpedIdsRef.current.has(id) && (allCards?.some((card) => card.id === id) ?? false)),
     );
     let next = kept.filter((id) => !dueAgainSet.has(id));
     let nextIndex = prevIndex;
@@ -279,9 +290,12 @@ export function WordbookPanel({
   }, [orderKey]);
 
   const currentId = queue[index] ?? "";
+  // 查找顺序：今日队列 → 词库全量（速览跳转）→ 刚斩杀缓存的卡片。
   const currentCard =
     cards.find((card) => card.id === currentId) ??
+    allCards?.find((card) => card.id === currentId) ??
     (currentId ? killedCardsRef.current.get(currentId) ?? null : null);
+  const inTodayQueue = currentId !== "" && cards.some((card) => card.id === currentId);
   const entry = currentCard ? parseVocabCard(currentCard) : null;
   const modeMeta = MODES.find((item) => item.id === mode) ?? MODES[0];
   const finished = queue.length > 0 && index >= queue.length;
@@ -324,6 +338,7 @@ export function WordbookPanel({
     if (found >= 0) {
       setIndex(found);
     } else {
+      jumpedIdsRef.current.add(targetId);
       setQueue((prev) => [targetId, ...prev.filter((id) => id !== targetId)]);
       setIndex(0);
     }
@@ -430,6 +445,7 @@ export function WordbookPanel({
     reviewedIdsRef.current.clear();
     killedIdsRef.current.clear();
     killedCardsRef.current.clear();
+    jumpedIdsRef.current.clear();
     setQueue(
       buildVocabQueue(cards, { limit: cards.length, includeFuture: true }).map((card) => card.id),
     );
@@ -626,13 +642,26 @@ export function WordbookPanel({
             </div>
           </div>
         ) : (
-          <p className="mt-3 rounded-xl border border-dashed border-ink-900/[0.14] px-3 py-3 text-meta leading-relaxed text-ink-400">
-            {dueOnly
-              ? "「仅看到期」开着，这一组里没有可练的单词；关掉右上角的「仅看到期」可以练全部单词。"
-              : queue.length === 0
-                ? "单词本里还没有可练的词：先在下方导入词表或新建第一个单词。"
-                : "这张词卡已经不在当前列表里（可能被删除或筛选掉了），点「再来一轮」可以重新排队。"}
-          </p>
+          <div className="mt-3 rounded-xl border border-dashed border-ink-900/[0.14] px-3 py-3 text-center">
+            <p className="text-meta leading-relaxed text-ink-400">
+              {dueOnly
+                ? "「仅看到期」开着，这一组里没有可练的单词；关掉右上角的「仅看到期」可以练全部单词。"
+                : queue.length === 0
+                  ? "单词本里还没有可练的词：先在下方导入词表或新建第一个单词。"
+                  : "这张词卡已经不在当前列表里（可能被删除或筛选掉了），点「再来一轮」可以重新排队。"}
+            </p>
+            {queue.length > 0 && (
+              <button
+                type="button"
+                data-testid="wordbook-restart"
+                onClick={restart}
+                className="btn-secondary mt-2 !px-4 !py-2 text-xs"
+              >
+                <RefreshIcon className="h-3.5 w-3.5" />
+                再来一轮
+              </button>
+            )}
+          </div>
         )
       ) : (
         <div
@@ -648,6 +677,15 @@ export function WordbookPanel({
               {showCourse && (
                 <span className="chip border-ink-900/10 bg-paper-50/70 text-ink-500">
                   {courseName(currentCard.courseId)}
+                </span>
+              )}
+              {!inTodayQueue && (
+                <span
+                  data-testid="wordbook-extra-hint"
+                  title="这个词来自右侧「词单速览」，不在今日队列里；评完分后回到今日练习"
+                  className="chip border-amber-500/25 bg-amber-400/10 text-amber-700"
+                >
+                  词单速览 · 不在今日队列
                 </span>
               )}
             </div>

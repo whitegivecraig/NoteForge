@@ -15,6 +15,8 @@ import {
   type FocusSessionRecord,
   type FocusTimerMode,
 } from "./focusTimer";
+import { reportUserStateWrite } from "./userStateBus.ts";
+import { USER_STATE_CHANGED_EVENT } from "./userStateBus.ts";
 
 /**
  * 全局专注计时 store（模块级单例）。
@@ -109,6 +111,7 @@ function finishInternal(forceSave: boolean): void {
   const record = buildFocusRecord({ mode, courseId, courseName, durationSec: duration, endedAtMs: endMs });
   records = appendFocusSession(records, record);
   saveFocusSessions(records);
+  reportUserStateWrite("focus-sessions");
   notice = `已记录 ${formatFocusDuration(duration)} 专注${courseLabel ? ` · ${courseLabel}` : ""}`;
   emit();
 }
@@ -185,6 +188,17 @@ function init(): void {
 }
 
 init();
+
+// 同步拉到其它设备新增的专注记录后，重新读取 localStorage 并通知订阅组件刷新。
+if (typeof window !== "undefined") {
+  window.addEventListener(USER_STATE_CHANGED_EVENT, (event) => {
+    const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+    const ids = detail?.ids;
+    if (!Array.isArray(ids) || !ids.includes("focus-sessions")) return;
+    records = loadFocusSessions();
+    notify();
+  });
+}
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);

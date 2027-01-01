@@ -9,6 +9,8 @@
 
 export type PenBoxTool = "pen" | "highlighter" | "eraser";
 
+import { reportUserStateWrite } from "./userStateBus.ts";
+
 export interface PenBoxPen {
   id: string;
   name: string;
@@ -153,7 +155,9 @@ export function loadPenBox(): PenBoxPen[] {
 export function savePenBox(pens: PenBoxPen[]): void {
   const normalized = parsePenBoxJson(pens) ?? defaultPenBox();
   const json = JSON.stringify(normalized);
+  let changed = false;
   try {
+    changed = window.localStorage.getItem(PEN_BOX_LOCAL_KEY) !== json;
     window.localStorage.setItem(PEN_BOX_LOCAL_KEY, json);
   } catch {
     // ignore
@@ -166,6 +170,7 @@ export function savePenBox(pens: PenBoxPen[]): void {
       // ignore
     }
   }
+  if (changed) reportUserStateWrite("pen-box");
 }
 
 export function loadLastPen(): PenBoxCurrent | null {

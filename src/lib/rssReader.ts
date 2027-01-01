@@ -9,6 +9,8 @@
 
 export type RssCategory = "news" | "learning" | "tech";
 
+import { reportUserStateWrite } from "./userStateBus.ts";
+
 export interface RssFeedSource {
   id: string;
   name: string;
@@ -188,7 +190,10 @@ export function saveRssFeeds(feeds: RssFeedSource[], store?: RssKeyValueStore | 
   const kv = store ?? browserStore();
   if (!kv) return false;
   try {
-    kv.setItem(RSS_FEEDS_STORAGE_KEY, JSON.stringify(normalizeRssFeeds(feeds)));
+    const serialized = JSON.stringify(normalizeRssFeeds(feeds));
+    if (kv.getItem(RSS_FEEDS_STORAGE_KEY) === serialized) return true;
+    kv.setItem(RSS_FEEDS_STORAGE_KEY, serialized);
+    if (store === undefined || kv === browserStore()) reportUserStateWrite("rss-feeds");
     return true;
   } catch {
     return false;

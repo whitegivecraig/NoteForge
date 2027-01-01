@@ -207,8 +207,10 @@ class NativeInkActivity : AppCompatActivity() {
         palmBadge.text = "防误触已开启"
       },
       onPdfMetaChanged = { curPage, count ->
+        val prevPage = currentPage
         currentPage = curPage
         totalPages = count
+        if (curPage != prevPage) saveNativeReadingPage(curPage)
         refreshPageControls?.invoke()
       },
     )
@@ -453,6 +455,7 @@ class NativeInkActivity : AppCompatActivity() {
       val page = target.coerceIn(1, maxPage)
       currentPage = page
       inkView.switchPage(page)
+      saveNativeReadingPage(page)
       refreshPageControls?.invoke()
     }
 
@@ -2287,6 +2290,19 @@ class NativeInkActivity : AppCompatActivity() {
     getSharedPreferences(PREFS_INK, MODE_PRIVATE)
       .edit()
       .putString(nativeBookmarksKey(), arr.toString())
+      .putLong("${nativeBookmarksKey()}_updated_at", System.currentTimeMillis())
+      .apply()
+  }
+
+  /** 原生手写页当前页码（带时间戳，供划词 WebView / 跨端同步读取与回写）。 */
+  private fun saveNativeReadingPage(page: Int) {
+    val normalized = max(1, page)
+    val prefs = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+    val key = "native_reader_page_$docId"
+    val stamp = System.currentTimeMillis()
+    prefs.edit()
+      .putString(key, normalized.toString())
+      .putLong("${key}_updated_at", stamp)
       .apply()
   }
 

@@ -24,6 +24,7 @@ import {
   type WebSiteBookmark,
   type WebSiteCategory,
 } from "../lib/webHub";
+import { USER_STATE_CHANGED_EVENT } from "../lib/userStateBus";
 import {
   ArrowUpRightIcon,
   CameraIcon,
@@ -79,6 +80,17 @@ export function WebHubPanel({
   onSendToReading,
 }: WebHubPanelProps) {
   const [bookmarks, setBookmarks] = useState<WebSiteBookmark[]>(() => loadWebBookmarks());
+
+  useEffect(() => {
+    const onUserStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+      const ids = detail?.ids;
+      if (!Array.isArray(ids) || !ids.includes("web-hub")) return;
+      setBookmarks(loadWebBookmarks());
+    };
+    window.addEventListener(USER_STATE_CHANGED_EVENT, onUserStateChanged);
+    return () => window.removeEventListener(USER_STATE_CHANGED_EVENT, onUserStateChanged);
+  }, []);
   const [category, setCategory] = useState<WebSiteCategory | "all">("all");
   const [query, setQuery] = useState("");
   const [urlInput, setUrlInput] = useState("");

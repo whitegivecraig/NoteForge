@@ -368,11 +368,8 @@ export function HarnessPanel({
   const handleDelete = async (task: HarnessTaskSummary) => {
     if (busyId) return;
     if (confirmDeleteId !== task.id) {
+      // 确认态保持到再次点同一任务的「确认删除」、改点其他任务或任务移除为止（不再 2.6 秒自动取消）。
       setConfirmDeleteId(task.id);
-      window.setTimeout(
-        () => setConfirmDeleteId((current) => (current === task.id ? null : current)),
-        2600,
-      );
       return;
     }
     setBusyId(task.id);

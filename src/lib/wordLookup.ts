@@ -1,4 +1,5 @@
 import type { Flashcard, OfflineDictEntry } from "./api";
+import { reportUserStateWrite } from "./userStateBus.ts";
 import {
   isVocabCard,
   parseVocabEntry,
@@ -1047,6 +1048,11 @@ export function writeWordEncounters(
       }
     }
     store.setItem(WORD_ENCOUNTERS_STORAGE_KEY, JSON.stringify(encounters));
+    const defaultLs =
+      typeof globalThis !== "undefined"
+        ? (globalThis as { localStorage?: CacheStore }).localStorage ?? null
+        : null;
+    if (store === defaultLs) reportUserStateWrite("word-encounters");
   } catch {
     // 存储不可用或配额已满时仅忽略计数持久化
   }

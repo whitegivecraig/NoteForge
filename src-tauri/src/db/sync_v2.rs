@@ -240,6 +240,11 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
     let mut ai_provider_ids: HashSet<String> = HashSet::new();
     let mut reading_article_ids: HashSet<String> = HashSet::new();
     let mut reading_translation_ids: HashSet<String> = HashSet::new();
+    let mut study_goal_ids: HashSet<String> = HashSet::new();
+    let mut kv_ids: HashSet<String> = HashSet::new();
+    let mut ai_conversation_ids: HashSet<String> = HashSet::new();
+    let mut ai_message_ids: HashSet<String> = HashSet::new();
+    let mut note_revision_ids: HashSet<String> = HashSet::new();
 
     for ch in changes {
         if ch.op != "upsert" {
@@ -258,6 +263,11 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
             "ai_provider" => { ai_provider_ids.insert(ch.entity_id.clone()); }
             "reading_article" => { reading_article_ids.insert(ch.entity_id.clone()); }
             "reading_translation" => { reading_translation_ids.insert(ch.entity_id.clone()); }
+            "study_goal" => { study_goal_ids.insert(ch.entity_id.clone()); }
+            "sync_kv" => { kv_ids.insert(ch.entity_id.clone()); }
+            "ai_conversation" => { ai_conversation_ids.insert(ch.entity_id.clone()); }
+            "ai_message" => { ai_message_ids.insert(ch.entity_id.clone()); }
+            "note_revision" => { note_revision_ids.insert(ch.entity_id.clone()); }
             _ => {}
         }
     }
@@ -322,6 +332,38 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
                 if !c.is_empty() && course_ids.insert(c.clone()) { changed = true; }
             }
         }
+        for m in full.ai_messages.iter().filter(|m| ai_message_ids.contains(&m.id)) {
+            if !m.conversation_id.is_empty()
+                && ai_conversation_ids.insert(m.conversation_id.clone())
+            {
+                changed = true;
+            }
+        }
+        for c in full
+            .ai_conversations
+            .iter()
+            .filter(|c| ai_conversation_ids.contains(&c.id))
+        {
+            if let Some(cid) = &c.course_id {
+                if !cid.is_empty() && course_ids.insert(cid.clone()) { changed = true; }
+            }
+            if let Some(nid) = &c.note_id {
+                if !nid.is_empty() && note_ids.insert(nid.clone()) { changed = true; }
+            }
+            if let Some(did) = &c.document_id {
+                if !did.is_empty() && document_ids.insert(did.clone()) { changed = true; }
+            }
+            if let Some(pid) = &c.provider_id {
+                if !pid.is_empty() && ai_provider_ids.insert(pid.clone()) { changed = true; }
+            }
+        }
+        for r in full
+            .note_revisions
+            .iter()
+            .filter(|r| note_revision_ids.contains(&r.id))
+        {
+            if !r.note_id.is_empty() && note_ids.insert(r.note_id.clone()) { changed = true; }
+        }
     }
 
     Ok(SyncBundle {
@@ -347,6 +389,31 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
             .reading_translations
             .into_iter()
             .filter(|r| reading_translation_ids.contains(&r.id))
+            .collect(),
+        study_goals: full
+            .study_goals
+            .into_iter()
+            .filter(|r| study_goal_ids.contains(&r.id))
+            .collect(),
+        kv_states: full
+            .kv_states
+            .into_iter()
+            .filter(|r| kv_ids.contains(&r.id))
+            .collect(),
+        ai_conversations: full
+            .ai_conversations
+            .into_iter()
+            .filter(|r| ai_conversation_ids.contains(&r.id))
+            .collect(),
+        ai_messages: full
+            .ai_messages
+            .into_iter()
+            .filter(|r| ai_message_ids.contains(&r.id))
+            .collect(),
+        note_revisions: full
+            .note_revisions
+            .into_iter()
+            .filter(|r| note_revision_ids.contains(&r.id))
             .collect(),
         export_warnings: full.export_warnings,
     })
@@ -1153,6 +1220,19 @@ fn hard_delete_entity(conn: &Connection, entity_type: &str, entity_id: &str) -> 
         "reading_translation" => {
             conn.execute("DELETE FROM reading_translations WHERE id = ?1", params![entity_id])?
         }
+        "study_goal" => conn.execute("DELETE FROM study_goals WHERE id = ?1", params![entity_id])?,
+        "sync_kv" => conn.execute("DELETE FROM sync_kv WHERE id = ?1", params![entity_id])?,
+        "ai_conversation" => {
+            conn.execute(
+                "DELETE FROM ai_messages WHERE conversation_id = ?1",
+                params![entity_id],
+            )?;
+            conn.execute("DELETE FROM ai_conversations WHERE id = ?1", params![entity_id])?
+        }
+        "ai_message" => conn.execute("DELETE FROM ai_messages WHERE id = ?1", params![entity_id])?,
+        "note_revision" => {
+            conn.execute("DELETE FROM note_revisions WHERE id = ?1", params![entity_id])?
+        }
         _ => 0,
     };
     conn.execute(
@@ -1223,6 +1303,36 @@ fn filter_bundle_for_changes(bundle: &SyncBundle, active: &[&SyncChange]) -> Syn
             .reading_translations
             .iter()
             .filter(|r| keep("reading_translation", &r.id))
+            .cloned()
+            .collect(),
+        study_goals: bundle
+            .study_goals
+            .iter()
+            .filter(|r| keep("study_goal", &r.id))
+            .cloned()
+            .collect(),
+        kv_states: bundle
+            .kv_states
+            .iter()
+            .filter(|r| keep("sync_kv", &r.id))
+            .cloned()
+            .collect(),
+        ai_conversations: bundle
+            .ai_conversations
+            .iter()
+            .filter(|r| keep("ai_conversation", &r.id))
+            .cloned()
+            .collect(),
+        ai_messages: bundle
+            .ai_messages
+            .iter()
+            .filter(|r| keep("ai_message", &r.id))
+            .cloned()
+            .collect(),
+        note_revisions: bundle
+            .note_revisions
+            .iter()
+            .filter(|r| keep("note_revision", &r.id))
             .cloned()
             .collect(),
         export_warnings: bundle.export_warnings.clone(),
@@ -2471,10 +2581,12 @@ pub fn sync_status(conn: &Connection) -> AppResult<SyncStatusView> {
         params![last_feed_seq],
         |r| r.get(0),
     )?;
+    let changes_total: i64 = conn.query_row("SELECT COUNT(*) FROM sync_changes", [], |r| r.get(0))?;
     Ok(SyncStatusView {
         device_id,
         pending_changes,
         latest_seq,
+        changes_total,
         last_feed_seq,
         last_sync_at: read_setting(conn, SETTING_LAST_SYNC_AT)?,
         open_conflicts: count_open_conflicts(conn)?,
@@ -2499,6 +2611,11 @@ const ALL_CHANGE_TABLES: &[(&str, &str)] = &[
     ("ai_provider", "ai_providers"),
     ("reading_article", "reading_articles"),
     ("reading_translation", "reading_translations"),
+    ("study_goal", "study_goals"),
+    ("sync_kv", "sync_kv"),
+    ("ai_conversation", "ai_conversations"),
+    ("ai_message", "ai_messages"),
+    ("note_revision", "note_revisions"),
 ];
 
 pub fn collect_all_entity_ids(conn: &Connection) -> AppResult<Vec<(String, String)>> {

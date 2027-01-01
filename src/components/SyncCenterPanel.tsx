@@ -530,7 +530,9 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
             <div className="text-meta font-semibold uppercase tracking-wide text-ink-400">待同步变更</div>
             <div className="mt-0.5 text-label font-bold text-ink-800">
               {status.pendingChanges}
-              <span className="ml-1 text-meta font-normal text-ink-400">/ 共 {status.latestSeq} 条日志</span>
+              <span className="ml-1 text-meta font-normal text-ink-400">
+                / 共 {status.changesTotal ?? status.latestSeq} 条日志
+              </span>
             </div>
           </div>
           <div className="rounded-xl border border-ink-900/[0.07] bg-paper-50/60 px-3 py-2">

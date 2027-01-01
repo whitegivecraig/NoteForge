@@ -59,6 +59,20 @@ DROP TRIGGER IF EXISTS sync_reading_articles_ad;
 DROP TRIGGER IF EXISTS sync_reading_translations_ai;
 DROP TRIGGER IF EXISTS sync_reading_translations_au;
 DROP TRIGGER IF EXISTS sync_reading_translations_ad;
+DROP TRIGGER IF EXISTS sync_study_goals_ai;
+DROP TRIGGER IF EXISTS sync_study_goals_au;
+DROP TRIGGER IF EXISTS sync_study_goals_ad;
+DROP TRIGGER IF EXISTS sync_sync_kv_ai;
+DROP TRIGGER IF EXISTS sync_sync_kv_au;
+DROP TRIGGER IF EXISTS sync_sync_kv_ad;
+DROP TRIGGER IF EXISTS sync_ai_conversations_ai;
+DROP TRIGGER IF EXISTS sync_ai_conversations_au;
+DROP TRIGGER IF EXISTS sync_ai_conversations_ad;
+DROP TRIGGER IF EXISTS sync_ai_messages_ai;
+DROP TRIGGER IF EXISTS sync_ai_messages_au;
+DROP TRIGGER IF EXISTS sync_ai_messages_ad;
+DROP TRIGGER IF EXISTS sync_note_revisions_ai;
+DROP TRIGGER IF EXISTS sync_note_revisions_ad;
 DROP TABLE sync_changes;
 ALTER TABLE sync_changes_new RENAME TO sync_changes;
 CREATE INDEX IF NOT EXISTS idx_sync_changes_entity ON sync_changes (entity_type, entity_id, seq DESC);
@@ -380,3 +394,4 @@ BEGIN
                   (SELECT value FROM app_settings WHERE key = 'sync_device_id')),
            strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
 END;
+

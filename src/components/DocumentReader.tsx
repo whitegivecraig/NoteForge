@@ -89,6 +89,7 @@ import {
   loadBookmarks,
   loadSavedPage,
   saveBookmarks,
+  saveSavedPage,
   type ReaderBookmark,
   type ReaderFindHit,
 } from "./reader/readerLocal";
@@ -348,7 +349,7 @@ export function DocumentReader({
   const returnToNativeInk = useCallback(
     (preset?: { tool?: "pen" | "highlighter" | "eraser"; color?: string; width?: number }) => {
       try {
-        window.localStorage.setItem(`noteforge:reader-page:${document.id}`, String(pageNumber));
+        saveSavedPage(document.id, pageNumber);
       } catch {
         // localStorage 不可用时仍继续回跳原生手写页
       }
@@ -774,11 +775,25 @@ export function DocumentReader({
       return;
     }
     try {
-      localStorage.setItem(`noteforge:reader-page:${document.id}`, String(pageNumber));
+      saveSavedPage(document.id, pageNumber);
     } catch {
       // ignore storage quota errors
     }
   }, [document.id, pageNumber, totalPages, loading]);
+
+  // 跨端同步拉到新的文档书签时刷新当前阅读器里的书签栏状态。
+  useEffect(() => {
+    const onUserStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+      const ids = detail?.ids;
+      if (!Array.isArray(ids)) return;
+      if (ids.includes(`bookmarks:${document.id}`)) {
+        setBookmarks(loadBookmarks(document.id));
+      }
+    };
+    window.addEventListener("nf-user-state-changed", onUserStateChanged);
+    return () => window.removeEventListener("nf-user-state-changed", onUserStateChanged);
+  }, [document.id]);
 
   // Horizontal position is intentionally NOT re-centered when the PDF fits the viewport
   // width (zoom <= 1.01). The old effect that forced scrollLeft back to 0 on every zoom /

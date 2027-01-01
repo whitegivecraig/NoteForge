@@ -68,6 +68,7 @@ import {
   extractReadableMarkdownFromHtml,
 } from "../lib/webClipper";
 import { loadWebBookmarks, normalizeWebUrl } from "../lib/webHub";
+import { USER_STATE_CHANGED_EVENT } from "../lib/userStateBus";
 import {
   BookOpenIcon,
   CheckIcon,
@@ -336,6 +337,19 @@ export function ArticleReaderPanel({
   useEffect(() => {
     saveRssFeeds(rssFeeds);
   }, [rssFeeds]);
+
+  // 跨端同步拉到新的 RSS 源 / 高频生词后刷新界面状态。
+  useEffect(() => {
+    const onUserStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+      const ids = detail?.ids;
+      if (!Array.isArray(ids)) return;
+      if (ids.includes("rss-feeds")) setRssFeeds(loadRssFeeds());
+      if (ids.includes("word-encounters")) setHighFreqList(getHighFreqWords());
+    };
+    window.addEventListener(USER_STATE_CHANGED_EVENT, onUserStateChanged);
+    return () => window.removeEventListener(USER_STATE_CHANGED_EVENT, onUserStateChanged);
+  }, []);
 
   useEffect(() => {
     if (!addOpen && !dictOpen) return;
