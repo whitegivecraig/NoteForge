@@ -118,7 +118,7 @@ impl McpServer {
             {
                 let mut stmt = conn.prepare(
                     "SELECT course_id, COUNT(*) FROM harness_tasks
-                      WHERE status IN ('pending', 'running') AND course_id IS NOT NULL
+                      WHERE status IN ('pending', 'running') AND deleted_at IS NULL AND course_id IS NOT NULL
                       GROUP BY course_id",
                 )?;
                 let rows = stmt.query_map([], |row| {

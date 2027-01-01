@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   api,
   type Course,
@@ -11,7 +11,7 @@ import {
 } from "../lib/api";
 import { buildMcpHttpBlocks } from "../lib/harness";
 import { errorDetail } from "../lib/format";
-import { isVocabCard } from "../lib/vocab";
+import { isVocabCard, isVocabTag } from "../lib/vocab";
 import { CheckIcon, LoaderIcon, RefreshIcon, SparkleIcon, TrashIcon, XIcon } from "./Icons";
 
 export type HarnessSection = "queue" | "flashcards" | "connect";
@@ -106,6 +106,72 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const HARNESS_CARD_PAGE_SIZE = 50;
+
+const HarnessCardRow = memo(function HarnessCardRow({
+  card,
+  checked,
+  courseName,
+  onToggle,
+}: {
+  card: Flashcard;
+  checked: boolean;
+  courseName: string;
+  onToggle: (cardId: string) => void;
+}) {
+  return (
+    <li>
+      <label
+        className={`flex cursor-pointer items-start gap-2 rounded-xl border px-2.5 py-2 transition ${
+          checked
+            ? "border-ocean-500/40 bg-ocean-500/[0.07]"
+            : "border-ink-900/10 bg-paper-50 hover:bg-ink-900/[0.03]"
+        }`}
+      >
+        <input
+          type="checkbox"
+          data-testid="harness-card-checkbox"
+          checked={checked}
+          onChange={() => onToggle(card.id)}
+          className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-ocean-600"
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-xs font-semibold text-ink-800">
+            {card.frontMd}
+          </span>
+          <span className="mt-0.5 block truncate text-meta text-ink-500">
+            {card.backMd}
+          </span>
+          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-ink-400">
+            {isVocabCard(card) ? (
+              <>
+                <span className="rounded bg-ocean-500/10 px-1 text-ocean-700">单词本</span>
+                {(card.tags ?? [])
+                  .map((tag) => tag.trim())
+                  .filter((tag) => tag && !isVocabTag(tag))
+                  .slice(0, 3)
+                  .map((tag) => (
+                    <span key={tag} className="rounded bg-ink-900/[0.05] px-1 text-ink-500">
+                      {tag}
+                    </span>
+                  ))}
+              </>
+            ) : (
+              <span>{courseName}</span>
+            )}
+            {card.lapses > 0 && (
+              <span className="font-semibold text-vermilion-600">
+                遗忘 {card.lapses} 次
+              </span>
+            )}
+            {card.reps > 0 && <span>复习 {card.reps} 次</span>}
+          </span>
+        </span>
+      </label>
+    </li>
+  );
+});
+
 /**
  * Harness bridge: the student drops PDF pages / questions / flashcard lists
  * into a local queue; any MCP-capable harness on this computer (WorkBuddy,
@@ -130,7 +196,13 @@ export function HarnessPanel({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
-  const [cardFilter, setCardFilter] = useState<"all" | "vocab">("all");
+  // 单词本可能有上万张词卡：列表按窗口分批渲染（默认 50 张 + 加载更多），
+  // 避免一次性挂载上万行 DOM 把弹窗拖死；全选 / 发送仍作用于全量卡片。
+  const [cardLimit, setCardLimit] = useState(HARNESS_CARD_PAGE_SIZE);
+  // 单词本词卡与学科闪卡分两个范围：默认只列学科闪卡，只有单词本有卡时才默认落到单词本。
+  const [cardFilter, setCardFilter] = useState<"deck" | "vocab">(() =>
+    flashcards.some((card) => !isVocabCard(card)) ? "deck" : "vocab",
+  );
   const [instruction, setInstruction] = useState("");
   const [targetWorkerPreset, setTargetWorkerPreset] = useState("");
   const [customWorker, setCustomWorker] = useState("");
@@ -156,23 +228,38 @@ export function HarnessPanel({
     return map;
   }, [courses]);
 
+  const deckCards = useMemo(() => flashcards.filter((card) => !isVocabCard(card)), [flashcards]);
+  const vocabCards = useMemo(() => flashcards.filter((card) => isVocabCard(card)), [flashcards]);
+  const deckCardCount = deckCards.length;
+  const vocabCardCount = vocabCards.length;
+
   const sortedCards = useMemo(() => {
-    const base =
-      cardFilter === "vocab" ? flashcards.filter((card) => isVocabCard(card)) : flashcards;
+    const base = cardFilter === "vocab" ? vocabCards : deckCards;
     return [...base].sort((a, b) => {
       if (b.lapses !== a.lapses) return b.lapses - a.lapses;
       return b.createdAt.localeCompare(a.createdAt);
     });
-  }, [flashcards, cardFilter]);
-
-  const vocabCardCount = useMemo(
-    () => flashcards.filter((card) => isVocabCard(card)).length,
-    [flashcards],
+  }, [deckCards, vocabCards, cardFilter]);
+  const visibleCards = useMemo(
+    () => sortedCards.slice(0, cardLimit),
+    [sortedCards, cardLimit],
   );
+  const remainingCards = Math.max(0, sortedCards.length - visibleCards.length);
+
+  useEffect(() => {
+    // 切换范围或词卡数据刷新后，回到首批窗口，避免保留旧的大窗口。
+    setCardLimit(HARNESS_CARD_PAGE_SIZE);
+  }, [cardFilter, flashcards]);
+
+  useEffect(() => {
+    // 学科闪卡一张也没有（比如刚导入完词书）时自动切到「单词本」，免得默认停在一个空列表上。
+    if (cardFilter === "deck" && deckCardCount === 0 && vocabCardCount > 0) {
+      setCardFilter("vocab");
+    }
+  }, [cardFilter, deckCardCount, vocabCardCount]);
 
   const selectWeakVocabByHistory = () => {
-    const vocabCards = flashcards.filter((card) => isVocabCard(card));
-    if (vocabCards.length === 0) {
+    if (vocabCardCount === 0) {
       onToast("info", "单词本里还没有词卡，先导入词表或从文章提词");
       return;
     }
@@ -302,23 +389,36 @@ export function HarnessPanel({
     }
   };
 
-  const toggleCard = (cardId: string) => {
+  const toggleCard = useCallback((cardId: string) => {
     setSelectedIds((current) => {
       const next = new Set(current);
       if (next.has(cardId)) next.delete(cardId);
       else next.add(cardId);
       return next;
     });
-  };
+  }, []);
 
-  const allSelected = sortedCards.length > 0 && selectedIds.size === sortedCards.length;
+  let selectedInView = 0;
+  for (const card of sortedCards) {
+    if (selectedIds.has(card.id)) selectedInView += 1;
+  }
+  const allSelected = sortedCards.length > 0 && selectedInView === sortedCards.length;
   const toggleAll = () => {
-    setSelectedIds(allSelected ? new Set() : new Set(sortedCards.map((card) => card.id)));
+    // 全选 / 取消全选只作用在当前范围（学科闪卡或单词本），不影响另一范围已勾选的卡。
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (allSelected) {
+        for (const card of sortedCards) next.delete(card.id);
+      } else {
+        for (const card of sortedCards) next.add(card.id);
+      }
+      return next;
+    });
   };
 
   const handleSendCards = async () => {
     if (sending) return;
-    const ids = sortedCards.filter((card) => selectedIds.has(card.id)).map((card) => card.id);
+    const ids = flashcards.filter((card) => selectedIds.has(card.id)).map((card) => card.id);
     if (ids.length === 0) {
       onToast("info", "先勾选要交给 Harness 整理的闪卡");
       return;
@@ -505,7 +605,7 @@ export function HarnessPanel({
   };
 
   const renderFlashcards = () => {
-    if (sortedCards.length === 0) {
+    if (flashcards.length === 0) {
       return (
         <div className="rounded-2xl border border-dashed border-ink-900/15 bg-paper-100/60 px-4 py-6 text-center text-meta text-ink-500">
           还没有闪卡。先到「闪卡」标签新建几张，再回来发送给 Harness 补充背面或整理成体系。
@@ -515,7 +615,9 @@ export function HarnessPanel({
     return (
       <div className="space-y-3">
         <p className="text-meta leading-relaxed text-ink-500">
-          勾选需要 Harness 处理的闪卡（正面、背面与学习记录会一起提供给 Harness），可一键选用「近义词/相近词例句对比」或自定义要求。
+          {cardFilter === "vocab"
+            ? "勾选需要 Harness 处理的单词卡（单词、释义、例句与学习记录会一起提供给 Harness），可一键选用「近义词/相近词例句对比」或自定义要求。"
+            : "勾选需要 Harness 处理的学科闪卡（正面、背面与学习记录会一起提供给 Harness），可一键选用「近义词/相近词例句对比」或自定义要求。"}
         </p>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -527,14 +629,15 @@ export function HarnessPanel({
               >
                 <button
                   type="button"
-                  onClick={() => setCardFilter("all")}
+                  data-testid="harness-filter-deck"
+                  onClick={() => setCardFilter("deck")}
                   className={
-                    cardFilter === "all"
+                    cardFilter === "deck"
                       ? "rounded-md bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-800 shadow-sm"
                       : "rounded-md px-2 py-1 text-meta font-semibold text-ink-500"
                   }
                 >
-                  全部 ({flashcards.length})
+                  学科闪卡 ({deckCardCount})
                 </button>
                 <button
                   type="button"
@@ -572,53 +675,40 @@ export function HarnessPanel({
           </div>
           <span className="text-meta text-ink-500">已选 {selectedIds.size} 张</span>
         </div>
+        {sortedCards.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-ink-900/15 bg-paper-100/60 px-4 py-6 text-center text-meta text-ink-500">
+            {cardFilter === "deck"
+              ? "还没有学科闪卡。到「闪卡」标签新建几张；单词本的词卡请切到上方「单词本」范围发送。"
+              : "单词本里还没有词卡，先从单词本导入词表或从文章提词。"}
+          </div>
+        ) : (
         <ul
           className="max-h-[38vh] space-y-1.5 overflow-y-auto pr-1"
           data-testid="harness-flashcard-list"
         >
-          {sortedCards.map((card) => {
-            const checked = selectedIds.has(card.id);
-            return (
-              <li key={card.id}>
-                <label
-                  className={`flex cursor-pointer items-start gap-2 rounded-xl border px-2.5 py-2 transition ${
-                    checked
-                      ? "border-ocean-500/40 bg-ocean-500/[0.07]"
-                      : "border-ink-900/10 bg-paper-50 hover:bg-ink-900/[0.03]"
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    data-testid="harness-card-checkbox"
-                    checked={checked}
-                    onChange={() => toggleCard(card.id)}
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-ocean-600"
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-xs font-semibold text-ink-800">
-                      {card.frontMd}
-                    </span>
-                    <span className="mt-0.5 block truncate text-meta text-ink-500">
-                      {card.backMd}
-                    </span>
-                    <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-ink-400">
-                      <span>{courseNameById.get(card.courseId) ?? "未知课程"}</span>
-                      {isVocabCard(card) && (
-                        <span className="rounded bg-ocean-500/10 px-1 text-ocean-700">单词本</span>
-                      )}
-                      {card.lapses > 0 && (
-                        <span className="font-semibold text-vermilion-600">
-                          遗忘 {card.lapses} 次
-                        </span>
-                      )}
-                      {card.reps > 0 && <span>复习 {card.reps} 次</span>}
-                    </span>
-                  </span>
-                </label>
-              </li>
-            );
-          })}
+          {visibleCards.map((card) => (
+            <HarnessCardRow
+              key={card.id}
+              card={card}
+              checked={selectedIds.has(card.id)}
+              courseName={courseNameById.get(card.courseId) ?? "未知课程"}
+              onToggle={toggleCard}
+            />
+          ))}
         </ul>
+        )}
+        {sortedCards.length > 0 && remainingCards > 0 && (
+          <button
+            type="button"
+            data-testid="harness-card-load-more"
+            onClick={() => setCardLimit((limit) => limit + HARNESS_CARD_PAGE_SIZE)}
+            className="w-full rounded-xl border border-dashed border-ink-900/15 bg-paper-50 px-3 py-2 text-meta font-semibold text-ink-500 transition hover:border-ocean-500/35 hover:text-ocean-700"
+          >
+            加载更多（剩余 {remainingCards} 张，已显示 {visibleCards.length} / {sortedCards.length}）
+          </button>
+        )}
+        {sortedCards.length > 0 && (
+          <>
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="block">
             <span className="text-meta font-bold text-ink-600">指定处理 Harness（可选）</span>
@@ -704,6 +794,8 @@ export function HarnessPanel({
             {sending ? "发送中…" : `发送到待整理队列（${selectedIds.size}）`}
           </button>
         </div>
+          </>
+        )}
       </div>
     );
   };

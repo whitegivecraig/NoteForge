@@ -54,6 +54,8 @@ export const MOCK_BACKEND = `
     webdavUser: "",
     syncAttachments: true,
     aiProviders: [],
+    readingArticles: [],
+    readingTranslations: [],
     backups: [
       { fileName: "noteforge-backup-2026-12-26T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-26T10-00-00-000Z", kind: "bundle", bytes: 2900000000, createdAt: "2026-12-26T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 2, inkCount: 4 },
       { fileName: "noteforge-backup-2026-12-25T10-00-00-000Z", path: "/mock/backups/noteforge-backup-2026-12-25T10-00-00-000Z", kind: "bundle", bytes: 2800000000, createdAt: "2026-12-25T10:00:00.000Z", schemaVersion: 6, attachmentCount: 25, clipCount: 1, inkCount: 4 },
@@ -132,6 +134,11 @@ export const MOCK_BACKEND = `
   const qaPlatform = (() => {
     try { return window.localStorage.getItem("noteforge:qa-platform") || ""; } catch { return ""; }
   })();
+  // v2.3.5 更新推送策略：默认 silent（启动自动检查不会弹窗，不干扰其余用例）；
+  // 用例可在 localStorage 预置 noteforge:qa-update-policy=notice 验证启动提醒流程。
+  const qaUpdatePolicy = (() => {
+    try { return window.localStorage.getItem("noteforge:qa-update-policy") || ""; } catch { return ""; }
+  })();
   const info = {
     appVersion: "0.3.0", platform: qaPlatform || "windows", arch: "x86_64", dbPath: "/tmp/noteforge.db",
     sqliteVersion: "3.53.1", journalMode: "wal", walEnabled: true, foreignKeys: true,
@@ -154,6 +161,7 @@ export const MOCK_BACKEND = `
         assetName: "NoteForge_1.1.5_x64_en-US.msi",
         assetUrl: "https://github.com/whitegivecraig/NoteForge/releases/download/v1.1.5/NoteForge_1.1.5_x64_en-US.msi",
         assetSize: 11000000, publishedAt: "2026-12-28T08:00:00Z", platform: "windows",
+        policy: qaUpdatePolicy === "notice" ? "notice" : "silent",
       };
       case "open_external_url": {
         state.openedUrls = (state.openedUrls || []).concat([String(args?.url || "")]);
@@ -234,7 +242,21 @@ export const MOCK_BACKEND = `
       case "review_day_stats": return state.reviewDayStats;
       case "review_flashcard": {
         const c = state.flashcards.find((x) => x.id === args?.input?.id);
-        if (c) { c.reps += 1; c.state = 2; c.lastReview = new Date().toISOString(); c.due = new Date(Date.now() + 86400000).toISOString(); }
+        if (c) {
+          const shortMinutes = Number(args?.input?.shortIntervalMinutes || 0);
+          const rating = Number(args?.input?.rating || 3);
+          c.reps += 1;
+          c.state = shortMinutes > 0 ? 1 : 2;
+          c.scheduledDays = shortMinutes > 0 ? 0 : 1;
+          c.lastReview = new Date().toISOString();
+          c.due = new Date(
+            Date.now() + (shortMinutes > 0 ? shortMinutes * 60000 : 86400000),
+          ).toISOString();
+          if (rating === 1 && shortMinutes <= 0) {
+            c.state = 1;
+            c.due = new Date(Date.now() + 10 * 60000).toISOString();
+          }
+        }
         return c || null;
       }
       case "list_documents": return state.documents.filter((d) => !d.deletedAt).map((d) => ({ ...d, localAvailable: d.localAvailable !== false }));
@@ -267,6 +289,39 @@ export const MOCK_BACKEND = `
         if (!d) throw new Error("文档不存在");
         d.localAvailable = true;
         return { documentId: d.id, fileName: "book.pdf", bytes: 1024, message: "已从云端下载「" + d.title + "」（1.0 KB）" };
+      }
+      case "list_reading_library": return { articles: state.readingArticles || [], translations: state.readingTranslations || [] };
+      case "save_reading_articles": {
+        state.readingArticles = state.readingArticles || [];
+        for (const row of args?.rows || []) {
+          const idx = state.readingArticles.findIndex((r) => r.id === row.id);
+          const next = { ...row, deletedAt: null };
+          if (idx >= 0) {
+            if ((row.updatedAt ?? 0) >= (state.readingArticles[idx].updatedAt ?? 0)) state.readingArticles[idx] = next;
+          } else {
+            state.readingArticles.push(next);
+          }
+        }
+        return (args?.rows || []).length;
+      }
+      case "delete_reading_article": {
+        state.readingArticles = state.readingArticles || [];
+        const nowMs = Date.now();
+        const row = state.readingArticles.find((r) => r.id === args?.id && r.deletedAt == null);
+        if (!row) return 0;
+        row.deletedAt = nowMs;
+        row.updatedAt = Math.max(row.updatedAt || 0, nowMs);
+        return 1;
+      }
+      case "save_reading_translations": {
+        state.readingTranslations = state.readingTranslations || [];
+        for (const row of args?.rows || []) {
+          const idx = state.readingTranslations.findIndex((r) => r.id === row.id);
+          const next = { ...row, deletedAt: null };
+          if (idx >= 0) state.readingTranslations[idx] = next;
+          else state.readingTranslations.push(next);
+        }
+        return (args?.rows || []).length;
       }
       case "webdav_sync_now": return {
         merge: { coursesInserted: 0, coursesUpdated: 0, notesInserted: 0, notesUpdated: 0, flashcardsInserted: 0, flashcardsUpdated: 0, reviewLogsInserted: 0, skippedOlder: 0, changedRows: 0 },
@@ -430,14 +485,14 @@ export const MOCK_BACKEND = `
       }
       case "create_flashcard": {
         const input = args?.input || {};
-        const card = { id: "f-" + (state.flashcards.length + 1), courseId: input.courseId || "c1", noteId: input.noteId || null, excerptId: input.excerptId || null, frontMd: input.frontMd || "", backMd: input.backMd || "", sourceType: input.sourceType || "manual", tags: input.tags || [], state: 0, due: new Date().toISOString(), stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+        const card = { id: "f-" + (state.flashcards.length + 1), courseId: input.courseId || "c1", noteId: input.noteId || null, excerptId: input.excerptId || null, frontMd: input.frontMd || "", backMd: input.backMd || "", sourceType: input.sourceType || "manual", tags: input.tags || [], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
         state.flashcards.push(card);
         return card;
       }
       case "create_flashcards_batch": {
         const inputs = Array.isArray(args?.inputs) ? args.inputs : [];
         const created = inputs.map((input) => {
-          const card = { id: "f-" + (state.flashcards.length + 1), courseId: input.courseId || "c1", noteId: input.noteId || null, excerptId: input.excerptId || null, frontMd: input.frontMd || "", backMd: input.backMd || "", sourceType: input.sourceType || "manual", tags: input.tags || [], state: 0, due: new Date().toISOString(), stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+          const card = { id: "f-" + (state.flashcards.length + 1), courseId: input.courseId || "c1", noteId: input.noteId || null, excerptId: input.excerptId || null, frontMd: input.frontMd || "", backMd: input.backMd || "", sourceType: input.sourceType || "manual", tags: input.tags || [], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
           state.flashcards.push(card);
           return card;
         });

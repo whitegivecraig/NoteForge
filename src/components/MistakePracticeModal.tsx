@@ -242,7 +242,7 @@ export function MistakePracticeModal({
           cardId = created.id;
         } else if (created) {
           try {
-            const list = await api.listFlashcards(current.courseId);
+            const list = await api.listFlashcards(current.courseId, false, 20000);
             cardId = list.find((card) => card.noteId === current.id)?.id ?? null;
           } catch {
             cardId = null;

@@ -259,9 +259,17 @@ async function runLanSyncOnce(): Promise<DeviceSyncResult> {
     syncAttachments,
   );
   let mergeNote = "";
+  let exportWarnings: string[] = [];
   if (payload.remoteBundle && payload.remoteBundle.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(payload.remoteBundle) as SyncBundle;
+      // 电脑端导出同步包时若有坏行（如文本编码异常）被跳过，会在这里带回提示，
+      // 让用户知道是「部分异常数据被跳过」而不是整包同步失败。
+      if (Array.isArray(parsed.exportWarnings)) {
+        exportWarnings = parsed.exportWarnings.filter(
+          (item): item is string => typeof item === "string" && item.trim().length > 0,
+        );
+      }
       const report = await api.importSyncBundle(parsed);
       const changed = countBundleChanges(report);
       if (changed > 0) {
@@ -289,10 +297,14 @@ async function runLanSyncOnce(): Promise<DeviceSyncResult> {
     (payload.clipUploaded ?? 0) > 0 || (payload.clipDownloaded ?? 0) > 0
       ? `，笔记截图 上传 ${payload.clipUploaded ?? 0} / 下载 ${payload.clipDownloaded ?? 0}`
       : "";
+  const warnNote =
+    exportWarnings.length > 0
+      ? `，注意：电脑端同步包有异常数据被跳过（${exportWarnings.slice(0, 2).join("；")}${exportWarnings.length > 2 ? "…" : ""}）`
+      : "";
   return {
     ok: true,
-    message: `局域网同步完成：${describeLanSyncDocs(payload, syncAttachments)}，笔迹 上传 ${payload.uploaded ?? 0} / 下载 ${payload.downloaded ?? 0}${capNote}${clipNote}${mergeNote}`,
-    warnings: [],
+    message: `局域网同步完成：${describeLanSyncDocs(payload, syncAttachments)}，笔迹 上传 ${payload.uploaded ?? 0} / 下载 ${payload.downloaded ?? 0}${capNote}${clipNote}${mergeNote}${warnNote}`,
+    warnings: exportWarnings,
     dataChanged: true,
   };
 }

@@ -32,6 +32,8 @@ import {
   type PdfFindFocus,
 } from "../lib/pdfText";
 import { HandwritingCanvas, type DrawMode, type LineWidth } from "./HandwritingCanvas";
+import { PenBoxPanel, PEN_BOX_ICON, PEN_BOX_TOOL_ICONS } from "./PenBoxPanel";
+import { loadLastPen, saveLastPen, type PenBoxPen } from "../lib/penBox";
 import {
   mapContinuousNativeInkToPages,
   mapScratchNativeInkToPage,
@@ -65,7 +67,8 @@ import { useIsPhoneLayout } from "../lib/useMediaQuery";
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 import { ClipOverlay, type ClipRect } from "./reader/ClipOverlay";
-import { PdfPageItem } from "./reader/PdfPageItem";
+import { PdfInkModeContext, PdfPageItem, RENDER_WINDOW_RADIUS } from "./reader/PdfPageItem";
+import { isPageInRenderWindow } from "./reader/pdfRenderQueue";
 import { useSideWorkbench } from "./reader/useSideWorkbench";
 import { ReaderOverlays, ReaderSelectionPanels } from "./reader/ReaderOverlays";
 import {
@@ -184,11 +187,21 @@ export function DocumentReader({
   // this reader with initialTool="select" — the one Android PDF path allowed
   // to use text selection (高亮 / 摘录 / 生词本 / 问 AI).
   const [androidEnv] = useState(() => isAndroidPenOnlyEnv());
+  // v2.4.x：APK 的划词 WebView 改用与原生 Kotlin 手写页（NativeInkActivity）同一套界面——
+  // 48px 单行顶栏 + 48px 左侧笔栏（#FAF7F0 暖纸底、#142238 墨色、紧凑文字按钮）。
+  // 桌面端与内嵌分屏保持原有宽屏工具栏不变。
+  const androidKotlinChrome = androidEnv && !embedded;
   const [textSelectable] = useState(() => isSelectableTextDocument(document));
   const [penOnly] = useState(() => androidEnv && !textSelectable && initialTool !== "select");
   const [inkEnabled, setInkEnabled] = useState(() =>
     penOnly ? true : initialTool ? initialTool === "ink" : defaultInkModeForDocument(document),
   );
+  // v2.4.x：APK 划词模式（非手写）的顶栏不再放缩放百分比 / 页码 / 书签，
+  // 页码与书签统一收进左下角「页码 · 书签」折叠按钮，平时折叠、点开才展开。
+  const androidSelectChrome = androidKotlinChrome && !inkEnabled;
+  const [pageBookmarkOpen, setPageBookmarkOpen] = useState(false);
+  // v2.4.x 笔盒：划词页与 PDF 手写工具栏左栏的收藏笔面板（与原生 Kotlin 手写页共用同一份数据）。
+  const [penBoxOpen, setPenBoxOpen] = useState(false);
   // One-time usage hint shown when the reader was opened from the shelf's
   // 「划词 · 查找」 corner button, or when an Android text document starts in 划词.
   const [selectHintOpen, setSelectHintOpen] = useState(
@@ -209,14 +222,17 @@ export function DocumentReader({
   const enterSelectMode = () => {
     setInkEnabled(false);
     setClipMode(false);
+    setPenBoxOpen(false);
     setSelectedText("");
     selectionSnapshotRef.current = null;
   };
   const enterInkMode = () => {
     setInkEnabled(true);
     setClipMode(false);
+    setPenBoxOpen(false);
     setSelectedText("");
     selectionSnapshotRef.current = null;
+    setPageBookmarkOpen(false);
     try {
       window.getSelection()?.removeAllRanges();
     } catch {
@@ -235,16 +251,18 @@ export function DocumentReader({
   const [imageUrl, setImageUrl] = useState<string | null>(null);
 
   // Shared pen tool state for continuous multi-page PDF handwriting.
-  const [pdfToolMode, setPdfToolMode] = useState<DrawMode>("pen");
+  // 初始值读取上次用笔（与原生手写页同一套笔盒记忆）；没有记录时为 钢笔 / 墨黑 / 4。
+  const [pdfToolMode, setPdfToolMode] = useState<DrawMode>(() => loadLastPen()?.tool ?? "pen");
   const [inkRailHost, setInkRailHost] = useState<HTMLDivElement | null>(null);
   // v2.3.0 手机版：手写工具栏默认收起（避免窄屏被左笔栏占掉宽度），点「笔栏」按钮再展开；平板 / 桌面保持常显。
   const isPhoneLayout = useIsPhoneLayout();
   const [inkRailOpen, setInkRailOpen] = useState<boolean>(() => !isPhoneLayout);
   const inkRailVisible = !isPhoneLayout || inkRailOpen;
-  const [pdfToolColor, setPdfToolColor] = useState<string>("#142238");
-  const [pdfToolWidth, setPdfToolWidth] = useState<LineWidth>(4);
+  const [pdfToolColor, setPdfToolColor] = useState<string>(() => loadLastPen()?.color ?? "#142238");
+  const [pdfToolWidth, setPdfToolWidth] = useState<LineWidth>(() => loadLastPen()?.width ?? 4);
   // Real measured scroll-container width so PDFs never fall back to a stale 820px guess.
   const [containerWidth, setContainerWidth] = useState(0);
+  const containerWidthRef = useRef(0);
 
   // Side-by-side live typing note pane inside the reader (升级为「协同侧栏」：笔记 | AI 助教 | 闪卡).
   const [selectedText, setSelectedText] = useState("");
@@ -310,6 +328,86 @@ export function DocumentReader({
     document.fileType === "pdf" || /\.pdf$/i.test(document.filePath);
   const isEpub =
     document.fileType === "epub" || /\.epub$/i.test(document.filePath);
+  // v2.4.0：Android WebView 以「划词」模式打开 PDF 时，顶栏「手写」直接回跳原生压感手写页，
+  // 避免误进无压感的 WebView canvas 手写层造成两套手写割裂。
+  const canReturnToNativeInk =
+    androidEnv &&
+    isPdf &&
+    initialTool === "select" &&
+    typeof window !== "undefined" &&
+    (typeof (window as unknown as { NoteForgeNative?: { openInkWithPdf?: unknown } }).NoteForgeNative
+      ?.openInkWithPdf === "function" ||
+      typeof (
+        window as unknown as { NoteForgeNative?: { openInkWithPdfAtPage?: unknown } }
+      ).NoteForgeNative?.openInkWithPdfAtPage === "function");
+  // 回原生手写页前先落盘当前页码，再把原生手写页盖在上面；
+  // 刻意不调用 onClose()，让已加载好的 DocumentReader / pdf.js 实例热驻留，
+  // 下次从原生手写再点「划词」时底层直接就是已就绪的阅读器，0 闪回书架、0 重新读大 PDF。
+  // v2.4.x：划词页左侧笔栏（对齐原生 Kotlin 手写页 UI）点笔 / 线宽 / 颜色时，
+  // 通过 openInkWithPdfAtPagePreset 把预置一次性带给原生手写页（旧壳无此入口时退回普通回跳）。
+  const returnToNativeInk = useCallback(
+    (preset?: { tool?: "pen" | "highlighter" | "eraser"; color?: string; width?: number }) => {
+      try {
+        window.localStorage.setItem(`noteforge:reader-page:${document.id}`, String(pageNumber));
+      } catch {
+        // localStorage 不可用时仍继续回跳原生手写页
+      }
+      try {
+        const native = (
+          window as unknown as {
+            NoteForgeNative?: {
+              openInkWithPdfAtPagePreset?: (
+                docId: string,
+                title: string,
+                pageNumber: number,
+                pdfPath: string,
+                tool: string,
+                color: string,
+                width: number,
+              ) => void;
+              openInkWithPdfAtPage?: (
+                docId: string,
+                title: string,
+                pageNumber: number,
+                pdfPath: string,
+              ) => void;
+              openInkWithPdf?: (
+                docId: string,
+                title: string,
+                pageNumber: number,
+                pdfPath: string,
+              ) => void;
+            };
+          }
+        ).NoteForgeNative;
+        if (
+          preset &&
+          typeof native?.openInkWithPdfAtPagePreset === "function"
+        ) {
+          native.openInkWithPdfAtPagePreset(
+            document.id,
+            document.title,
+            pageNumber,
+            document.filePath,
+            preset.tool ?? "",
+            preset.color ?? "",
+            preset.width ?? -1,
+          );
+          return;
+        }
+        // 优先走强制落页入口：写入一次性 pending_force_page_* 契约，Book 与书签位置不同也精准回到当前页。
+        if (typeof native?.openInkWithPdfAtPage === "function") {
+          native.openInkWithPdfAtPage(document.id, document.title, pageNumber, document.filePath);
+        } else {
+          native?.openInkWithPdf?.(document.id, document.title, pageNumber, document.filePath);
+        }
+      } catch {
+        // 原生桥不可用时退回关闭
+        onClose();
+      }
+    },
+    [document.id, document.title, document.filePath, pageNumber, onClose],
+  );
 
   // Load synced Android native ink (`noteforge_ink/*.json`) so tablet handwriting
   // renders on top of desktop PDF / scratchbook pages (and enters clips & Harness).
@@ -687,29 +785,81 @@ export function DocumentReader({
   // resize / pane toggle snapped the page to center after the user parked it sideways.
   // Re-centering now only happens through the explicit "重置缩放 / 适应宽度" action.
 
+  // Paginated PDF pages are a flat, vertically ordered list that stays mounted for as long as
+  // the document is open, so cache the node list once instead of running querySelectorAll on
+  // every scroll event (deep in a 185-page book that meant thousands of DOM lookups per second).
+  const pdfPageElsRef = useRef<{ key: string; els: HTMLElement[] }>({ key: "", els: [] });
+  const anchorRafRef = useRef<number | null>(null);
+
   // Record which page (and how far into it) sits at the top of the viewport right now.
+  // The pages are stacked in reading order, so binary search the first/last page crossing the
+  // viewport top: O(log n) rect reads per call instead of walking all pages from page 1.
   const capturePdfAnchor = useCallback(() => {
     const el = containerRef.current;
     if (!el || !pdfDocRef.current) return;
-    const scRect = el.getBoundingClientRect();
-    const pages = el.querySelectorAll<HTMLElement>('[id^="nf-pdf-page-"]');
+    const key = `${document.id}:${totalPages}`;
+    if (
+      pdfPageElsRef.current.key !== key ||
+      pdfPageElsRef.current.els.length === 0 ||
+      !pdfPageElsRef.current.els[0].isConnected
+    ) {
+      pdfPageElsRef.current = {
+        key,
+        els: Array.from(el.querySelectorAll<HTMLElement>('[id^="nf-pdf-page-"]')),
+      };
+    }
+    const pages = pdfPageElsRef.current.els;
     if (pages.length === 0) return;
+    const scRect = el.getBoundingClientRect();
     const viewportTop = el.scrollTop;
-    let bestPage = 1;
-    let bestRatio = 0;
-    for (const pageEl of pages) {
-      const rect = pageEl.getBoundingClientRect();
-      if (rect.height <= 0) continue;
-      const top = rect.top - scRect.top + el.scrollTop;
+    let lo = 0;
+    let hi = pages.length - 1;
+    let bestIdx = -1;
+    let bestTop = 0;
+    let bestHeight = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const rect = pages[mid].getBoundingClientRect();
+      const top = rect.top - scRect.top + viewportTop;
       if (top <= viewportTop + 4) {
-        bestPage = Number(pageEl.id.replace("nf-pdf-page-", "")) || 1;
-        bestRatio = (viewportTop - top) / rect.height;
+        if (rect.height > 0) {
+          bestIdx = mid;
+          bestTop = top;
+          bestHeight = rect.height;
+        }
+        lo = mid + 1;
       } else {
-        break;
+        hi = mid - 1;
       }
     }
-    anchorRef.current = { page: bestPage, ratio: bestRatio };
-  }, []);
+    if (bestIdx < 0) {
+      anchorRef.current = { page: 1, ratio: 0 };
+      return;
+    }
+    const pageEl = pages[bestIdx];
+    const bestPage = Number(pageEl.id.replace("nf-pdf-page-", "")) || 1;
+    anchorRef.current = { page: bestPage, ratio: (viewportTop - bestTop) / bestHeight };
+  }, [document.id, totalPages]);
+
+  // Scroll events can fire several times per frame; coalesce anchor capture to one rAF per
+  // frame so smooth scrolling never pays synchronous layout reads on every event tick.
+  const scheduleCapturePdfAnchor = useCallback(() => {
+    if (anchorRafRef.current !== null) return;
+    anchorRafRef.current = window.requestAnimationFrame(() => {
+      anchorRafRef.current = null;
+      capturePdfAnchor();
+    });
+  }, [capturePdfAnchor]);
+
+  useEffect(
+    () => () => {
+      if (anchorRafRef.current !== null) {
+        window.cancelAnimationFrame(anchorRafRef.current);
+        anchorRafRef.current = null;
+      }
+    },
+    [],
+  );
 
   // Re-apply the captured anchor after page heights changed (runs before paint, so the
   // reader never flashes at a shifted position).
@@ -1009,29 +1159,69 @@ export function DocumentReader({
   const initialScrollTargetRef = useRef<number | null>(null);
 
   // Measure real scroll container width reliably (including window resize, split/note pane toggle).
+  // 首次测量立即生效（首屏不能等）；之后窗口拖动 / 侧栏切换统一走 160ms 防抖，
+  // 避免拖动 Windows 窗口时 1 秒几十次 setContainerWidth 引发全量页面重绘雪崩。
+  // 左侧笔栏已改为绝对定位悬浮，不再挤压阅读区宽度，因此依赖里不再需要 inkEnabled。
   useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    let debounceTimer = 0;
     const measure = () => {
       const w = containerRef.current?.clientWidth ?? 0;
-      if (w > 0) {
-        setContainerWidth((prev) => (Math.abs(prev - w) > 2 ? w : prev));
-      }
+      if (w <= 0) return;
+      if (Math.abs(containerWidthRef.current - w) <= 2) return;
+      containerWidthRef.current = w;
+      setContainerWidth(w);
     };
-    measure();
-    const raf = window.requestAnimationFrame(measure);
-    window.addEventListener("resize", measure);
-    const el = containerRef.current;
+    const scheduleMeasure = () => {
+      if (containerWidthRef.current === 0) {
+        measure();
+        return;
+      }
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = 0;
+        measure();
+      }, 220);
+    };
+    if (containerWidthRef.current === 0) measure();
+    const raf = window.requestAnimationFrame(scheduleMeasure);
+    window.addEventListener("resize", scheduleMeasure);
     const ro =
-      typeof ResizeObserver !== "undefined" && el
-        ? new ResizeObserver(() => measure())
-        : null;
-    if (ro && el) ro.observe(el);
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleMeasure) : null;
+    ro?.observe(el);
     return () => {
       window.cancelAnimationFrame(raf);
-      window.removeEventListener("resize", measure);
+      window.removeEventListener("resize", scheduleMeasure);
+      if (debounceTimer) window.clearTimeout(debounceTimer);
       ro?.disconnect();
     };
-  }, [loading, notePaneOpen, inkEnabled, embedded]);
+  }, [loading, embedded]);
   useEffect(() => {
+    if (!loading && pdfDocRef.current && initialPdfScrollDoneRef.current) {
+      // 热驻留复用场景（如 Android 从原生手写再次切回划词）：PDF 已就绪，直接跳到新页码，无需重载。
+      if (typeof initialPage === "number" && initialPage > 0) {
+        const clamped = Math.min(totalPages, Math.max(1, initialPage));
+        const el = window.document.getElementById(`nf-pdf-page-${clamped}`);
+        if (el) {
+          lastProgrammaticJumpRef.current = clamped;
+          suppressVisibleUntilRef.current = performance.now() + 700;
+          el.scrollIntoView({ behavior: "auto", block: "start" });
+          setPageNumber(clamped);
+          window.setTimeout(() => {
+            lastProgrammaticJumpRef.current = null;
+          }, 600);
+        } else {
+          setPageNumber(clamped);
+        }
+      }
+      // 顺带刷新原生手写笔迹，让刚刚在原生页画的新笔迹立刻可见。
+      void api
+        .readNativeInkStrokes(document.id, isPdf ? null : initialPage ?? pageNumber)
+        .then((raw) => setRawNativeInk(raw ? parseNativeInkPayload(raw) : []))
+        .catch(() => {});
+      return;
+    }
     initialPdfScrollDoneRef.current = false;
     const saved = initialPage ?? loadSavedPage(document.id);
     initialScrollTargetRef.current = saved > 1 ? saved : null;
@@ -1196,22 +1386,25 @@ export function DocumentReader({
     return () => window.clearTimeout(timer);
   }, [selectionNotice]);
 
-  const handleUndoLast = async (id: string) => {
+  const handleUndoLast = useCallback(async (id: string) => {
     await api.deleteAnnotation(id);
     setAnnotations((prev) => prev.filter((item) => item.id !== id));
-  };
+  }, []);
 
   // 文字高亮批注：点击高亮角标即可移除，不再「划上去就删不掉」。
-  const handleRemoveHighlight = async (id: string) => {
-    try {
-      await api.deleteAnnotation(id);
-      setAnnotations((prev) => prev.filter((item) => item.id !== id));
-      onToast?.("success", "已移除高亮批注");
-    } catch (err) {
-      setError(errorDetail(err));
-      onToast?.("error", `移除高亮失败：${errorDetail(err)}`);
-    }
-  };
+  const handleRemoveHighlight = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteAnnotation(id);
+        setAnnotations((prev) => prev.filter((item) => item.id !== id));
+        onToast?.("success", "已移除高亮批注");
+      } catch (err) {
+        setError(errorDetail(err));
+        onToast?.("error", `移除高亮失败：${errorDetail(err)}`);
+      }
+    },
+    [onToast],
+  );
 
   /**
  * Read the live DOM selection, snapshot its page + normalized rectangles, and
@@ -1234,7 +1427,10 @@ export function DocumentReader({
       return;
     }
     const range = sel.getRangeAt(0);
-    const text = sel.toString().trim();
+    const rawSelection = sel.toString();
+    // PDF 文字层里内嵌子集字体的私有区字形（如 MathType 的 PMExtra 括号）
+    // 没有可显示的字形，直接当选中文字存进错题/摘录会变成「□□」；统一走清洗。
+    const text = sanitizePdfText(rawSelection);
     const anchorNode = range.commonAncestorContainer;
     const anchorEl =
       anchorNode.nodeType === Node.ELEMENT_NODE
@@ -1290,13 +1486,15 @@ export function DocumentReader({
     // live: the 生词本 card stores it as the 语境例句 (context example).
     let context = "";
     try {
-      const block = selectionContextBlock(anchorEl, text.length + 40);
+      // 偏移量按原始选区长度算（DOM 文本里还带着私有区字形），落在清洗前的 block 文本上。
+      const rawLen = rawSelection.trim().length;
+      const block = selectionContextBlock(anchorEl, rawLen + 40);
       if (block.contains(range.startContainer) && block.contains(range.endContainer)) {
         const pre = window.document.createRange();
         pre.selectNodeContents(block);
         pre.setEnd(range.startContainer, range.startOffset);
         const start = pre.toString().length;
-        context = sliceSentenceAt(block.textContent ?? "", start, start + text.length);
+        context = sliceSentenceAt(block.textContent ?? "", start, start + rawLen);
       }
     } catch {
       context = "";
@@ -1505,7 +1703,7 @@ export function DocumentReader({
         const context = snap && snap.text === text ? snap.context : "";
         let cards: Awaited<ReturnType<typeof api.listFlashcards>> = [];
         try {
-          cards = await api.listFlashcards(null, false);
+          cards = await api.listFlashcards(null, false, 20000);
         } catch {
           cards = [];
         }
@@ -1573,7 +1771,7 @@ export function DocumentReader({
       String(raw ?? "")
         .replace(/^[^A-Za-z]+|[^A-Za-z'-]+$/g, "")
         .replace(/^['’-]+|['’-]+$/g, "");
-    const domSelection = (window.getSelection()?.toString() ?? "").trim();
+    const domSelection = sanitizePdfText(window.getSelection()?.toString() ?? "");
     let word = cleanWord(domSelection);
     if (!word || !isSingleEnglishWord(word)) {
       word = cleanWord(wordAtPoint(event.clientX, event.clientY));
@@ -1651,7 +1849,7 @@ export function DocumentReader({
     const key = vocabKeyFromFront(word);
     if (key) {
       void api
-        .listFlashcards(null, false)
+        .listFlashcards(null, false, 20000)
         .then((all) => {
           const exists = Array.isArray(all)
             ? all.some((card) => hasVocabTag(card.tags) && vocabKeyFromFront(card.frontMd) === key)
@@ -2586,6 +2784,68 @@ export function DocumentReader({
       }
     });
 
+  // 稳定传给 PdfPageItem 的 props（React.memo 依赖浅比较）：外部工具对象与两个回调不随每次
+  // 父组件重渲染产生新引用；截图目标 / 处理函数通过 ref 读取最新值，回调本身保持恒定。
+  const pdfExternalTool = useMemo(
+    () => ({ mode: pdfToolMode, color: pdfToolColor, lineWidth: pdfToolWidth }),
+    [pdfToolMode, pdfToolColor, pdfToolWidth],
+  );
+  const handlePdfToggleEraser = useCallback(() => {
+    setPdfToolMode((prev) => (prev === "eraser" ? "pen" : "eraser"));
+  }, []);
+  const pdfClipHandlersRef = useRef({
+    clipTarget,
+    sendClipRegionToHarness,
+    captureClipAsMistake,
+    captureClipRegion,
+  });
+  pdfClipHandlersRef.current = {
+    clipTarget,
+    sendClipRegionToHarness,
+    captureClipAsMistake,
+    captureClipRegion,
+  };
+  const handlePdfClipCaptured = useCallback((page: number, rect: ClipRect) => {
+    const handlers = pdfClipHandlersRef.current;
+    if (handlers.clipTarget === "harness") {
+      void handlers.sendClipRegionToHarness(page, rect);
+    } else if (handlers.clipTarget === "mistake") {
+      void handlers.captureClipAsMistake(page, rect);
+    } else {
+      void handlers.captureClipRegion(page, rect);
+    }
+  }, []);
+  // 桌面与平板端固定为左侧悬浮笔栏预留对称边距（96px = 左 48 + 右 48），
+  // 使 pdfPageTargetWidth 完全不依赖 inkEnabled / pdfInkRailVisible：
+  // 切换「划词 ↔ 手写」时页面宽度 0 变化，0 次 PDF canvas / TextLayer / 手写层重建，真正毫秒级切换。
+  // v2.4.x：Android 划词页在左侧显示与原生手写页同款的 48px 笔栏（划词高亮 + 笔 / 荧 / 擦 /
+  // 线宽 / 颜色），手机端同样为它预留左右对称边距，避免笔栏盖住 PDF 正文。
+  const showAndroidSelectRail =
+    androidKotlinChrome && isPdf && !inkEnabled && canReturnToNativeInk;
+  // v2.4.x 笔盒：选中收藏笔后同步选中态；Android 划词页再带工具 / 颜色 / 线宽预置回跳原生手写页。
+  const handlePenBoxPick = (pen: PenBoxPen) => {
+    setPdfToolMode(pen.tool);
+    setPdfToolColor(pen.color);
+    setPdfToolWidth(pen.width);
+    setPenBoxOpen(false);
+    if (showAndroidSelectRail) {
+      returnToNativeInk({ tool: pen.tool, color: pen.color, width: pen.width });
+    }
+  };
+  const pdfPageTargetWidth = useMemo(
+    () =>
+      Math.max(
+        260,
+        containerWidth -
+          (embedded ? 28 : isPhoneLayout && !showAndroidSelectRail ? 32 : 96),
+      ),
+    [containerWidth, embedded, isPhoneLayout, showAndroidSelectRail],
+  );
+  // 当前阅读页的 ref：传给 PdfPageItem 只用于渲染队列优先级与延迟回收判定；
+  // 引用恒定，翻页时不会让 180+ 个 memo 页面全部重渲染（布尔窗口状态才参与 props 比较）。
+  const pdfActivePageRef = useRef(pageNumber);
+  pdfActivePageRef.current = pageNumber;
+
   return (
     <div
       className={
@@ -2594,36 +2854,75 @@ export function DocumentReader({
           : "fixed inset-0 z-40 flex flex-col bg-paper-100"
       }
     >
-      <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-b border-ink-900/10 bg-paper-50 px-2.5 py-0.5 sm:px-3">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div
+        className={
+          androidKotlinChrome
+            ? "flex h-12 shrink-0 items-center border-b border-[rgba(20,34,56,0.094)] bg-[#FAF7F0] pl-2 pr-2.5"
+            : "flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-b border-ink-900/10 bg-paper-50 px-2.5 py-0.5 sm:px-3"
+        }
+      >
+        <div
+          className={
+            androidKotlinChrome
+              ? "flex min-w-0 flex-1 items-center"
+              : "flex min-w-0 flex-1 items-center gap-2"
+          }
+        >
           <button
             type="button"
             data-testid="reader-back-btn"
             onClick={onClose}
             aria-label="返回书架"
             title="返回书架"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-ink-700 transition hover:bg-ink-900/[0.06]"
+            className={
+              androidKotlinChrome
+                ? "nf-compact-btn inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-lg text-[26px] leading-none text-ink-900 active:bg-ink-900/[0.06]"
+                : "inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-ink-700 transition hover:bg-ink-900/[0.06]"
+            }
           >
-            <ChevronDownIcon className="h-4 w-4 rotate-90" />
+            {androidKotlinChrome ? (
+              <span aria-hidden="true">‹</span>
+            ) : (
+              <ChevronDownIcon className="h-4 w-4 rotate-90" />
+            )}
           </button>
-          <h3 className="truncate font-display text-sm font-bold text-ink-900">
+          <h3
+            className={
+              androidKotlinChrome
+                ? "ml-1 mr-2 min-w-14 flex-1 truncate text-[14px] font-bold text-ink-900"
+                : "truncate font-display text-sm font-bold text-ink-900"
+            }
+          >
             {document.title}
           </h3>
         </div>
 
         <div
           className={
-            embedded
-              ? "flex min-w-0 flex-wrap items-center justify-end gap-1.5"
-              : "flex min-w-0 shrink-0 basis-full flex-wrap items-center gap-1.5 lg:basis-auto"
+            androidKotlinChrome
+              ? "flex min-w-0 items-center gap-0.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              : embedded
+                ? "flex min-w-0 flex-wrap items-center justify-end gap-1.5"
+                : "flex min-w-0 shrink-0 basis-full flex-wrap items-center gap-1.5 lg:basis-auto"
           }
         >
-          <div className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-ink-900/15 bg-paper-50 px-1 text-xs">
+          {!androidSelectChrome && (
+          <div
+            className={
+              androidKotlinChrome
+                ? "inline-flex h-[30px] shrink-0 items-center rounded-lg border border-[rgba(20,34,56,0.10)] bg-white px-0.5 font-mono text-meta text-[#334155]"
+                : "inline-flex h-10 items-center gap-0.5 rounded-xl border border-ink-900/15 bg-paper-50 px-1 text-xs"
+            }
+          >
             <button
               type="button"
               disabled={zoom <= 0.5}
               onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-              className="nf-compact-btn inline-flex h-9 min-w-[32px] items-center justify-center px-1.5 font-semibold text-ink-700 disabled:opacity-40"
+              className={
+                androidKotlinChrome
+                  ? "nf-compact-btn inline-flex h-[28px] w-[26px] items-center justify-center text-[14px] font-semibold text-[#334155] disabled:opacity-40"
+                  : "nf-compact-btn inline-flex h-9 min-w-[32px] items-center justify-center px-1.5 font-semibold text-ink-700 disabled:opacity-40"
+              }
               title="缩小"
             >
               -
@@ -2637,7 +2936,11 @@ export function DocumentReader({
                   if (containerRef.current) containerRef.current.scrollLeft = 0;
                 });
               }}
-              className="nf-compact-btn inline-flex h-9 items-center justify-center px-1.5 font-mono text-meta text-ink-600"
+              className={
+                androidKotlinChrome
+                  ? "nf-compact-btn inline-flex h-[28px] min-w-[42px] items-center justify-center px-1 text-meta font-bold text-[#334155]"
+                  : "nf-compact-btn inline-flex h-9 items-center justify-center px-1.5 font-mono text-meta text-ink-600"
+              }
               title="重置缩放"
             >
               {Math.round(zoom * 100)}%
@@ -2646,12 +2949,17 @@ export function DocumentReader({
               type="button"
               disabled={zoom >= 2.5}
               onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
-              className="nf-compact-btn inline-flex h-9 min-w-[32px] items-center justify-center px-1.5 font-semibold text-ink-700 disabled:opacity-40"
+              className={
+                androidKotlinChrome
+                  ? "nf-compact-btn inline-flex h-[28px] w-[26px] items-center justify-center text-[14px] font-semibold text-[#334155] disabled:opacity-40"
+                  : "nf-compact-btn inline-flex h-9 min-w-[32px] items-center justify-center px-1.5 font-semibold text-ink-700 disabled:opacity-40"
+              }
               title="放大"
             >
               +
             </button>
           </div>
+          )}
           <button
             type="button"
             data-testid="reader-find-toggle"
@@ -2667,15 +2975,22 @@ export function DocumentReader({
             }}
             title="在文档里查找文字"
             aria-label="查找"
-            className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-meta font-semibold transition ${
-              findOpen
-                ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
-                : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
-            }`}
+            className={
+              androidKotlinChrome
+                ? `nf-compact-btn inline-flex h-[30px] shrink-0 items-center justify-center rounded-lg px-1.5 text-meta font-bold transition ${
+                    findOpen ? "text-[#B45309]" : "text-[#334155] active:bg-ink-900/[0.06]"
+                  }`
+                : `inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-meta font-semibold transition ${
+                    findOpen
+                      ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
+                      : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
+                  }`
+            }
           >
-            <SearchIcon className="h-4 w-4" />
-            <span className={embedded ? "hidden" : "hidden lg:inline"}>查找</span>
+            {!androidKotlinChrome && <SearchIcon className="h-4 w-4" />}
+            <span className={androidKotlinChrome ? "" : embedded ? "hidden" : "hidden md:inline"}>查找</span>
           </button>
+          {!androidSelectChrome && (
           <button
             type="button"
             data-testid="reader-bookmark-toggle"
@@ -2687,30 +3002,53 @@ export function DocumentReader({
             }}
             title="书签 / 手写页索引"
             aria-label={`书签${bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}`}
-            className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-meta font-semibold transition ${
-              bookmarksOpen
-                ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
-                : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
-            }`}
+            className={
+              androidKotlinChrome
+                ? `nf-compact-btn inline-flex h-[30px] shrink-0 items-center justify-center rounded-lg px-1.5 text-meta font-bold transition ${
+                    bookmarksOpen ? "text-[#B45309]" : "text-[#334155] active:bg-ink-900/[0.06]"
+                  }`
+                : `inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-meta font-semibold transition ${
+                    bookmarksOpen
+                      ? "border-amber-500/40 bg-amber-400/25 text-amber-900"
+                      : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
+                  }`
+            }
           >
-            <LayersIcon className="h-4 w-4" />
-            <span className={embedded ? "hidden" : "hidden lg:inline"}>
+            {!androidKotlinChrome && <LayersIcon className="h-4 w-4" />}
+            <span className={androidKotlinChrome ? "" : embedded ? "hidden" : "hidden md:inline"}>
               书签{bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}
             </span>
           </button>
+          )}
 
-          {totalPages > 1 && (
-            <div className="inline-flex h-10 items-center gap-1 rounded-xl border border-ink-900/15 bg-paper-50 px-2 text-xs">
+          {!androidSelectChrome && totalPages > 1 && (
+            <div
+              className={
+                androidKotlinChrome
+                  ? "inline-flex h-[30px] shrink-0 items-center rounded-lg border border-[rgba(20,34,56,0.10)] bg-white px-0.5 font-mono text-meta text-[#334155]"
+                  : "inline-flex h-10 items-center gap-1 rounded-xl border border-ink-900/15 bg-paper-50 px-2 text-xs"
+              }
+            >
               <button
                 type="button"
                 disabled={pageNumber <= 1}
                 onClick={() => jumpToPage(pageNumber - 1)}
-                className="nf-compact-btn inline-flex h-9 items-center justify-center px-2 font-semibold text-ink-700 disabled:opacity-40"
+                className={
+                  androidKotlinChrome
+                    ? "nf-compact-btn inline-flex h-[28px] w-[26px] items-center justify-center text-[18px] leading-none text-[#334155] disabled:opacity-40"
+                    : "nf-compact-btn inline-flex h-9 items-center justify-center px-2 font-semibold text-ink-700 disabled:opacity-40"
+                }
                 title="上一页 (←)"
                 aria-label="上一页"
               >
-                <span className={embedded ? "hidden" : "hidden text-xs lg:inline"}>上一页</span>
-                <ChevronDownIcon className={`h-4 w-4 rotate-90 ${embedded ? "inline" : "lg:hidden"}`} />
+                {androidKotlinChrome ? (
+                  <span aria-hidden="true">‹</span>
+                ) : (
+                  <>
+                    <span className={embedded ? "hidden" : "hidden text-xs lg:inline"}>上一页</span>
+                    <ChevronDownIcon className={`h-4 w-4 rotate-90 ${embedded ? "inline" : "lg:hidden"}`} />
+                  </>
+                )}
               </button>
               <input
                 type="number"
@@ -2724,38 +3062,86 @@ export function DocumentReader({
                   }
                 }}
                 aria-label="跳转页码"
-                className="nf-compact-input h-9 w-11 rounded-lg border border-ink-900/10 bg-paper-50 px-1 py-0 text-center font-mono text-meta text-ink-800"
+                className={
+                  androidKotlinChrome
+                    ? "nf-compact-input h-[26px] w-8 rounded-md border-0 bg-transparent px-0 py-0 text-center font-mono text-meta font-bold text-[#334155] focus:bg-paper-100"
+                    : "nf-compact-input h-9 w-11 rounded-lg border border-ink-900/10 bg-paper-50 px-1 py-0 text-center font-mono text-meta text-ink-800"
+                }
               />
-              <span className="font-mono text-meta text-ink-400">/ {totalPages}</span>
+              <span
+                className={
+                  androidKotlinChrome
+                    ? "px-0.5 text-meta font-bold text-[#334155]"
+                    : "font-mono text-meta text-ink-400"
+                }
+              >
+                / {totalPages}
+              </span>
               <button
                 type="button"
                 disabled={pageNumber >= totalPages}
                 onClick={() => jumpToPage(pageNumber + 1)}
-                className="nf-compact-btn inline-flex h-9 items-center justify-center px-2 font-semibold text-ink-700 disabled:opacity-40"
+                className={
+                  androidKotlinChrome
+                    ? "nf-compact-btn inline-flex h-[28px] w-[26px] items-center justify-center text-[18px] leading-none text-[#334155] disabled:opacity-40"
+                    : "nf-compact-btn inline-flex h-9 items-center justify-center px-2 font-semibold text-ink-700 disabled:opacity-40"
+                }
                 title="下一页 (→)"
                 aria-label="下一页"
               >
-                <span className={embedded ? "hidden" : "hidden text-xs lg:inline"}>下一页</span>
-                <ChevronDownIcon className={`h-4 w-4 -rotate-90 ${embedded ? "inline" : "lg:hidden"}`} />
+                {androidKotlinChrome ? (
+                  <span aria-hidden="true">›</span>
+                ) : (
+                  <>
+                    <span className={embedded ? "hidden" : "hidden text-xs lg:inline"}>下一页</span>
+                    <ChevronDownIcon className={`h-4 w-4 -rotate-90 ${embedded ? "inline" : "lg:hidden"}`} />
+                  </>
+                )}
               </button>
             </div>
           )}
 
           {!isEpub && !penOnly && (
+            androidKotlinChrome && canReturnToNativeInk ? (
+              // v2.4.x：APK 划词页顶部与原生 Kotlin 手写页同款——「划词」已在左侧笔栏高亮，
+              // 这里只留一个和「框选截图 / 交给 Harness」同样式的紧凑文字按钮「原生手写」回跳手写页。
+              <button
+                type="button"
+                data-testid="reader-native-ink-btn"
+                aria-label="原生手写"
+                onClick={() => returnToNativeInk()}
+                title="回到原生压感手写页继续批注（自动保留当前页码）"
+                className="nf-compact-btn inline-flex h-[30px] shrink-0 items-center justify-center rounded-lg px-1.5 text-meta font-bold text-[#334155] transition active:bg-ink-900/[0.06]"
+              >
+                原生手写
+              </button>
+            ) : (
             <div
               role="group"
               aria-label="阅读交互模式"
-              className="inline-flex min-h-10 items-center rounded-xl border border-ink-900/15 bg-paper-50 p-0.5 text-xs"
+              className={
+                androidKotlinChrome
+                  ? "inline-flex h-[30px] shrink-0 items-center rounded-lg border border-[rgba(20,34,56,0.10)] bg-white p-0.5 text-meta"
+                  : "inline-flex min-h-10 items-center rounded-xl border border-ink-900/15 bg-paper-50 p-0.5 text-xs"
+              }
             >
               <button
                 type="button"
                 aria-pressed={!inkEnabled}
                 onClick={() => enterSelectMode()}
-                className={`inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
-                  !inkEnabled
-                    ? "bg-ocean-500/15 text-ocean-700 shadow-sm"
-                    : "text-ink-500 hover:text-ink-800"
-                }`}
+                className={
+                  androidKotlinChrome
+                    ? `nf-compact-btn inline-flex h-[26px] items-center justify-center rounded-md px-2 font-bold transition ${
+                        !inkEnabled
+                          ? "bg-[rgba(61,93,130,0.10)] text-[#2F4F78] ring-1 ring-[rgba(61,93,130,0.20)]"
+                          : "text-[#475569]"
+                      }`
+                    : `inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
+                        !inkEnabled
+                          ? "bg-ocean-500/15 text-ocean-700 shadow-sm"
+                          : "text-ink-500 hover:text-ink-800"
+                      }`
+                }
                 title="拖拽选中 PDF 文字，然后高亮或存为摘录"
               >
                 划词
@@ -2763,18 +3149,30 @@ export function DocumentReader({
               <button
                 type="button"
                 aria-pressed={inkEnabled}
-                onClick={() => enterInkMode()}
-                className={`inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
-                  inkEnabled
-                    ? "bg-amber-400/25 text-amber-800 shadow-sm"
-                    : "text-ink-500 hover:text-ink-800"
-                }`}
-                title="在页面上用鼠标或触控笔手写批注"
+                aria-label={canReturnToNativeInk ? "原生手写" : "手写"}
+                onClick={() => (canReturnToNativeInk ? returnToNativeInk() : enterInkMode())}
+                className={
+                  androidKotlinChrome
+                    ? `nf-compact-btn inline-flex h-[26px] items-center justify-center gap-1 rounded-md px-2 font-bold transition ${
+                        inkEnabled ? "bg-ink-900 text-white" : "text-[#475569]"
+                      }`
+                    : `inline-flex h-9 items-center justify-center gap-1 rounded-[10px] px-3 font-semibold transition ${
+                        inkEnabled
+                          ? "bg-amber-400/25 text-amber-800 shadow-sm"
+                          : "text-ink-500 hover:text-ink-800"
+                      }`
+                }
+                title={
+                  canReturnToNativeInk
+                    ? "回到原生压感手写页继续批注（自动保留当前页码）"
+                    : "在页面上用鼠标或触控笔手写批注"
+                }
               >
-                <PenLineIcon className="h-4 w-4" />
-                手写
+                {!androidKotlinChrome && <PenLineIcon className="h-4 w-4" />}
+                {canReturnToNativeInk ? "原生手写" : "手写"}
               </button>
             </div>
+            )
           )}
 
           {isPdf && (
@@ -2785,16 +3183,21 @@ export function DocumentReader({
               onClick={() => void handleSendCurrentPageToReading()}
               title="本页精读：提取当前 PDF 页正文并带 原文 P.N 回跳送入英文精读"
               aria-label={sendingToReading ? "提取中…" : "本页精读"}
-              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-ocean-500/35 bg-ocean-500/10 text-xs font-semibold text-ocean-800 transition hover:bg-ocean-500/20 disabled:opacity-50 ${
-                embedded ? "w-10 px-0" : "w-10 px-0 lg:w-auto lg:px-3"
-              }`}
+              className={
+                androidKotlinChrome
+                  ? "nf-compact-btn inline-flex h-[30px] shrink-0 items-center justify-center gap-1 rounded-lg px-1.5 text-meta font-bold text-[#334155] transition active:bg-ink-900/[0.06] disabled:opacity-50"
+                  : `inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-ocean-500/35 bg-ocean-500/10 text-xs font-semibold text-ocean-800 transition hover:bg-ocean-500/20 disabled:opacity-50 ${
+                      embedded ? "w-10 px-0" : "w-10 px-0 md:w-auto md:px-2.5"
+                    }`
+              }
             >
-              {sendingToReading ? (
-                <LoaderIcon className="h-4 w-4 animate-spin" />
-              ) : (
-                <BookOpenIcon className="h-4 w-4" />
-              )}
-              <span className={embedded ? "hidden" : "hidden lg:inline"}>
+              {!androidKotlinChrome &&
+                (sendingToReading ? (
+                  <LoaderIcon className="h-4 w-4 animate-spin" />
+                ) : (
+                  <BookOpenIcon className="h-4 w-4" />
+                ))}
+              <span className={androidKotlinChrome ? "" : embedded ? "hidden" : "hidden md:inline"}>
                 {sendingToReading ? "提取中…" : "本页精读"}
               </span>
             </button>
@@ -2810,20 +3213,37 @@ export function DocumentReader({
               }}
               title="截图记笔记：点此拖拽框选（存为图片摘录 + 插入笔记），或长按页面 / Ctrl+Shift+S 进入；只存档为摘录，不会发给 Harness"
               aria-label={clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}
-              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition disabled:opacity-50 ${
-                embedded ? "w-10 px-0" : "w-10 px-0 lg:w-auto lg:px-3"
-              } ${
-                clipMode
-                  ? "border-amber-500/60 bg-amber-400/30 text-amber-900"
-                  : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
-              }`}
+              className={
+                androidKotlinChrome
+                  ? `nf-compact-btn inline-flex h-[30px] shrink-0 items-center justify-center rounded-lg px-1.5 text-meta font-bold transition disabled:opacity-50 ${
+                      clipMode ? "text-[#B45309]" : "text-[#334155] active:bg-ink-900/[0.06]"
+                    }`
+                  : `inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition disabled:opacity-50 ${
+                      embedded ? "w-10 px-0" : "w-10 px-0 md:w-auto md:px-2.5"
+                    } ${
+                      clipMode
+                        ? "border-amber-500/60 bg-amber-400/30 text-amber-900"
+                        : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
+                    }`
+              }
             >
-              {clipSaving ? (
-                <LoaderIcon className="h-4 w-4 animate-spin" />
-              ) : (
-                <CameraIcon className="h-4 w-4" />
-              )}
-              <span className={embedded ? "hidden" : "hidden lg:inline"}>{clipSaving ? "保存截图…" : clipMode ? "退出截图" : "截图记笔记"}</span>
+              {!androidKotlinChrome &&
+                (clipSaving ? (
+                  <LoaderIcon className="h-4 w-4 animate-spin" />
+                ) : (
+                  <CameraIcon className="h-4 w-4" />
+                ))}
+              <span className={androidKotlinChrome ? "" : embedded ? "hidden" : "hidden md:inline"}>
+                {clipSaving
+                  ? "保存截图…"
+                  : clipMode
+                    ? androidKotlinChrome
+                      ? "取消框选"
+                      : "退出截图"
+                    : androidKotlinChrome
+                      ? "框选截图"
+                      : "截图记笔记"}
+              </span>
             </button>
           )}
 
@@ -2834,16 +3254,23 @@ export function DocumentReader({
             onClick={() => void sendPageToHarness(pageNumber)}
             title="交给 Harness 整理：把当前页（含手写批注的整页截图与文字）放进待整理队列，由电脑上的 WorkBuddy / DeepSeek Harness 解题并写回笔记与闪卡；仅作为 Harness 任务截图，不写入你的摘录"
             aria-label={harnessSending ? "发送中…" : "交给 Harness"}
-            className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-emerald-600/30 bg-emerald-500/10 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50 ${
-              embedded ? "w-10 px-0" : "w-10 px-0 lg:w-auto lg:px-3"
-            }`}
+            className={
+              androidKotlinChrome
+                ? "nf-compact-btn inline-flex h-[30px] shrink-0 items-center justify-center rounded-lg px-1.5 text-meta font-bold text-[#334155] transition active:bg-ink-900/[0.06] disabled:opacity-50"
+                : `inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-emerald-600/30 bg-emerald-500/10 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-500/20 disabled:opacity-50 ${
+                    embedded ? "w-10 px-0" : "w-10 px-0 md:w-auto md:px-2.5"
+                  }`
+            }
           >
-            {harnessSending ? (
-              <LoaderIcon className="h-4 w-4 animate-spin" />
-            ) : (
-              <SparkleIcon className="h-4 w-4" />
-            )}
-            <span className={embedded ? "hidden" : "hidden lg:inline"}>{harnessSending ? "发送中…" : "交给 Harness"}</span>
+            {!androidKotlinChrome &&
+              (harnessSending ? (
+                <LoaderIcon className="h-4 w-4 animate-spin" />
+              ) : (
+                <SparkleIcon className="h-4 w-4" />
+              ))}
+            <span className={androidKotlinChrome ? "" : embedded ? "hidden" : "hidden md:inline"}>
+              {harnessSending ? "发送中…" : "交给 Harness"}
+            </span>
           </button>
 
           {!embedded && (
@@ -2857,17 +3284,25 @@ export function DocumentReader({
                 }
                 openSidePaneTab(sidePaneTab);
               }}
-              className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition lg:w-auto lg:px-3 ${
-                notePaneOpen
-                  ? "border-ink-900 bg-ink-900 text-paper-50"
-                  : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
-              }`}
+              className={
+                androidKotlinChrome
+                  ? `nf-compact-btn inline-flex h-[30px] shrink-0 items-center justify-center gap-1 rounded-lg px-1.5 text-meta font-bold transition ${
+                      notePaneOpen ? "text-ink-900" : "text-[#334155] active:bg-ink-900/[0.06]"
+                    }`
+                  : `inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-xl border px-0 text-xs font-semibold transition md:w-auto md:px-2.5 ${
+                      notePaneOpen
+                        ? "border-ink-900 bg-ink-900 text-paper-50"
+                        : "border-ink-900/15 bg-paper-50 text-ink-700 hover:bg-ink-900/[0.04]"
+                    }`
+              }
               title="在右侧打开协同侧栏：笔记 / AI 助教 / 闪卡"
               aria-label={notePaneOpen ? "收起分屏" : "协同分屏"}
               aria-pressed={notePaneOpen}
             >
-              <LayersIcon className="h-4 w-4" />
-              <span className="hidden lg:inline">{notePaneOpen ? "收起分屏" : "协同分屏"}</span>
+              {!androidKotlinChrome && <LayersIcon className="h-4 w-4" />}
+              <span className={androidKotlinChrome ? "" : "hidden md:inline"}>
+                {notePaneOpen ? "收起分屏" : androidKotlinChrome ? "分屏" : "协同分屏"}
+              </span>
             </button>
           )}
         </div>
@@ -2876,17 +3311,26 @@ export function DocumentReader({
       {selectHintOpen && !inkEnabled && !isEpub && (
         <div
           data-testid="reader-select-hint"
-          className="mx-2 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ocean-500/30 bg-ocean-500/10 px-3 py-2 text-xs text-ocean-900"
+          className={
+            androidKotlinChrome
+              ? "mx-2 mt-2 flex items-center justify-between gap-2 rounded-lg border border-[rgba(20,34,56,0.10)] bg-[#FAF7F0] px-2.5 py-1.5 text-meta text-[#334155]"
+              : "mx-2 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ocean-500/30 bg-ocean-500/10 px-3 py-2 text-xs text-ocean-900"
+          }
         >
           <span className="min-w-0 flex-1">
-            划词模式：长按或拖选页面里的文字，就能「高亮标注」「存为摘录」「加入生词本」「收错题」或「问 AI」；「查找」搜全书关键词，「手写」切到笔迹批注。
+            划词模式：长按或拖选页面里的文字，就能「高亮标注」「存为摘录」「加入生词本」「收错题」或「问 AI」；「查找」搜全书关键词，
+            {androidKotlinChrome && canReturnToNativeInk ? "「原生手写」切到笔迹批注。" : "「手写」切到笔迹批注。"}
           </span>
           <button
             type="button"
             onClick={() => setSelectHintOpen(false)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-ocean-500/30 bg-paper-50/80 px-2 py-1 text-meta font-semibold text-ocean-800 hover:bg-paper-50"
+            className={
+              androidKotlinChrome
+                ? "nf-compact-btn inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[rgba(20,34,56,0.10)] bg-white px-2 text-meta font-bold text-[#334155]"
+                : "inline-flex shrink-0 items-center gap-1 rounded-lg border border-ocean-500/30 bg-paper-50/80 px-2 py-1 text-meta font-semibold text-ocean-800 hover:bg-paper-50"
+            }
           >
-            <XIcon className="h-3.5 w-3.5" />
+            {!androidKotlinChrome && <XIcon className="h-3.5 w-3.5" />}
             知道了
           </button>
         </div>
@@ -2934,10 +3378,161 @@ export function DocumentReader({
           {/* 独立浮层承载划词操作栏与提示，避免增减 DOM 高度导致阅读器滚动区抖动。 */}
           <ReaderSelectionPanels {...{ selectedText, selectionNotice, savingSelection, handleSaveHighlight, handleSaveExcerpt, penOnly, askAiAboutSelection, vocabOpen, openVocabDraft, selectionMistakeSaving, selectionMistakeOpen, setSelectionMistakeOpen, setVocabOpen, closeQuickLookup, quickLookupMode, quickLookupLoading, runQuickLookup, quickLookupOpen, quickLookupResult, quickLookupError, quickTranslation, selectionMistakeReason, setSelectionMistakeReason, pageNumber, handleSaveSelectionMistake, vocabWord, closeVocabDraft, vocabDuplicate, setVocabWord, vocabPhonetic, setVocabPhonetic, vocabMeaning, setVocabMeaning, vocabRoots, setVocabRoots, vocabSentence, setVocabSentence, vocabPage, vocabAiBusy, vocabSaving, runVocabAiComplete, handleSaveVocab, vocabNotice }} />
           <div ref={setInkRailHost} className="contents" />
+          {/* v2.4.x：Android 划词页左侧笔栏——与原生 Kotlin 手写页（NativeInkActivity.buildToolRail）
+              同一套顺序与视觉：划词（蓝灰胶囊）→ 笔 / 荧 / 擦 → 线宽 → 颜色 → 撤销 / 重做 / 清空。
+              点笔 / 荧 / 擦 / 线宽 / 颜色直接经原生桥回跳手写页并带上所选预置（同页精准落页）。 */}
+          {pdfDocRef.current && showAndroidSelectRail && (
+            <aside
+              aria-label="划词工具栏"
+              className="absolute bottom-0 left-0 top-0 z-20 flex w-12 flex-col items-center overflow-y-auto border-r border-[rgba(20,34,56,0.094)] bg-[#FAF7F0] py-2.5"
+            >
+              <button
+                type="button"
+                title="划词"
+                aria-label="划词"
+                aria-pressed={true}
+                className="nf-compact-btn grid h-9 w-[38px] shrink-0 place-items-center rounded-lg bg-[rgba(61,93,130,0.10)] text-meta font-bold text-[#2F4F78] ring-1 ring-[rgba(61,93,130,0.20)]"
+              >
+                划词
+              </button>
+              <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-[rgba(20,34,56,0.094)]" aria-hidden="true" />
+              {(
+                [
+                  { id: "pen", label: "钢笔" },
+                  { id: "highlighter", label: "荧光笔" },
+                  { id: "eraser", label: "橡皮擦" },
+                ] as const
+              ).map((tool) => (
+                <button
+                  key={tool.id}
+                  type="button"
+                  title={tool.label}
+                  aria-label={tool.label}
+                  aria-pressed={pdfToolMode === tool.id}
+                  onClick={() => {
+                    setPdfToolMode(tool.id);
+                    setPenBoxOpen(false);
+                    saveLastPen({ tool: tool.id, color: pdfToolColor, width: pdfToolWidth });
+                    returnToNativeInk({ tool: tool.id });
+                  }}
+                  className={`nf-compact-btn mb-1.5 flex h-11 w-10 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg font-bold transition ${
+                    pdfToolMode === tool.id
+                      ? "bg-ink-900 text-white shadow-sm"
+                      : "text-[#475569] hover:bg-ink-900/[0.06]"
+                  }`}
+                >
+                  <img
+                    src={PEN_BOX_TOOL_ICONS[tool.id]}
+                    alt=""
+                    draggable={false}
+                    className={`h-[22px] w-[22px] object-contain ${
+                      pdfToolMode === tool.id ? "brightness-0 invert" : ""
+                    }`}
+                  />
+                  <span className="text-[9px] leading-none">{tool.label}</span>
+                </button>
+              ))}
+              <button
+                type="button"
+                data-testid="pen-box-open"
+                title="笔盒：收藏与自定义常用笔"
+                aria-label="笔盒"
+                aria-expanded={penBoxOpen}
+                onClick={() => setPenBoxOpen((open) => !open)}
+                className={`nf-compact-btn mb-1.5 flex h-11 w-10 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg font-bold transition ${
+                  penBoxOpen
+                    ? "bg-ink-900 text-white shadow-sm"
+                    : "text-[#475569] hover:bg-ink-900/[0.06]"
+                }`}
+              >
+                <img
+                  src={PEN_BOX_ICON}
+                  alt=""
+                  draggable={false}
+                  className={`h-[22px] w-[22px] object-contain ${penBoxOpen ? "brightness-0 invert" : ""}`}
+                />
+                <span className="text-[9px] leading-none">笔盒</span>
+              </button>
+              <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-[rgba(20,34,56,0.094)]" aria-hidden="true" />
+              {([2, 4, 8] as const).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  title={`线宽 ${w}`}
+                  aria-label={`线宽 ${w}`}
+                  aria-pressed={pdfToolWidth === w}
+                  onClick={() => {
+                    setPdfToolWidth(w);
+                    saveLastPen({ tool: pdfToolMode, color: pdfToolColor, width: w });
+                    returnToNativeInk({ width: w });
+                  }}
+                  className={`nf-compact-btn mb-1 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-lg transition ${
+                    pdfToolWidth === w ? "bg-white shadow-sm ring-1 ring-ink-900/20" : "hover:bg-ink-900/[0.04]"
+                  }`}
+                >
+                  <span
+                    className="block rounded-full bg-ink-900"
+                    style={{ width: w * 1.8 + 3, height: w * 1.8 + 3 }}
+                  />
+                </button>
+              ))}
+              <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-[rgba(20,34,56,0.094)]" aria-hidden="true" />
+              {["#142238", "#a8422d", "#3d5d82", "#f59e0b"].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  title={c}
+                  aria-label={c}
+                  aria-pressed={pdfToolColor === c}
+                  onClick={() => {
+                    setPdfToolColor(c);
+                    saveLastPen({ tool: pdfToolMode, color: c, width: pdfToolWidth });
+                    returnToNativeInk({ color: c });
+                  }}
+                  className={`nf-compact-btn mb-2.5 h-[26px] w-[26px] shrink-0 rounded-full transition ${
+                    pdfToolColor === c ? "border-[3px] border-ink-900" : "border border-black/15 hover:border-ink-900/35"
+                  }`}
+                  style={{ backgroundColor: c }}
+                />
+              ))}
+              <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-[rgba(20,34,56,0.094)]" aria-hidden="true" />
+              <button
+                type="button"
+                disabled
+                title="撤销（回到原生手写后可用）"
+                aria-label="撤销"
+                className="nf-compact-btn mb-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[14px] font-bold text-[#475569] opacity-35"
+              >
+                ↶
+              </button>
+              <button
+                type="button"
+                disabled
+                title="重做（回到原生手写后可用）"
+                aria-label="重做"
+                className="nf-compact-btn mb-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[14px] font-bold text-[#475569] opacity-35"
+              >
+                ↷
+              </button>
+              <button
+                type="button"
+                disabled
+                title="清空（回到原生手写后可用）"
+                aria-label="清空本页"
+                className="nf-compact-btn grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[14px] font-bold text-[#475569] opacity-35"
+              >
+                清
+              </button>
+            </aside>
+          )}
           {pdfDocRef.current && inkEnabled && inkRailVisible && (
             <aside
               aria-label="PDF 手写工具栏"
-              className="flex w-12 shrink-0 flex-col items-center overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-2.5"
+              className={
+                androidKotlinChrome
+                  ? "absolute bottom-0 left-0 top-0 z-20 flex w-12 flex-col items-center overflow-y-auto border-r border-[rgba(20,34,56,0.094)] bg-[#FAF7F0] py-2.5"
+                  : "absolute bottom-0 left-0 top-0 z-20 flex w-12 flex-col items-center overflow-y-auto border-r border-ink-900/10 bg-paper-50 py-2.5 shadow-sm"
+              }
             >
               {/* 与 Android 原生手写页 / 文本阅读器的左侧笔栏同一套顺序与样式：
                   划词（仅非 Android 纯手写环境）→ 笔 / 荧 / 擦 → 线宽 → 颜色。 */}
@@ -2949,7 +3544,11 @@ export function DocumentReader({
                     aria-label="划词"
                     aria-pressed={false}
                     onClick={() => enterSelectMode()}
-                    className="nf-compact-btn grid h-9 w-[38px] shrink-0 place-items-center rounded-lg bg-ink-500/10 text-[10.5px] font-bold text-ink-600 ring-1 ring-ink-500/20 transition hover:bg-ink-500/15"
+                    className={
+                      androidKotlinChrome
+                        ? "nf-compact-btn grid h-9 w-[38px] shrink-0 place-items-center rounded-lg bg-[rgba(61,93,130,0.10)] text-meta font-bold text-[#2F4F78] ring-1 ring-[rgba(61,93,130,0.20)] transition hover:bg-[rgba(61,93,130,0.16)]"
+                        : "nf-compact-btn grid h-9 w-[38px] shrink-0 place-items-center rounded-lg bg-ink-500/10 text-[10.5px] font-bold text-ink-600 ring-1 ring-ink-500/20 transition hover:bg-ink-500/15"
+                    }
                   >
                     划词
                   </button>
@@ -2958,9 +3557,9 @@ export function DocumentReader({
               )}
               {(
                 [
-                  { id: "pen", label: "钢笔", short: "笔" },
-                  { id: "highlighter", label: "荧光笔", short: "荧" },
-                  { id: "eraser", label: "橡皮擦", short: "擦" },
+                  { id: "pen", label: "钢笔" },
+                  { id: "highlighter", label: "荧光笔" },
+                  { id: "eraser", label: "橡皮擦" },
                 ] as const
               ).map((tool) => (
                 <button
@@ -2969,16 +3568,49 @@ export function DocumentReader({
                   title={tool.label}
                   aria-label={tool.label}
                   aria-pressed={pdfToolMode === tool.id}
-                  onClick={() => setPdfToolMode(tool.id)}
-                  className={`nf-compact-btn mb-1.5 grid h-9 w-9 shrink-0 place-items-center rounded-lg text-[13px] font-bold transition ${
+                  onClick={() => {
+                    setPdfToolMode(tool.id);
+                    setPenBoxOpen(false);
+                    saveLastPen({ tool: tool.id, color: pdfToolColor, width: pdfToolWidth });
+                  }}
+                  className={`nf-compact-btn mb-1.5 flex h-11 w-10 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg font-bold transition ${
                     pdfToolMode === tool.id
                       ? "bg-ink-900 text-paper-50 shadow-sm"
                       : "text-ink-500 hover:bg-ink-900/[0.06]"
                   }`}
                 >
-                  {tool.short}
+                  <img
+                    src={PEN_BOX_TOOL_ICONS[tool.id]}
+                    alt=""
+                    draggable={false}
+                    className={`h-[22px] w-[22px] object-contain ${
+                      pdfToolMode === tool.id ? "brightness-0 invert" : ""
+                    }`}
+                  />
+                  <span className="text-[9px] leading-none">{tool.label}</span>
                 </button>
               ))}
+              <button
+                type="button"
+                data-testid="pen-box-open"
+                title="笔盒：收藏与自定义常用笔"
+                aria-label="笔盒"
+                aria-expanded={penBoxOpen}
+                onClick={() => setPenBoxOpen((open) => !open)}
+                className={`nf-compact-btn mb-1.5 flex h-11 w-10 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg font-bold transition ${
+                  penBoxOpen
+                    ? "bg-ink-900 text-paper-50 shadow-sm"
+                    : "text-ink-500 hover:bg-ink-900/[0.06]"
+                }`}
+              >
+                <img
+                  src={PEN_BOX_ICON}
+                  alt=""
+                  draggable={false}
+                  className={`h-[22px] w-[22px] object-contain ${penBoxOpen ? "brightness-0 invert" : ""}`}
+                />
+                <span className="text-[9px] leading-none">笔盒</span>
+              </button>
               <div className="mb-2.5 mt-1.5 h-px w-6 shrink-0 bg-ink-900/10" aria-hidden="true" />
               {([2, 4, 8] as const).map((w) => (
                 <button
@@ -2987,7 +3619,10 @@ export function DocumentReader({
                   title={`线宽 ${w}`}
                   aria-label={`线宽 ${w}`}
                   aria-pressed={pdfToolWidth === w}
-                  onClick={() => setPdfToolWidth(w)}
+                  onClick={() => {
+                    setPdfToolWidth(w);
+                    saveLastPen({ tool: pdfToolMode, color: pdfToolColor, width: w });
+                  }}
                   className={`nf-compact-btn mb-1 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-lg transition ${
                     pdfToolWidth === w ? "bg-paper-50 shadow-sm ring-1 ring-ink-900/20" : "hover:bg-ink-900/[0.04]"
                   }`}
@@ -3006,7 +3641,10 @@ export function DocumentReader({
                   title={c}
                   aria-label={c}
                   aria-pressed={pdfToolColor === c}
-                  onClick={() => setPdfToolColor(c)}
+                  onClick={() => {
+                    setPdfToolColor(c);
+                    saveLastPen({ tool: pdfToolMode, color: c, width: pdfToolWidth });
+                  }}
                   className={`nf-compact-btn mb-2.5 h-[26px] w-[26px] shrink-0 rounded-full transition ${
                     pdfToolColor === c ? "border-[3px] border-ink-900" : "border border-black/15 hover:border-ink-900/35"
                   }`}
@@ -3014,6 +3652,107 @@ export function DocumentReader({
                 />
               ))}
             </aside>
+          )}
+
+          {/* v2.4.x 笔盒面板：划词页 / 手写工具栏共用的收藏笔浮层（与原生 Kotlin 手写页共用同一份数据）。 */}
+          <PenBoxPanel
+            open={penBoxOpen}
+            current={{ tool: pdfToolMode, color: pdfToolColor, width: pdfToolWidth }}
+            onPick={handlePenBoxPick}
+            onClose={() => setPenBoxOpen(false)}
+          />
+
+          {/* v2.4.x：APK 划词模式左下角「页码 · 书签」折叠按钮——平时折叠不占顶栏，
+              点开后在按钮上方展开页码跳转与书签入口（书签仍打开原有书签 / 手写页索引面板）。 */}
+          {androidSelectChrome && (
+            <div
+              className={`absolute bottom-3 z-30 ${
+                showAndroidSelectRail ? "left-14" : "left-2"
+              }`}
+            >
+              {pageBookmarkOpen && (
+                <div className="mb-2 flex w-max flex-col gap-1.5 rounded-xl border border-[rgba(20,34,56,0.10)] bg-[#FAF7F0] p-2 shadow-lift">
+                  {totalPages > 1 && (
+                    <div className="inline-flex h-[32px] items-center rounded-lg border border-[rgba(20,34,56,0.10)] bg-white px-0.5 font-mono text-meta text-[#334155]">
+                      <button
+                        type="button"
+                        disabled={pageNumber <= 1}
+                        onClick={() => jumpToPage(pageNumber - 1)}
+                        className="nf-compact-btn inline-flex h-[28px] w-[28px] items-center justify-center text-[18px] leading-none text-[#334155] disabled:opacity-40"
+                        title="上一页 (←)"
+                        aria-label="上一页"
+                      >
+                        <span aria-hidden="true">‹</span>
+                      </button>
+                      <input
+                        type="number"
+                        min={1}
+                        max={totalPages}
+                        value={pageNumber}
+                        onChange={(e) => {
+                          const val = Number.parseInt(e.target.value, 10);
+                          if (Number.isFinite(val)) {
+                            jumpToPage(val);
+                          }
+                        }}
+                        aria-label="跳转页码"
+                        className="nf-compact-input h-[26px] w-9 rounded-md border-0 bg-transparent px-0 py-0 text-center font-mono text-meta font-bold text-[#334155] focus:bg-paper-100"
+                      />
+                      <span className="px-0.5 text-meta font-bold text-[#334155]">/ {totalPages}</span>
+                      <button
+                        type="button"
+                        disabled={pageNumber >= totalPages}
+                        onClick={() => jumpToPage(pageNumber + 1)}
+                        className="nf-compact-btn inline-flex h-[28px] w-[28px] items-center justify-center text-[18px] leading-none text-[#334155] disabled:opacity-40"
+                        title="下一页 (→)"
+                        aria-label="下一页"
+                      >
+                        <span aria-hidden="true">›</span>
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="reader-bookmark-toggle"
+                    aria-pressed={bookmarksOpen}
+                    onClick={() => {
+                      setBookmarksOpen((open) => !open);
+                      setFindOpen(false);
+                      setFindFocus(null);
+                      setPageBookmarkOpen(false);
+                    }}
+                    title="书签 / 手写页索引"
+                    aria-label={`书签${bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}`}
+                    className={`nf-compact-btn inline-flex h-[32px] items-center justify-center gap-1 rounded-lg border border-[rgba(20,34,56,0.10)] bg-white px-2 text-meta font-bold transition ${
+                      bookmarksOpen ? "text-[#B45309]" : "text-[#334155] active:bg-ink-900/[0.06]"
+                    }`}
+                  >
+                    <LayersIcon className="h-3.5 w-3.5" />
+                    书签{bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                data-testid="reader-page-bookmark-toggle"
+                aria-expanded={pageBookmarkOpen}
+                aria-label="页码与书签"
+                onClick={() => setPageBookmarkOpen((open) => !open)}
+                className={`inline-flex h-10 items-center gap-1.5 rounded-full border px-3 text-meta font-bold shadow-lift backdrop-blur transition ${
+                  pageBookmarkOpen
+                    ? "border-ink-900 bg-ink-900 text-white"
+                    : "border-[rgba(20,34,56,0.12)] bg-white/95 text-[#334155]"
+                }`}
+              >
+                <span>页码 · 书签</span>
+                <span
+                  aria-hidden="true"
+                  className={`text-[12px] leading-none transition-transform ${pageBookmarkOpen ? "rotate-180" : ""}`}
+                >
+                  ▴
+                </span>
+              </button>
+            </div>
           )}
 
           {/* 独立悬浮底栏展示 OCR 进度/重试提示，避免改变滚动区高度引发页面闪烁。 */}
@@ -3050,7 +3789,7 @@ export function DocumentReader({
           <div
             ref={containerRef}
             data-testid="reader-scroll"
-            onScroll={capturePdfAnchor}
+            onScroll={scheduleCapturePdfAnchor}
             onPointerDown={handleReaderPointerDown}
             onPointerMove={handleReaderPointerMove}
             onPointerUp={handleReaderPointerUp}
@@ -3083,65 +3822,58 @@ export function DocumentReader({
               }}
             >
             {pdfDocRef.current ? (
-              <div className="flex flex-col items-center gap-4 px-2 py-4">
+              <PdfInkModeContext.Provider value={inkEnabled}>
+              <div
+                data-pdf-ink-mode={inkEnabled ? "true" : "false"}
+                className="flex flex-col items-center gap-4 px-2 py-4"
+              >
                 {containerWidth > 0 &&
-                  Array.from({ length: totalPages }, (_, i) => i + 1).map((pNum) => {
-                    const baseW = Math.max(
-                      260,
-                      containerWidth - (embedded ? 28 : 48),
-                    );
-                    return (
-                      <PdfPageItem
-                        key={`${document.id}-${pNum}`}
-                        documentId={document.id}
-                        pdf={pdfDocRef.current!}
-                        pageNumber={pNum}
-                        activePage={pageNumber}
-                        targetWidth={baseW}
-                        zoom={zoom}
-                        inkEnabled={inkEnabled}
-                        clipMode={clipMode}
-                        clipHint={
-                          clipTarget === "harness"
-                            ? "拖拽框选要发给 Harness 的区域"
-                            : clipTarget === "mistake"
-                              ? "拖拽框选要收入错题本的区域"
-                              : "拖拽框选要记入笔记的区域"
-                        }
-                        estimatedHeight={Math.round(baseW * (pageAspects[pNum] ?? pdfAspect))}
-                        annotations={annotations}
-                        readonlyStrokes={nativeInkByPage?.get(pNum)}
-                        onEraseNativeStroke={handleEraseNativeStroke}
-                        externalTool={{
-                          mode: pdfToolMode,
-                          color: pdfToolColor,
-                          lineWidth: pdfToolWidth,
-                        }}
-                        onStrokeSaved={onPdfStrokeSaved}
-                        onPageAnnotationsCleared={onPdfPageAnnotationsCleared}
-                        onUndoLast={handleUndoLast}
-                        onRemoveHighlight={handleRemoveHighlight}
-                        onBecameVisible={handlePageBecameVisible}
-                        onClipCaptured={(page, rect) => {
-                          if (clipTarget === "harness") {
-                            void sendClipRegionToHarness(page, rect);
-                          } else if (clipTarget === "mistake") {
-                            void captureClipAsMistake(page, rect);
-                          } else {
-                            void captureClipRegion(page, rect);
-                          }
-                        }}
-                        onToggleEraser={() =>
-                          setPdfToolMode((prev) => (prev === "eraser" ? "pen" : "eraser"))
-                        }
-                        ocrPage={ocrPages[pNum] ?? null}
-                        onPageTextless={handlePageTextless}
-                        onPageAspectMeasured={handlePageAspectMeasured}
-                        findFocus={findOpen ? findFocus : null}
-                      />
-                    );
-                  })}
+                  Array.from({ length: totalPages }, (_, i) => i + 1).map((pNum) => (
+                    <PdfPageItem
+                      key={`${document.id}-${pNum}`}
+                      documentId={document.id}
+                      pdf={pdfDocRef.current!}
+                      pageNumber={pNum}
+                      nearActive={Math.abs(pNum - pageNumber) <= 2}
+                      inRenderWindow={isPageInRenderWindow(
+                        pNum,
+                        pageNumber,
+                        totalPages,
+                        RENDER_WINDOW_RADIUS,
+                      )}
+                      activePageRef={pdfActivePageRef}
+                      targetWidth={pdfPageTargetWidth}
+                      zoom={zoom}
+                      clipMode={clipMode}
+                      clipHint={
+                        clipTarget === "harness"
+                          ? "拖拽框选要发给 Harness 的区域"
+                          : clipTarget === "mistake"
+                            ? "拖拽框选要收入错题本的区域"
+                            : "拖拽框选要记入笔记的区域"
+                      }
+                      estimatedHeight={Math.round(
+                        pdfPageTargetWidth * (pageAspects[pNum] ?? pdfAspect),
+                      )}
+                      annotations={annotations}
+                      readonlyStrokes={nativeInkByPage?.get(pNum)}
+                      onEraseNativeStroke={handleEraseNativeStroke}
+                      externalTool={pdfExternalTool}
+                      onStrokeSaved={onPdfStrokeSaved}
+                      onPageAnnotationsCleared={onPdfPageAnnotationsCleared}
+                      onUndoLast={handleUndoLast}
+                      onRemoveHighlight={handleRemoveHighlight}
+                      onBecameVisible={handlePageBecameVisible}
+                      onClipCaptured={handlePdfClipCaptured}
+                      onToggleEraser={handlePdfToggleEraser}
+                      ocrPage={ocrPages[pNum] ?? null}
+                      onPageTextless={handlePageTextless}
+                      onPageAspectMeasured={handlePageAspectMeasured}
+                      findFocus={findOpen ? findFocus : null}
+                    />
+                  ))}
               </div>
+              </PdfInkModeContext.Provider>
             ) : imageUrl ? (
               <img
                 src={imageUrl}

@@ -2,6 +2,14 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v2.4.0（2027-01-01）— 体验收口：精读同步、同步加固、词书打磨与阅读器三项收口（次版本）
+
+- **英文精读跨端同步（schema v12）**：新增 `reading_articles` / `reading_translations` 落库并接入 `sync-v2` 与 `SyncBundle`，电脑端 AI 译文缓存可同步到手机 / 平板复用；补齐 RSS 与网页剪藏封面。
+- **同步引擎加固（schema v13–v15）**：Harness 任务软删墓碑防止同步复活已删任务；`sync_peer_bases.base_hlc` 单调推进；冲突中心支持「忽略 / 全部忽略（保留当前）」。
+- **单词本、知识地图与词书体验**：单词本与学科闪卡统计口径分离、词性分行释义、掌握度与词频分档；内置 CET4 / CET6 / 考研本地词书数据与导入；知识地图过滤空教材；课程 / 阅读器自动同步提示静默降噪。
+- **阅读器收口**：`PdfPageItem` 视口窗口双向回收 + `pdfRenderQueue` 渲染并发限制 + `min(dpr, 2)` 高清渲染 + `React.memo`；`DocumentReader` 手写笔栏悬浮覆盖与 `ResizeObserver` 160ms 防抖，修复切「划词↔手写」及缩窗卡顿；Android `largeHeap` + `InkCanvasView` 局部视口高清切片渲染；原生手写 ↔ 划词取消 Activity 切换动画、强制落页契约与划词页直回原生手写；笔盒面板与自定义笔参数 / 图标。
+- **校验**：`npx tsc -p tsconfig.json --noEmit` 0 错；`npm run qa` pure **169/169**、smoke **200/200**；`cargo test --offline` **73** 单测 + **66** 集成（1 ignored）；`npm run check:licenses` 通过。
+- **产物**：Windows `NoteForge_2.4.0_x64-setup.exe`（6.80 MB，SHA-256 `DD4965C69D5A75BDA64EAAA10C679A84C4E21A917E74CFB4DA6EAA18BE7B3C0E`）、`NoteForge_2.4.0_x64_en-US.msi`（8.48 MB，SHA-256 `F89754EE06602CEE3677941545E25C0FBC16B783D7E017D4B449D05C897DBC45`）；Android `NoteForge_2.4.0_android_arm64-release.apk`（17.04 MB，SHA-256 `B19D95C9529457C40098897956F8758DFE32256849C1DE2BBC6B1C8074FB36ED`）。
 ## v2.3.0（2026-12-31）— 手机版「同源 APK 口袋精简模式」+ 三端统一版本线（次版本）
 
 - **三端统一 2.3.0**：Android 先以 `android-v2.3.0` 单独发布手机版（CI 正式签名 + R8，`NoteForge_2.3.0_android_app-universal-release.apk` **16.8 MB**，SHA-256 `f3dff13dbb204e88da66a8fcd801e35b79c0d1d671bf411dc48afa36c48434f6`）；随后运行 `node scripts/sync-version.mjs --target windows 2.3.0` 把桌面端版本号升到 2.3.0（`package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`），以统一 `v2.3.0` tag 在同一发布页发出 Windows MSI / NSIS / `noteforge-mcp.exe`、Linux `.deb` / `.AppImage` / 无头 MCP tarball 与 Android APK —— 桌面端功能与 v2.2.0 一致（共享同一份主线源码，仅随统一版本线重建）。

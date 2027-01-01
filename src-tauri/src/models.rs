@@ -231,6 +231,10 @@ pub struct ReviewFlashcardInput {
     pub rating: i64,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// 可选短时重学步（分钟）：>0 时下次到期改为 N 分钟后（单词本「模糊 / 困难」用），
+    /// 稳定度 / 难度仍按本次评分算；缺省为 None，学科闪卡行为不变。
+    #[serde(default)]
+    pub short_interval_minutes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -572,6 +576,9 @@ pub struct SyncHarnessTaskRow {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    /// 软删除墓碑：删除任务只打标记，整包 LWW 合并才能把「已删除」传给另一台设备。
+    #[serde(default)]
+    pub deleted_at: Option<String>,
 }
 
 /// DDL checklist row (homework / quizzes / exam dates). `done` mirrors the
@@ -641,6 +648,58 @@ pub struct SyncBundle {
     /// AI provider configs (endpoint / model / key) synced across devices.
     #[serde(default)]
     pub ai_providers: Vec<SyncAiProviderRow>,
+    /// 英文精读文章（含原文正文），同步到各端后可直接打开，不必重新导入/剪藏。
+    #[serde(default)]
+    pub reading_articles: Vec<SyncReadingArticleRow>,
+    /// 英文精读译文缓存（key = articleId:paragraphIndex:hash），各端复用后不再重复消耗 AI Token。
+    #[serde(default)]
+    pub reading_translations: Vec<SyncReadingTranslationRow>,
+    /// 导出端容错提示：某行文本列编码异常（非法 UTF-8）等被跳过时记录在此，
+    /// 让对端能给出「电脑端有 N 行异常数据被跳过」的提示。为空时不序列化，旧端忽略该字段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_warnings: Vec<String>,
+}
+
+/// 英文精读文章（同步行）。时间戳为毫秒整数，LWW 比较不受时区影响。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReadingArticleRow {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub source_doc_id: Option<String>,
+    #[serde(default)]
+    pub source_page: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+/// 英文精读译文缓存（同步行）。`id` 即 translationKey(articleId, 段落序号, 段落原文哈希)。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReadingTranslationRow {
+    pub id: String,
+    #[serde(default)]
+    pub article_id: String,
+    pub text: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingLibraryView {
+    pub articles: Vec<SyncReadingArticleRow>,
+    pub translations: Vec<SyncReadingTranslationRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]

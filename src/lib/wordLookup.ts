@@ -3,6 +3,7 @@ import {
   isVocabCard,
   parseVocabEntry,
   vocabWordForms,
+  vocabWordFromFront,
 } from "./vocab.ts";
 
 /**
@@ -117,17 +118,205 @@ export function simpleWordStems(word: string): string[] {
   return [...stems];
 }
 
+/**
+ * 这些高频功能词只允许原词精确匹配，不参与词干 / 屈折匹配：
+ * 避免 "will" 命中 "willing"、"with" 命中 "wither"、"is" 命中 "i" 这类误判。
+ */
+export const EXACT_MATCH_ONLY_WORDS = new Set<string>([
+  "a", "an", "the", "i", "me", "my", "mine", "you", "your", "yours",
+  "he", "him", "his", "she", "her", "hers", "it", "its", "we", "us", "our", "ours",
+  "they", "them", "their", "theirs",
+  "be", "am", "is", "are", "was", "were", "been", "being",
+  "do", "does", "did", "done", "have", "has", "had", "having",
+  "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+  "and", "or", "but", "nor", "so", "yet", "for", "of", "to", "in", "on", "at", "by",
+  "with", "from", "as", "into", "onto", "over", "under", "about", "after", "before",
+  "between", "through", "during", "without", "within", "upon", "off", "out", "up", "down",
+  "per", "via", "than", "then", "that", "this", "these", "those", "there", "here",
+  "when", "where", "why", "how", "what", "which", "who", "whom", "whose",
+  "if", "unless", "while", "because", "although", "though", "since", "until", "till", "whether",
+  "not", "no", "yes", "very", "too", "also", "just", "only", "even", "still", "already",
+  "all", "any", "both", "each", "few", "more", "most", "much", "many", "some", "such",
+  "own", "same", "other", "another", "every",
+]);
+
 /** 判断生词本里的词与文章 token 是否匹配（忽略大小写与简单词形）。 */
 export function wordMatchesVocab(cardWord: string, token: string): boolean {
   const a = normalizeLookupWord(cardWord);
   const b = normalizeLookupWord(token);
   if (!a || !b) return false;
   if (a === b) return true;
+  // 功能词只接受原词命中；既不再用 token 的屈折形式反推词卡，也不让词干把 will 归到 willing。
+  if (EXACT_MATCH_ONLY_WORDS.has(b)) return false;
   const left = new Set(simpleWordStems(a));
   const right = simpleWordStems(b);
   if (right.some((form) => left.has(form))) return true;
-  const vocabForms = new Set(vocabWordForms(b).map(normalizeLookupWord));
-  return vocabForms.has(a) || vocabWordForms(a).map(normalizeLookupWord).includes(b);
+  return vocabWordForms(a).map(normalizeLookupWord).includes(b);
+}
+
+/**
+ * 词形索引（v2.4 体验收口 · 英文精读卡顿修复）：
+ * 把整个生词本一次性展开成「原词 / 词形 / 简单词干」三个集合，
+ * 之后每个文章 token 只做 O(1) 查表，判定口径与逐词调用 wordMatchesVocab 完全一致，
+ * 把「文章词数 × 词书词数」的双重循环降成「文章词数」。
+ */
+export interface VocabLookupIndex {
+  /** 归一化后的生词原词。 */
+  bases: Set<string>;
+  /** 每个生词经 vocabWordForms 展开并归一化后的全部屈折词形。 */
+  forms: Set<string>;
+  /** 每个生词的 simpleWordStems 词干集合。 */
+  stems: Set<string>;
+}
+
+/** 构建词形索引：只在生词本（cards）变化时做一次。 */
+export function buildVocabLookupIndex(words: Iterable<string>): VocabLookupIndex {
+  const bases = new Set<string>();
+  const forms = new Set<string>();
+  const stems = new Set<string>();
+  for (const raw of words) {
+    const a = normalizeLookupWord(raw);
+    if (!a) continue;
+    bases.add(a);
+    for (const stem of simpleWordStems(a)) stems.add(stem);
+    for (const form of vocabWordForms(a)) {
+      const normalized = normalizeLookupWord(form);
+      if (normalized) forms.add(normalized);
+    }
+  }
+  return { bases, forms, stems };
+}
+
+/**
+ * 用索引判断「生词本里是否有词能匹配该 token」，逐条对应 wordMatchesVocab 的判定：
+ * 原词相同 / 功能词只认原词 / 简单词干相交 / 生词屈折词形含 token。
+ */
+export function vocabIndexMatches(index: VocabLookupIndex, token: string): boolean {
+  const b = normalizeLookupWord(token);
+  if (!b) return false;
+  if (index.bases.has(b)) return true;
+  if (EXACT_MATCH_ONLY_WORDS.has(b)) return false;
+  for (const stem of simpleWordStems(b)) {
+    if (index.stems.has(stem)) return true;
+  }
+  return index.forms.has(b);
+}
+
+/**
+ * 生词本卡片查词索引（v2.4 · 点词查词去全量扫描）：
+ * 按卡片顺序把每张单词卡的原词 / 简单词干 / 屈折词形登记到「词形 → 卡片下标列表」，
+ * 点词时只取候选下标再按原顺序校验释义，候选判定与 wordMatchesVocab 逐条等价。
+ */
+export interface VocabCardIndex {
+  /** 高亮判定用的词形索引（与 buildVocabLookupIndex 同结构）。 */
+  lookup: VocabLookupIndex;
+  /** 单词卡（按卡片顺序，只含归一化后非空的卡片）。 */
+  cards: readonly Flashcard[];
+  /** 与 cards 一一对应的展示词（entry.word || card.frontMd）。 */
+  cardWords: string[];
+  /** 原词 → 卡片下标列表。 */
+  byBase: Map<string, number[]>;
+  /** simpleWordStems 词干 → 卡片下标列表。 */
+  byStem: Map<string, number[]>;
+  /** vocabWordForms 归一化词形 → 卡片下标列表。 */
+  byForm: Map<string, number[]>;
+}
+
+function pushCardIndex(map: Map<string, number[]>, key: string, index: number): void {
+  const list = map.get(key);
+  if (list) list.push(index);
+  else map.set(key, [index]);
+}
+
+/** 为生词本卡片构建查词 / 高亮共用的词形索引（只读正面单词，不解析背面释义）。 */
+export function buildVocabCardIndex(cards: readonly Flashcard[]): VocabCardIndex {
+  const vocabCards: Flashcard[] = [];
+  const cardWords: string[] = [];
+  const byBase = new Map<string, number[]>();
+  const byStem = new Map<string, number[]>();
+  const byForm = new Map<string, number[]>();
+  for (const card of cards) {
+    if (!isVocabCard(card)) continue;
+    const cardWord = vocabWordFromFront(card.frontMd) || card.frontMd;
+    const a = normalizeLookupWord(cardWord);
+    if (!a) continue;
+    const idx = vocabCards.length;
+    vocabCards.push(card);
+    cardWords.push(cardWord);
+    pushCardIndex(byBase, a, idx);
+    for (const stem of simpleWordStems(a)) pushCardIndex(byStem, stem, idx);
+    for (const form of vocabWordForms(a)) {
+      const normalized = normalizeLookupWord(form);
+      if (normalized) pushCardIndex(byForm, normalized, idx);
+    }
+  }
+  return {
+    lookup: {
+      bases: new Set(byBase.keys()),
+      forms: new Set(byForm.keys()),
+      stems: new Set(byStem.keys()),
+    },
+    cards: vocabCards,
+    cardWords,
+    byBase,
+    byStem,
+    byForm,
+  };
+}
+
+const vocabCardIndexCache = new WeakMap<readonly Flashcard[], VocabCardIndex>();
+
+/** 按 cards 数组引用缓存索引：allFlashcards 引用稳定时切页签 / 多次点词只建一次。 */
+export function getVocabCardIndex(cards: readonly Flashcard[]): VocabCardIndex {
+  const cached = vocabCardIndexCache.get(cards);
+  if (cached) return cached;
+  const built = buildVocabCardIndex(cards);
+  vocabCardIndexCache.set(cards, built);
+  return built;
+}
+
+/** 按词形规则收集能匹配 token 的候选卡片下标（与 vocabIndexMatches / wordMatchesVocab 口径一致）。 */
+function collectVocabCardCandidateIndices(index: VocabCardIndex, token: string): number[] {
+  const b = normalizeLookupWord(token);
+  if (!b) return [];
+  const candidates = new Set<number>();
+  const collect = (list: number[] | undefined) => {
+    if (!list) return;
+    for (const i of list) candidates.add(i);
+  };
+  collect(index.byBase.get(b));
+  if (!EXACT_MATCH_ONLY_WORDS.has(b)) {
+    for (const stem of simpleWordStems(b)) collect(index.byStem.get(stem));
+    collect(index.byForm.get(b));
+  }
+  return [...candidates].sort((x, y) => x - y);
+}
+
+/** 返回文章 token 命中的全部单词卡（按卡片顺序；用于掌握度判定，优先取有复习记录的卡）。 */
+export function findVocabCardsForToken(index: VocabCardIndex, token: string): Flashcard[] {
+  return collectVocabCardCandidateIndices(index, token).map((idx) => index.cards[idx]);
+}
+
+/** 取文章 token 对应的一张单词卡：多张命中时优先有复习记录的、其次复习次数更多的。 */
+export function pickVocabCardForToken(
+  index: VocabCardIndex,
+  token: string,
+): Flashcard | null {
+  const cards = findVocabCardsForToken(index, token);
+  if (cards.length === 0) return null;
+  let best = cards[0];
+  let bestScore = -1;
+  for (const card of cards) {
+    const state = Number(card.state ?? 0);
+    const reps = Number(card.reps ?? 0);
+    const reviewed = state > 0 || reps > 0 ? 1 : 0;
+    const score = reviewed * 1_000_000 + reps * 1000 + state * 100 + Math.round(Number(card.stability ?? 0) * 10);
+    if (score > bestScore) {
+      bestScore = score;
+      best = card;
+    }
+  }
+  return best;
 }
 
 /** 从生词本卡片中找本地释义（0ms 命中）。 */
@@ -135,11 +324,15 @@ export function findLocalVocabCard(
   word: string,
   cards: readonly Flashcard[],
 ): WordLookupResult | null {
-  for (const card of cards) {
-    if (!isVocabCard(card)) continue;
+  const b = normalizeLookupWord(word);
+  if (!b) return null;
+  const index = getVocabCardIndex(cards);
+  const candidates = collectVocabCardCandidateIndices(index, word);
+  if (candidates.length === 0) return null;
+  for (const idx of candidates) {
+    const card = index.cards[idx];
+    const cardWord = index.cardWords[idx];
     const entry = parseVocabEntry(card.frontMd, card.backMd);
-    const cardWord = entry.word || card.frontMd;
-    if (!wordMatchesVocab(cardWord, word)) continue;
     const meanings = entry.meanings.filter(Boolean);
     const result: WordLookupResult = {
       word: cardWord || normalizeLookupWord(word),
@@ -781,15 +974,20 @@ export function looksEnglishText(text: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// v1.3 Batch 4：跨文章高频生词追踪（localStorage: noteforge:word-encounters:v1）
+// v2.6 跨文章高频生词追踪（localStorage: noteforge:word-encounters:v2）
+// 只在「不同文章」里遇到同一个生词才累加，同一篇文章内重复点击不累加。
+// 旧 v1 按点击次数累加的脏计数（focusing×26 / know×2）不再读取。
 // ---------------------------------------------------------------------------
 
-export const WORD_ENCOUNTERS_STORAGE_KEY = "noteforge:word-encounters:v1";
+export const WORD_ENCOUNTERS_STORAGE_KEY = "noteforge:word-encounters:v2";
+export const LEGACY_WORD_ENCOUNTERS_STORAGE_KEY = "noteforge:word-encounters:v1";
 export const HIGH_FREQ_WORD_MIN_COUNT = 2;
 const WORD_ENCOUNTERS_MAX_ENTRIES = 1000;
+const WORD_ENCOUNTERS_SOURCE_LIMIT = 20;
 
 export interface WordEncounter {
   word: string;
+  /** 出现过该词的不同文章篇数（同篇重复点击不增加）。 */
   count: number;
   lastSeenAt: number;
   sources: string[];
@@ -813,15 +1011,18 @@ export function readWordEncounters(
       const word = normalizeLookupWord(typeof item.word === "string" ? item.word : key);
       if (!word) continue;
       const count = Number(item.count);
+      const sources = Array.isArray(item.sources)
+        ? item.sources
+            .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+            .slice(-WORD_ENCOUNTERS_SOURCE_LIMIT)
+        : [];
       out[word] = {
         word,
-        count: Number.isFinite(count) && count > 0 ? Math.round(count) : 1,
+        count: Number.isFinite(count) && count > 0 ? Math.round(count) : Math.max(1, sources.length),
         lastSeenAt: typeof item.lastSeenAt === "number" && Number.isFinite(item.lastSeenAt)
           ? item.lastSeenAt
           : 0,
-        sources: Array.isArray(item.sources)
-          ? item.sources.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 5)
-          : [],
+        sources,
       };
     }
     return out;
@@ -851,7 +1052,7 @@ export function writeWordEncounters(
   }
 }
 
-/** 记录一次查词遭遇：累加次数并保留最近出处，返回更新后的记录。 */
+/** 记录一次查词遭遇：同一篇文章内重复点击同一个词只记 1 篇，跨文章才累加。 */
 export function recordWordEncounter(
   word: string,
   sourceTitle?: string,
@@ -861,17 +1062,21 @@ export function recordWordEncounter(
   if (!normalized) return null;
   const all = readWordEncounters(store);
   const existing = all[normalized];
-  const title = (sourceTitle ?? "").trim();
+  const title = (sourceTitle ?? "").trim() || "未标注文章";
   const sources = existing ? [...existing.sources] : [];
-  if (title && !sources.includes(title)) {
-    sources.push(title);
-    while (sources.length > 3) sources.shift();
+  const alreadyInThisArticle = sources.includes(title);
+  let nextSources = alreadyInThisArticle ? sources : [...sources, title];
+  if (nextSources.length > WORD_ENCOUNTERS_SOURCE_LIMIT) {
+    nextSources = nextSources.slice(-WORD_ENCOUNTERS_SOURCE_LIMIT);
   }
+  const nextCount = alreadyInThisArticle
+    ? existing?.count ?? 1
+    : (existing?.count ?? 0) + 1;
   const next: WordEncounter = {
     word: normalized,
-    count: (existing?.count ?? 0) + 1,
+    count: Math.max(1, nextCount),
     lastSeenAt: Date.now(),
-    sources,
+    sources: nextSources,
   };
   all[normalized] = next;
   writeWordEncounters(all, store);
@@ -887,7 +1092,7 @@ export function getWordEncounter(
   return readWordEncounters(store)[normalized] ?? null;
 }
 
-/** 按遭遇次数降序返回高频陌生词（默认至少遇到 2 次）。 */
+/** 按出现的不同文章篇数降序返回高频生词（默认至少在 2 篇不同文章里遇到）。 */
 export function getHighFreqWords(
   minCount: number = HIGH_FREQ_WORD_MIN_COUNT,
   store: CacheStore | null = defaultStore(),

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { UpdatePolicy } from "./appUpdate";
 
 // ---------------------------------------------------------------------------
 // Types mirroring src-tauri/src/models.rs (camelCase JSON)
@@ -38,6 +39,8 @@ export interface AppUpdateInfo {
   assetSize: number | null;
   publishedAt: string | null;
   platform: string;
+  /** 发布方在 Release 正文声明的推送策略：silent=静默（仅手动检查可见），notice=启动后提醒一次。 */
+  policy: UpdatePolicy;
 }
 
 export interface SelfTestStep {
@@ -293,6 +296,40 @@ export interface SyncBundle {
   annotations?: unknown[];
   harnessTasks?: unknown[];
   deadlines?: unknown[];
+  aiProviders?: unknown[];
+  readingArticles?: unknown[];
+  readingTranslations?: unknown[];
+  /** 导出端容错提示：对方导出同步包时有异常行（如文本编码非法）被跳过时出现。 */
+  exportWarnings?: string[];
+}
+
+/** 英文精读文章同步行（时间戳为毫秒整数）。 */
+export interface ReadingArticleRow {
+  id: string;
+  title: string;
+  content: string;
+  source: string;
+  coverUrl?: string | null;
+  sourceDocId?: string | null;
+  sourcePage?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;
+}
+
+/** 英文精读译文缓存同步行（id = articleId:段落序号:原文哈希）。 */
+export interface ReadingTranslationRow {
+  id: string;
+  articleId: string;
+  text: string;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;
+}
+
+export interface ReadingLibraryView {
+  articles: ReadingArticleRow[];
+  translations: ReadingTranslationRow[];
 }
 
 /** Merge counters returned by import_sync_bundle. */
@@ -480,6 +517,11 @@ export interface UndoFlashcardReviewInput {
 export interface ReviewFlashcardInput {
   id: string;
   rating: 1 | 2 | 3 | 4;
+  /**
+   * 可选短时重学步（分钟）：>0 时这次评分的下次到期覆盖为 N 分钟后（单词本「模糊 / 困难」用），
+   * FSRS 稳定度 / 难度仍按本次评分计算。
+   */
+  shortIntervalMinutes?: number;
 }
 
 export interface UpdateFlashcardInput {
@@ -830,6 +872,12 @@ export const api = {
   /** v1.4：直连抓取课表网页（Rust 侧带 15s 超时、4MB 上限与浏览器 UA，规避 WebView CORS）。 */
   fetchTimetableUrl: async (url: string): Promise<string> =>
     decodeTimetableResponse(await invoke<string>("fetch_timetable_url", { url })),
+  /** v2.4：打开内置课表登录浏览器窗口（桌面端独立 WebView2，支持统一认证登录态）。 */
+  openTimetableWebWindow: (url: string) =>
+    invoke<void>("open_timetable_web_window", { url }),
+  /** v2.4：直接从已打开的内置课表浏览器窗口读取当前页（含同源 iframe）课表内容。 */
+  extractTimetableFromWebWindow: () =>
+    invoke<string>("extract_timetable_from_web_window"),
   /** v1.5 英文精读：后端直连免费词典查词，返回原始 JSON 文本（规避 WebView CORS）。 */
   lookupWordOnline: (word: string) => invoke<string>("lookup_word_online", { word }),
   /** v2.0 Batch 3：独立离线词典（offline_dict.db），0 联网 0 API 费秒查音标与中文释义。 */
@@ -1119,6 +1167,12 @@ export const api = {
     invoke<SyncBundle>("export_sync_bundle", { since: since ?? null }),
   importSyncBundle: (bundle: SyncBundle) =>
     invoke<SyncMergeReport>("import_sync_bundle", { bundle }),
+  listReadingLibrary: () => invoke<ReadingLibraryView>("list_reading_library"),
+  saveReadingArticles: (rows: ReadingArticleRow[]) =>
+    invoke<number>("save_reading_articles", { rows }),
+  deleteReadingArticle: (id: string) => invoke<number>("delete_reading_article", { id }),
+  saveReadingTranslations: (rows: ReadingTranslationRow[]) =>
+    invoke<number>("save_reading_translations", { rows }),
   getWebDavConfig: () => invoke<WebDavConfigView>("get_webdav_config"),
   getWebDavPassword: () => invoke<string | null>("get_webdav_password"),
   saveWebDavConfig: (url: string, username: string, password?: string | null) =>
@@ -1150,6 +1204,9 @@ export const api = {
   listSyncConflicts: () => invoke<SyncConflict[]>("list_sync_conflicts"),
   resolveSyncConflict: (conflictId: string, resolution: "local" | "remote" | "both") =>
     invoke<ResolveConflictResult>("resolve_sync_conflict", { conflictId, resolution }),
+  dismissSyncConflict: (conflictId: string) =>
+    invoke<ResolveConflictResult>("dismiss_sync_conflict", { conflictId }),
+  dismissAllSyncConflicts: () => invoke<number>("dismiss_all_sync_conflicts"),
   getSyncStatus: () => invoke<SyncStatusView>("get_sync_status"),
   markSyncFeedUploaded: () => invoke<SyncStatusView>("mark_sync_feed_uploaded"),
   verifySyncIntegrity: () => invoke<IntegrityReport>("verify_sync_integrity"),

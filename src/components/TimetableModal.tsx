@@ -108,9 +108,11 @@ export function TimetableModal({
   const [periodDuration, setPeriodDuration] = useState(45);
   const [periodBreak, setPeriodBreak] = useState(10);
 
-  // 网页直连导入状态
+  // 网页导入状态
   const [webUrl, setWebUrl] = useState("");
   const [webBusy, setWebBusy] = useState(false);
+  const [webWindowOpened, setWebWindowOpened] = useState(false);
+  const [webExtractBusy, setWebExtractBusy] = useState(false);
   const [webPaste, setWebPaste] = useState("");
   const [showExtractSnippet, setShowExtractSnippet] = useState(false);
 
@@ -140,6 +142,32 @@ export function TimetableModal({
       })
       .catch(() => {});
   }, [mode, providers.length]);
+
+  // 在「AI 截图识图」页直接 Ctrl+V 粘贴剪贴板截图
+  useEffect(() => {
+    if (mode !== "ai-image") return;
+    const onPaste = (event: ClipboardEvent) => {
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (!item.type.startsWith("image/")) continue;
+        const file = item.getAsFile();
+        if (!file) continue;
+        event.preventDefault();
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === "string") {
+            setAiImageDataUrl(reader.result);
+            setNotice({ ok: true, text: "已粘贴剪贴板截图，点击「开始识图解析」即可提取课表" });
+          }
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [mode]);
 
   const todayWeekday = useMemo(() => {
     const d = new Date().getDay();
@@ -533,6 +561,61 @@ export function TimetableModal({
       });
     } finally {
       setWebBusy(false);
+    }
+  };
+
+  const handleOpenBuiltInWeb = async () => {
+    const url = webUrl.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      setNotice({ ok: false, text: "请先填写以 http:// 或 https:// 开头的教务 / 课表链接" });
+      return;
+    }
+    setNotice(null);
+    try {
+      await api.openTimetableWebWindow(url);
+      setWebWindowOpened(true);
+      setNotice({
+        ok: true,
+        text: "已在内置浏览器打开教务网页：请在弹出窗口完成登录并打开课表页，再回到这里点「② 读取当前页课表」",
+      });
+    } catch (err) {
+      setNotice({
+        ok: false,
+        text: `打开内置浏览器失败：${errorMessage(err)}。你也可以直接截屏后切到「AI 识图」按 Ctrl+V 粘贴导入`,
+      });
+    }
+  };
+
+  const handleExtractBuiltInWeb = async () => {
+    if (webExtractBusy || busy) return;
+    setWebExtractBusy(true);
+    setNotice(null);
+    try {
+      const raw = await api.extractTimetableFromWebWindow();
+      const parsed = parseWebTimetable(raw);
+      if (parsed.slots.length === 0) {
+        setNotice({
+          ok: false,
+          text:
+            parsed.message ??
+            "未能从已打开的网页中识别到课表：请确认内置浏览器里已经登录并停留在课表页，或直接截图按 Ctrl+V 识图",
+        });
+        return;
+      }
+      setImportPreview(parsed.slots);
+      setImportSemesterStart(parsed.semesterStart);
+      setMode("import");
+      setNotice({
+        ok: true,
+        text: `已直接从教务网页读取 ${parsed.slots.length} 条课程时段，请核对后点击「确认导入」`,
+      });
+    } catch (err) {
+      setNotice({
+        ok: false,
+        text: `${errorMessage(err)}`,
+      });
+    } finally {
+      setWebExtractBusy(false);
     }
   };
 
@@ -1252,9 +1335,9 @@ export function TimetableModal({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="font-display text-sm font-bold text-ink-900">网页导入课表</h3>
+                  <h3 className="font-display text-sm font-bold text-ink-900">打开网页登录并直接读取课表</h3>
                   <p className="text-meta text-ink-400">
-                    直连抓取教务系统课表页 / .ics 订阅 / WakeUp·JSON 链接，自动识别后进入预览确认
+                    在 NoteForge 内置浏览器里登录教务系统并打开课表页，软件直接读取页面表格——全程无需按 F12、无需复制源码
                   </p>
                 </div>
                 <button
@@ -1266,9 +1349,9 @@ export function TimetableModal({
                 </button>
               </div>
 
-              <div className="space-y-2">
-                <label className="text-meta font-semibold text-ink-600" htmlFor="timetable-web-url">
-                  课表链接（URL）
+              <div className="space-y-2 rounded-xl border border-ocean-500/25 bg-ocean-500/[0.04] p-3">
+                <label className="text-meta font-semibold text-ink-700" htmlFor="timetable-web-url">
+                  教务系统 / 课表网址（支持强智、正方、青果、树维与统一身份认证）
                 </label>
                 <div className="flex flex-wrap items-center gap-2">
                   <input
@@ -1285,92 +1368,109 @@ export function TimetableModal({
                   />
                   <button
                     type="button"
-                    data-testid="timetable-web-fetch"
-                    disabled={webBusy}
-                    onClick={() => void handleWebFetch()}
-                    className="btn-primary !px-3 !py-1.5 text-xs"
+                    data-testid="timetable-web-builtin-open"
+                    onClick={() => void handleOpenBuiltInWeb()}
+                    className="rounded-xl border border-ink-900/15 bg-paper-50 px-3 py-1.5 text-xs font-semibold text-ink-800 hover:bg-ink-900/[0.05]"
                   >
-                    {webBusy ? "抓取中…" : "直接抓取并解析"}
+                    ① 打开网页登录
                   </button>
                   <button
                     type="button"
-                    data-testid="timetable-web-open"
-                    onClick={() => void handleWebOpen()}
-                    className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
+                    data-testid="timetable-web-builtin-extract"
+                    disabled={webExtractBusy}
+                    onClick={() => void handleExtractBuiltInWeb()}
+                    className="btn-primary !px-3 !py-1.5 text-xs"
                   >
-                    浏览器打开登录并提取
+                    {webExtractBusy ? "读取中…" : "② 读取当前页课表"}
                   </button>
                 </div>
-                <p className="text-meta text-ink-400">
-                  常见可用链接：学校的 .ics 日历订阅地址、WakeUp 分享页、正方教务课表页（如{" "}
-                  <span className="font-mono">…/xskb/xskb_list.do</span>）、强智 / 青果 / 树维的 HTML
-                  课表页；需要校内登录的页面请走下面的「浏览器打开登录并提取」。
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <p className="text-meta text-ink-500">
+                    {webWindowOpened
+                      ? "内置浏览器已打开：登录并切换到课表页后，直接点击「② 读取当前页课表」即可。"
+                      : "两步完成：① 点「打开网页登录」进入教务系统 → ② 看到课表后回到这里点「读取当前页课表」。"}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="timetable-web-ai-fallback"
+                    onClick={() => {
+                      setNotice(null);
+                      setMode("ai-image");
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-ocean-500/35 bg-ocean-500/10 px-2.5 py-1 text-xs font-semibold text-ocean-800 hover:bg-ocean-500/20"
+                  >
+                    <SparkleIcon className="h-3.5 w-3.5" />
+                    或者直接截图 Ctrl+V 识图
+                  </button>
+                </div>
               </div>
 
-              <div className="space-y-2 rounded-xl border border-dashed border-ink-900/20 bg-paper-100/50 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-ink-700">
-                    需要登录的教务系统：在浏览器里打开后提取页面内容
-                  </p>
+              <details className="rounded-xl border border-dashed border-ink-900/20 bg-paper-100/50 p-3">
+                <summary className="cursor-pointer select-none text-xs font-semibold text-ink-600">
+                  进阶选项：直接抓取公开链接（仅 .ics 订阅 / 免登录页）、F12 提取脚本与手动粘贴
+                </summary>
+                <div className="mt-3 space-y-2.5">
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="timetable-web-fetch"
+                      disabled={webBusy}
+                      onClick={() => void handleWebFetch()}
+                      className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
+                    >
+                      {webBusy ? "抓取中…" : "直接抓取公开链接（.ics / 免登录）"}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="timetable-web-open"
+                      onClick={() => void handleWebOpen()}
+                      className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
+                    >
+                      在系统浏览器打开
+                    </button>
                     <button
                       type="button"
                       data-testid="timetable-web-copy-script"
                       onClick={() => void handleCopyExtractSnippet()}
                       className="rounded-xl border border-ink-900/15 bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-900/[0.04]"
                     >
-                      复制提取书签脚本
+                      复制 F12 提取脚本
                     </button>
+                  </div>
+                  <p className="text-meta text-ink-400">
+                    仅适用于无需登录的 .ics 日历订阅地址，或在外部浏览器登录后手动复制课表文字/源码粘贴到这里。
+                  </p>
+                  {showExtractSnippet && (
+                    <textarea
+                      readOnly
+                      rows={3}
+                      value={PAGE_EXTRACT_SNIPPET}
+                      className="w-full rounded-xl border border-ink-900/15 bg-paper-50 p-2 font-mono text-[11px] text-ink-600"
+                    />
+                  )}
+                  <textarea
+                    rows={5}
+                    data-testid="timetable-web-paste"
+                    value={webPaste}
+                    onChange={(e) => {
+                      setWebPaste(e.target.value);
+                      setNotice(null);
+                    }}
+                    placeholder="在此粘贴从课表页复制的文字、HTML 源码，或「高等数学 1-16周(单) 教一-203 张老师」"
+                    className="w-full rounded-xl border border-ink-900/15 bg-paper-50 p-2.5 font-mono text-xs text-ink-800"
+                  />
+                  <div className="flex justify-end">
                     <button
                       type="button"
-                      data-testid="timetable-web-ai-fallback"
-                      onClick={() => {
-                        setNotice(null);
-                        setMode("ai-image");
-                      }}
-                      className="inline-flex items-center gap-1 rounded-xl border border-ocean-500/35 bg-ocean-500/10 px-2.5 py-1.5 text-xs font-semibold text-ocean-800 hover:bg-ocean-500/20"
+                      data-testid="timetable-web-parse"
+                      onClick={handleParseWebPaste}
+                      className="btn-primary !px-4 !py-1.5 text-xs"
                     >
-                      <SparkleIcon className="h-3.5 w-3.5" />
-                      AI 截图识图导入
+                      解析粘贴内容
                     </button>
                   </div>
                 </div>
-                <p className="text-meta text-ink-400">
-                  步骤：① 点「浏览器打开登录并提取」在系统浏览器里登录教务系统；② 进入课表页后按 F12
-                  打开控制台，粘贴「提取书签脚本」回车（或 Ctrl+U 打开源码后 Ctrl+A / Ctrl+C）；③
-                  把复制到的内容粘贴到下面文本框，点「解析粘贴内容」。
-                </p>
-                {showExtractSnippet && (
-                  <textarea
-                    readOnly
-                    rows={3}
-                    value={PAGE_EXTRACT_SNIPPET}
-                    className="w-full rounded-xl border border-ink-900/15 bg-paper-50 p-2 font-mono text-[11px] text-ink-600"
-                  />
-                )}
-                <textarea
-                  rows={6}
-                  data-testid="timetable-web-paste"
-                  value={webPaste}
-                  onChange={(e) => {
-                    setWebPaste(e.target.value);
-                    setNotice(null);
-                  }}
-                  placeholder="在此粘贴网页全文 / HTML 源码 / 从课表页复制的内容（例如：高等数学 1-16周(单) 教一-203 张老师）"
-                  className="w-full rounded-xl border border-ink-900/15 bg-paper-50 p-2.5 font-mono text-xs text-ink-800"
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    data-testid="timetable-web-parse"
-                    onClick={handleParseWebPaste}
-                    className="btn-primary !px-4 !py-1.5 text-xs"
-                  >
-                    解析粘贴内容
-                  </button>
-                </div>
-              </div>
+              </details>
             </div>
           )}
 
@@ -1491,7 +1591,7 @@ export function TimetableModal({
                 <div>
                   <h3 className="font-display text-sm font-bold text-ink-900">AI 课表截图识图导入</h3>
                   <p className="text-meta text-ink-400">
-                    上传教务系统 / WakeUp 课表截图，调用已配置的视觉模型自动提取并进入预览核对
+                    在教务系统截个图，直接按 Ctrl+V 粘贴到这里（或选择图片），自动提取课程并进入预览核对
                   </p>
                 </div>
                 <button

@@ -44,6 +44,40 @@ export function isVocabTag(tag: string): boolean {
   return (VOCAB_TAG_ALIASES as readonly string[]).includes(key);
 }
 
+/**
+ * 「斩杀」标签：太简单、没必要背的词（a / an / the…）被用户一键标记后，
+ * 永久移出今日队列 / 待复习 / 到期统计；词卡仍留在词库里可搜索、可恢复。
+ * 同样只加一个普通标签，零 schema 改动，随同步 / 导出一起走。
+ */
+export const VOCAB_KILLED_TAG = "斩杀";
+
+/** 单个标签是否「斩杀」标记（容忍 `#` 前缀、空白与大小写）。 */
+export function isVocabKilledTag(tag: string): boolean {
+  return typeof tag === "string" && vocabTagKey(tag) === VOCAB_KILLED_TAG;
+}
+
+/** 卡片是否已被斩杀：不进背诵队列，也不算待复习 / 新词 / 到期。 */
+export function isVocabKilled(card: Pick<Flashcard, "tags">): boolean {
+  return (
+    Array.isArray(card.tags) &&
+    card.tags.some((tag) => typeof tag === "string" && isVocabKilledTag(tag))
+  );
+}
+
+/** 给标签列表加上 / 去掉「斩杀」标记，返回新数组（不改原数组，标记只保留一个）。 */
+export function withVocabKilled(
+  tags: readonly string[] | null | undefined,
+  killed: boolean,
+): string[] {
+  const base: string[] = [];
+  for (const raw of Array.isArray(tags) ? tags : []) {
+    const tag = typeof raw === "string" ? raw.trim() : "";
+    if (!tag || isVocabKilledTag(tag) || base.includes(tag)) continue;
+    base.push(tag);
+  }
+  return killed ? [...base, VOCAB_KILLED_TAG] : base;
+}
+
 /** 字段行的规范键名（写盘用全角冒号，解析同时接受半角）。 */
 export const VOCAB_FIELD_KEYS = {
   meanings: "释义",
@@ -201,8 +235,21 @@ export function vocabPhoneticFromFront(frontMd: string): string {
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
-  const candidate = lines[1] ?? "";
-  return /^(?:\/|\[).{1,40}(?:\/|\])$/.test(candidate) ? candidate : "";
+  let candidate = lines[1] ?? "";
+  // 有的词书音标在斜杠外再包一对引号（/"ɛmfəsaɪz/"），先剥掉。
+  const wrapped = /^(\/|\[)(['"])([\s\S]*)(\/|\])\2$/.exec(candidate);
+  if (wrapped) candidate = `${wrapped[1]}${wrapped[3]}${wrapped[4]}`;
+  if (!/^(?:\/|\[).{1,48}(?:\/|\])$/.test(candidate)) return "";
+  const open = candidate[0];
+  const close = candidate[candidate.length - 1];
+  // 斜杠里只裹了一侧的引号（/'ɛmfəsaɪz/）也去掉，统一成 /音标/。
+  const inner = candidate
+    .slice(1, -1)
+    .trim()
+    .replace(/^['"]+|['"]+$/g, "")
+    .trim();
+  if (!inner || inner.length > 40) return "";
+  return `${open}${inner}${close}`;
 }
 
 function normalizeFieldKey(raw: string): string {
@@ -293,6 +340,41 @@ export function parseVocabCard(card: Pick<Flashcard, "tags" | "frontMd" | "backM
   if (!isVocabCard(card)) return null;
   const entry = parseVocabEntry(card.frontMd, card.backMd);
   return entry.word ? entry : null;
+}
+
+/** 释义开头的词性标签（词表导入格式：`n. 约会；任命` / `adj. 军队的` / 复合词性 `n/v. 倡导`）。 */
+const MEANING_POS_UNIT = "(?:n|v|vt|vi|adj|adv|prep|conj|pron|num|art|int|interj|aux|abbr|pl|sing|phr)";
+const MEANING_POS_PREFIX = new RegExp(`^(${MEANING_POS_UNIT}(?:\\/${MEANING_POS_UNIT})*\\.)\\s*`, "i");
+
+export interface VocabMeaningGroup {
+  /** 词性标签（如 `adj.` / `n.`）；老卡片没写词性时为空串。 */
+  pos: string;
+  /** 该词性下的释义，多条用「；」连接。 */
+  text: string;
+}
+
+/**
+ * 把扁平的释义列表按词性标签分组，供背单词时「一个词性一行」展示。
+ * `parseVocabEntry` 会按「；/、/换行」把释义拆平，但保留顺序，所以只要看
+ * 每条开头带不带词性标签即可还原分组；不带标签的条目并入上一组。
+ */
+export function groupVocabMeanings(meanings: readonly string[] | null | undefined): VocabMeaningGroup[] {
+  const groups: Array<{ pos: string; senses: string[] }> = [];
+  for (const raw of meanings ?? []) {
+    const item = String(raw ?? "").trim();
+    if (!item) continue;
+    const matched = MEANING_POS_PREFIX.exec(item);
+    const pos = matched ? matched[1].toLowerCase() : "";
+    const rest = (matched ? item.slice(matched[0].length) : item).trim();
+    if (pos || groups.length === 0) {
+      groups.push({ pos, senses: rest ? [rest] : [] });
+    } else if (rest) {
+      groups[groups.length - 1].senses.push(rest);
+    }
+  }
+  return groups
+    .filter((group) => group.senses.length > 0)
+    .map((group) => ({ pos: group.pos, text: group.senses.join("；") }));
 }
 
 /** 保存前的校验：返回中文错误文案，合格返回 null。 */
@@ -389,9 +471,46 @@ export function saveVocabDailyGoal(
 // 今日单词队列与统计
 // ---------------------------------------------------------------------------
 
-/** 新词（还没背过）也按到期处理：`due IS NULL` 与逾期同等优先。 */
+/** 单词本「不认识 / 模糊」的短时重学间隔（分钟）：到点后重新进入待复习 / 今日队列。 */
+export const VOCAB_RELEARN_MINUTES = 10;
+
+/**
+ * 还没背过的新词：以「从没复习过」（reps = 0 且没有 lastReview）为准。
+ *
+ * 不能只看 `due` 为空：旧版新建 / 批量导入词卡时后端把 `due` 写成了创建时间，
+ * 老库里刚导入的词是 `due = createdAt`、`reps = 0`。只看 `!due` 会把整本新词书
+ * 全算成「待复习」，绕过每日词量目标一次性塞进今日队列，10 分钟回流词也会被它们埋掉。
+ */
+function isUnlearnedNewCard(card: Flashcard): boolean {
+  return card.reps === 0 && !card.lastReview;
+}
+
+/** 到期判断（含新词 due=null）：仅表示「这条卡现在能背」，不等于新词已经解锁。 */
 export function isVocabDueNow(card: Flashcard, nowMs: number = Date.now()): boolean {
   return isDueNow(card, nowMs);
+}
+
+/** 单词的字母数：只数字母（a–z / A–Z），连字符、撇号、空格与标点都不算（TV → 2，a → 1）。 */
+export function vocabLetterCount(word: string): number {
+  const matched = String(word ?? "").match(/[A-Za-z]/g);
+  return matched ? matched.length : 0;
+}
+
+/** 斩杀线可选的字母数上限：≤ 2（a / an）、≤ 3（+ the / and）、≤ 4（+ that / with）。 */
+export const VOCAB_KILL_LINE_OPTIONS = [2, 3, 4] as const;
+
+/**
+ * 斩杀线候选：还没被斩杀、且是普通英文单词（纯字母，或带连字符 / 撇号）、字母数 ≤ maxLetters 的词。
+ * 词库里的 25 个 ≤2 字母词（a / an / in / to…）会被线 2 一次选中。
+ */
+export function pickVocabKillLine(cards: Flashcard[], maxLetters: number): Flashcard[] {
+  const limit = Math.max(1, Math.floor(Number(maxLetters) || 0));
+  return cards.filter((card) => {
+    if (!isVocabCard(card) || isVocabKilled(card)) return false;
+    const word = vocabWordFromFront(card.frontMd);
+    if (!word || !/^[A-Za-z]+(?:['’-][A-Za-z]+)*$/.test(word)) return false;
+    return vocabLetterCount(word) <= limit;
+  });
 }
 
 /** 队列排序键：到期时间优先，没有到期时间用创建时间（与后端 ORDER BY 一致）。 */
@@ -410,8 +529,13 @@ export interface VocabQueueOptions {
 }
 
 /**
- * 今日单词复习队列：只要单词本卡片、只要到期的（含新词），
- * 按到期时间升序，截到 `limit`（默认每日词量目标）。
+ * 今日单词队列：只要单词本卡片、排除已斩杀。
+ * 排序与节流规则：
+ * 1) 待复习的旧词（reps > 0 且 due <= now）永远排最前，按到期时间升序 —— 刚点「不认识 / 模糊」
+ *    10 分钟后到期的词不会再被几千个新词埋掉；
+ * 2) 新词（reps === 0）按创建时间升序排在待复习词后面，只取调用方给的 `limit` 个
+ *    （computeVocabToday 会把 limit 设成「今日目标剩余名额 - 待复习数」，实现按每日目标分摊新词）；
+ * 3) includeFuture = true 时再把未来才到期的旧词按到期时间接在后面（词书预览用）。
  */
 export function buildVocabQueue(cards: Flashcard[], options: VocabQueueOptions = {}): Flashcard[] {
   const nowMs = (options.now ?? new Date()).getTime();
@@ -420,39 +544,51 @@ export function buildVocabQueue(cards: Flashcard[], options: VocabQueueOptions =
     Math.floor(options.limit ?? readVocabDailyGoal()),
   );
   if (limit === 0) return [];
-  return cards
-    .filter(isVocabCard)
-    .filter((card) => options.includeFuture === true || isVocabDueNow(card, nowMs))
-    .sort((a, b) => {
-      const delta = vocabSortKey(a) - vocabSortKey(b);
-      if (delta !== 0) return delta;
-      return a.id.localeCompare(b.id);
-    })
-    .slice(0, limit);
+  const eligible = cards.filter(isVocabCard).filter((card) => !isVocabKilled(card));
+  const byOrder = (a: Flashcard, b: Flashcard) => {
+    const delta = vocabSortKey(a) - vocabSortKey(b);
+    if (delta !== 0) return delta;
+    return a.id.localeCompare(b.id);
+  };
+  const dueReviews = eligible
+    .filter((card) => !isUnlearnedNewCard(card) && isVocabDueNow(card, nowMs))
+    .sort(byOrder);
+  const newCards = eligible.filter(isUnlearnedNewCard).sort(byOrder);
+  if (options.includeFuture === true) {
+    const futureReviews = eligible
+      .filter((card) => !isUnlearnedNewCard(card) && !isVocabDueNow(card, nowMs))
+      .sort(byOrder);
+    return [...dueReviews, ...newCards, ...futureReviews].slice(0, limit);
+  }
+  return [...dueReviews, ...newCards].slice(0, limit);
 }
 
 export interface VocabTodayStats {
-  /** 单词本卡片总数（含未来到期）。 */
+  /** 单词本卡片总数（含未来到期、含未解锁新词）。 */
   total: number;
-  /** 现在到期的卡片数（含新词）。 */
+  /** 待复习：现在到期的旧词数（reps > 0；新词单列在 newWords / todayNew）。 */
   due: number;
-  /** 还没背过的新词数。 */
+  /** 词库里还没背过的新词总数（未学总量，用于展示「词库还剩多少」）。 */
   newWords: number;
+  /** 今天按每日词量目标解锁的新词数（今日队列里的新词数，≤ 目标剩余名额）。 */
+  todayNew: number;
   /** 今天已经复习过的卡片数。 */
   reviewedToday: number;
   dailyGoal: number;
-  /** 今日计划 = min(目标, 到期 + 今日已复习)，避免背完一部分就把计划缩水到 100%。 */
+  /** 今日计划 = min(目标, 今日队列 + 今日已复习)，至少等于今日已复习，避免背完缩水到 100%。 */
   todayPlan: number;
-  /** 距今日达标还差几个词。 */
+  /** 今日队列里还剩几个词（待复习 + 今日新词）。 */
   remaining: number;
   /** 0–100 的今日进度。 */
   progress: number;
-  /** 今日队列（长度 = remaining，已按到期 / 创建时间升序）。 */
+  /** 今日队列：待复习旧词优先，其次今日解锁的新词（按创建时间升序）。 */
   queue: Flashcard[];
 }
 
 /**
  * 今日单词统计。`dailyGoal` 不传就读本机保存的词量目标（默认 20）。
+ * 新词不再全部堆在今天：每天只按每日目标解锁「目标 - 今日已复习 - 待复习」个新词，
+ * 剩余新词留在词库，随着每天达标自动往后排；到期待复习词永远优先且不受新词额度挤占。
  * 与 `computeStudyStats` 的学科闪卡口径完全独立：两套目标、两套队列。
  */
 export function computeVocabToday(
@@ -464,29 +600,48 @@ export function computeVocabToday(
   const todayKey = dayKey(now);
   const goal = clampVocabDailyGoal(options.dailyGoal ?? readVocabDailyGoal());
 
-  const vocabCards = cards.filter(isVocabCard);
-  const dueCards = vocabCards.filter((card) => isVocabDueNow(card, nowMs));
+  const vocabCards = cards.filter((card) => isVocabCard(card) && !isVocabKilled(card));
   const reviewedToday = vocabCards.filter((card) => {
     if (!card.lastReview) return false;
     const time = new Date(card.lastReview);
     return !Number.isNaN(time.getTime()) && dayKey(time) === todayKey;
   }).length;
-  const newWords = vocabCards.filter((card) => card.reps === 0).length;
 
-  const todayPlan = Math.min(goal, dueCards.length + reviewedToday);
-  const remaining = Math.max(0, todayPlan - reviewedToday);
+  const orderByDue = (a: Flashcard, b: Flashcard) => {
+    const delta = vocabSortKey(a) - vocabSortKey(b);
+    if (delta !== 0) return delta;
+    return a.id.localeCompare(b.id);
+  };
+  const dueReviewCards = vocabCards
+    .filter((card) => !isUnlearnedNewCard(card) && isVocabDueNow(card, nowMs))
+    .sort(orderByDue);
+  const unlearnedNewCards = vocabCards.filter(isUnlearnedNewCard).sort(orderByDue);
+  const newWords = unlearnedNewCards.length;
+
+  const slotsLeft = Math.max(0, goal - reviewedToday);
+  // 待复习词不占新词名额：先保证所有到期旧词都能复习，再用剩下的名额解锁今天的新词。
+  const newSlots = Math.min(unlearnedNewCards.length, Math.max(0, slotsLeft - dueReviewCards.length));
+  const todayNewCards = unlearnedNewCards.slice(0, newSlots);
+  const queue = [...dueReviewCards, ...todayNewCards];
+
+  const todayPlan = Math.max(
+    reviewedToday,
+    Math.min(goal, reviewedToday + queue.length),
+  );
+  const remaining = queue.length;
   const progress = todayPlan > 0 ? Math.min(100, Math.round((reviewedToday / todayPlan) * 100)) : 0;
 
   return {
     total: vocabCards.length,
-    due: dueCards.length,
+    due: dueReviewCards.length,
     newWords,
+    todayNew: todayNewCards.length,
     reviewedToday,
     dailyGoal: goal,
     todayPlan,
     remaining,
     progress,
-    queue: remaining > 0 ? buildVocabQueue(vocabCards, { now, limit: remaining }) : [],
+    queue,
   };
 }
 
@@ -518,7 +673,6 @@ const INFLECTION_SUFFIXES = [
   "s",
   "es",
   "ed",
-  "d",
   "ing",
   "ies",
   "ied",
@@ -545,6 +699,8 @@ export function vocabWordForms(word: string): string[] {
   const base = compact(word);
   if (!base) return [];
   const forms = new Set<string>([base]);
+  // 1–2 个字母的短词不生成屈折形式：避免 i+s=is、a+s=as、be+ed=bed 这类跨词误匹配。
+  if (base.length < 3) return [base];
   for (const suffix of INFLECTION_SUFFIXES) forms.add(base + suffix);
   if (/e$/i.test(base)) {
     const stem = base.slice(0, -1);

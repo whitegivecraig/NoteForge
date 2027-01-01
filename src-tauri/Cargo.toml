@@ -1,6 +1,6 @@
 [package]
 name = "noteforge"
-version = "2.3.0"
+version = "2.4.0"
 description = "NoteForge / 知枢 — local-first study workbench for students"
 authors = ["NoteForge"]
 edition = "2021"
@@ -50,6 +50,12 @@ dirs = "7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
+
+# 开发构建不生成完整调试信息。Cargo 1.100 会把每个构建单元的产物放进独立哈希目录，
+# 默认的完整调试信息会让单份 noteforge_lib 产物膨胀到 ~1.5 GB（.lib/.rlib/.pdb/.o 各一份）。
+# 关掉 dev 调试符号后单份产物大幅缩小；release 的 strip/lto 不变。
+[profile.dev]
+debug = 0
 
 # 发布体积优化：Android / 桌面 release 通用，优先减小二进制体积
 [profile.release]

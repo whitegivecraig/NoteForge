@@ -123,17 +123,17 @@ pub fn bump_hlc_floor(conn: &Connection, remote_hlc: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn latest_local_change(conn: &Connection, entity_type: &str, entity_id: &str) -> AppResult<(String, i64)> {
+fn latest_local_change(conn: &Connection, entity_type: &str, entity_id: &str) -> AppResult<(String, i64, String)> {
     let row = conn
         .query_row(
-            "SELECT hlc, seq FROM sync_changes
+            "SELECT hlc, seq, op FROM sync_changes
               WHERE entity_type = ?1 AND entity_id = ?2
               ORDER BY seq DESC LIMIT 1",
             params![entity_type, entity_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
         )
         .optional()?;
-    Ok(row.unwrap_or((String::new(), 0)))
+    Ok(row.unwrap_or((String::new(), 0, String::new())))
 }
 
 pub(crate) fn touch_last_sync(conn: &Connection) -> AppResult<String> {
@@ -238,6 +238,8 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
     let mut harness_task_ids: HashSet<String> = HashSet::new();
     let mut deadline_ids: HashSet<String> = HashSet::new();
     let mut ai_provider_ids: HashSet<String> = HashSet::new();
+    let mut reading_article_ids: HashSet<String> = HashSet::new();
+    let mut reading_translation_ids: HashSet<String> = HashSet::new();
 
     for ch in changes {
         if ch.op != "upsert" {
@@ -254,6 +256,8 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
             "harness_task" => { harness_task_ids.insert(ch.entity_id.clone()); }
             "deadline" => { deadline_ids.insert(ch.entity_id.clone()); }
             "ai_provider" => { ai_provider_ids.insert(ch.entity_id.clone()); }
+            "reading_article" => { reading_article_ids.insert(ch.entity_id.clone()); }
+            "reading_translation" => { reading_translation_ids.insert(ch.entity_id.clone()); }
             _ => {}
         }
     }
@@ -334,6 +338,17 @@ fn build_delta_bundle(conn: &Connection, changes: &[SyncChange]) -> AppResult<Sy
         harness_tasks: full.harness_tasks.into_iter().filter(|r| harness_task_ids.contains(&r.id)).collect(),
         deadlines: full.deadlines.into_iter().filter(|r| deadline_ids.contains(&r.id)).collect(),
         ai_providers: full.ai_providers.into_iter().filter(|r| ai_provider_ids.contains(&r.id)).collect(),
+        reading_articles: full
+            .reading_articles
+            .into_iter()
+            .filter(|r| reading_article_ids.contains(&r.id))
+            .collect(),
+        reading_translations: full
+            .reading_translations
+            .into_iter()
+            .filter(|r| reading_translation_ids.contains(&r.id))
+            .collect(),
+        export_warnings: full.export_warnings,
     })
 }
 
@@ -619,6 +634,104 @@ impl EntitySnapshot {
         }
     }
 
+    fn with_updated_at(&self, ts: &str) -> EntitySnapshot {
+        let mut out = self.clone();
+        match &mut out {
+            EntitySnapshot::Course(r) => r.updated_at = ts.to_string(),
+            EntitySnapshot::Note(r) => r.updated_at = ts.to_string(),
+            EntitySnapshot::Flashcard(r) => r.updated_at = ts.to_string(),
+        }
+        out
+    }
+
+    /// Full-row equivalence ignoring `updated_at` (which the receiver bumps for
+    /// backwards compatibility with old peers' LWW checks). Used for echo
+    /// confirmation and to avoid emitting redundant merged rows.
+    fn full_equivalent(&self, other: &EntitySnapshot) -> bool {
+        match (self, other) {
+            (EntitySnapshot::Course(a), EntitySnapshot::Course(b)) => {
+                a.id == b.id
+                    && a.name == b.name
+                    && a.semester == b.semester
+                    && a.color == b.color
+                    && a.status == b.status
+                    && a.exam_date == b.exam_date
+                    && a.sort_order == b.sort_order
+                    && a.created_at == b.created_at
+                    && a.deleted_at == b.deleted_at
+            }
+            (EntitySnapshot::Note(a), EntitySnapshot::Note(b)) => {
+                a.id == b.id
+                    && a.course_id == b.course_id
+                    && a.document_id == b.document_id
+                    && a.parent_id == b.parent_id
+                    && a.title == b.title
+                    && a.content_md == b.content_md
+                    && a.content_json == b.content_json
+                    && a.note_type == b.note_type
+                    && a.tags == b.tags
+                    && a.created_at == b.created_at
+                    && a.deleted_at == b.deleted_at
+            }
+            (EntitySnapshot::Flashcard(a), EntitySnapshot::Flashcard(b)) => {
+                a.id == b.id
+                    && a.course_id == b.course_id
+                    && a.note_id == b.note_id
+                    && a.excerpt_id == b.excerpt_id
+                    && a.front_md == b.front_md
+                    && a.back_md == b.back_md
+                    && a.source_type == b.source_type
+                    && a.tags == b.tags
+                    && a.state == b.state
+                    && a.due == b.due
+                    && a.stability.to_bits() == b.stability.to_bits()
+                    && a.difficulty.to_bits() == b.difficulty.to_bits()
+                    && a.elapsed_days.to_bits() == b.elapsed_days.to_bits()
+                    && a.scheduled_days.to_bits() == b.scheduled_days.to_bits()
+                    && a.reps == b.reps
+                    && a.lapses == b.lapses
+                    && a.last_review == b.last_review
+                    && a.created_at == b.created_at
+                    && a.deleted_at == b.deleted_at
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the current local row still matches the content fields that
+    /// `resolve_conflict` would write for `choice`. Used to refuse replaying an
+    /// outdated conflict snapshot after the entity has moved on (e.g. bulk
+    /// imports / later edits). Fields outside the resolution write set (FSRS
+    /// review state) are ignored, matching the apply_*_snapshot semantics.
+    fn resolution_matches(&self, choice: &EntitySnapshot) -> bool {
+        match (self, choice) {
+            (EntitySnapshot::Course(a), EntitySnapshot::Course(b)) => {
+                a.deleted_at.is_none()
+                    && a.name == b.name
+                    && a.semester == b.semester
+                    && a.color == b.color
+                    && a.status == b.status
+                    && a.exam_date == b.exam_date
+                    && a.sort_order == b.sort_order
+            }
+            (EntitySnapshot::Note(a), EntitySnapshot::Note(b)) => {
+                a.deleted_at.is_none()
+                    && a.title == b.title
+                    && a.content_md == b.content_md
+                    && a.note_type == b.note_type
+                    && a.tags == b.tags
+            }
+            (EntitySnapshot::Flashcard(a), EntitySnapshot::Flashcard(b)) => {
+                a.deleted_at.is_none()
+                    && a.front_md == b.front_md
+                    && a.back_md == b.back_md
+                    && a.tags == b.tags
+            }
+            _ => false,
+        }
+    }
+
+
     /// When both notes changed `contentMd` differently, try a line-level
     /// three-way merge. Returns `None` unless all three snapshots are notes and
     /// both sides edited the body differently.
@@ -749,35 +862,67 @@ impl EntitySnapshot {
     }
 }
 
+/// The last state we have confirmed `peer_device_id` actually holds, plus the
+/// HLC of the peer change that state came from. Golden rule: only ever store a
+/// snapshot that came from the peer's feed (never our local/merged state), and
+/// only advance `hlc` monotonically.
+#[derive(Clone)]
+struct PeerBase {
+    snap: EntitySnapshot,
+    hlc: String,
+}
+
 fn load_peer_base(
     conn: &Connection,
     peer_device_id: &str,
     entity_type: &str,
     entity_id: &str,
-) -> AppResult<Option<EntitySnapshot>> {
-    let raw: Option<String> = conn
+) -> AppResult<Option<PeerBase>> {
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT snapshot_json FROM sync_peer_bases
+            "SELECT snapshot_json, base_hlc FROM sync_peer_bases
               WHERE peer_device_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
             params![peer_device_id, entity_type, entity_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(json, hlc)| {
+        EntitySnapshot::from_json(entity_type, &json).map(|snap| PeerBase { snap, hlc })
+    }))
+}
+
+fn save_peer_base(
+    conn: &Connection,
+    peer_device_id: &str,
+    snap: &EntitySnapshot,
+    hlc: &str,
+) -> AppResult<()> {
+    let existing_hlc: Option<String> = conn
+        .query_row(
+            "SELECT base_hlc FROM sync_peer_bases
+              WHERE peer_device_id = ?1 AND entity_type = ?2 AND entity_id = ?3",
+            params![peer_device_id, snap.entity_type(), snap.entity_id()],
             |r| r.get(0),
         )
         .optional()?;
-    Ok(raw.and_then(|json| EntitySnapshot::from_json(entity_type, &json)))
-}
-
-fn save_peer_base(conn: &Connection, peer_device_id: &str, snap: &EntitySnapshot) -> AppResult<()> {
+    if let Some(current) = existing_hlc {
+        if !current.is_empty() && hlc <= current.as_str() {
+            return Ok(());
+        }
+    }
     conn.execute(
-        "INSERT INTO sync_peer_bases (peer_device_id, entity_type, entity_id, snapshot_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO sync_peer_bases (peer_device_id, entity_type, entity_id, snapshot_json, base_hlc, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(peer_device_id, entity_type, entity_id) DO UPDATE SET
             snapshot_json = excluded.snapshot_json,
+            base_hlc = excluded.base_hlc,
             updated_at = excluded.updated_at",
         params![
             peer_device_id,
             snap.entity_type(),
             snap.entity_id(),
             snap.to_json(),
+            hlc,
             now_iso()
         ],
     )?;
@@ -880,27 +1025,34 @@ fn load_local_snapshot(
     }
 }
 
-fn remote_snapshot_from_bundle(bundle: &SyncBundle, entity_type: &str, entity_id: &str) -> Option<EntitySnapshot> {
-    match entity_type {
-        "course" => bundle
-            .courses
-            .iter()
-            .find(|r| r.id == entity_id)
-            .cloned()
-            .map(EntitySnapshot::Course),
-        "note" => bundle
-            .notes
-            .iter()
-            .find(|r| r.id == entity_id)
-            .cloned()
-            .map(EntitySnapshot::Note),
-        "flashcard" => bundle
-            .flashcards
-            .iter()
-            .find(|r| r.id == entity_id)
-            .cloned()
-            .map(EntitySnapshot::Flashcard),
-        _ => None,
+fn is_snapshot_entity_type(entity_type: &str) -> bool {
+    matches!(entity_type, "course" | "note" | "flashcard")
+}
+
+/// O(1) lookup of the remote rows in a filtered bundle. The old linear scan
+/// made large feeds O(N^2), which was a major part of multi-second syncs.
+struct BundleIndex<'a> {
+    courses: HashMap<&'a str, &'a SyncCourseRow>,
+    notes: HashMap<&'a str, &'a SyncNoteRow>,
+    flashcards: HashMap<&'a str, &'a SyncFlashcardRow>,
+}
+
+impl<'a> BundleIndex<'a> {
+    fn new(bundle: &'a SyncBundle) -> Self {
+        Self {
+            courses: bundle.courses.iter().map(|r| (r.id.as_str(), r)).collect(),
+            notes: bundle.notes.iter().map(|r| (r.id.as_str(), r)).collect(),
+            flashcards: bundle.flashcards.iter().map(|r| (r.id.as_str(), r)).collect(),
+        }
+    }
+
+    fn remote_snapshot(&self, entity_type: &str, entity_id: &str) -> Option<EntitySnapshot> {
+        match entity_type {
+            "course" => self.courses.get(entity_id).map(|r| EntitySnapshot::Course((*r).clone())),
+            "note" => self.notes.get(entity_id).map(|r| EntitySnapshot::Note((*r).clone())),
+            "flashcard" => self.flashcards.get(entity_id).map(|r| EntitySnapshot::Flashcard((*r).clone())),
+            _ => None,
+        }
     }
 }
 
@@ -997,6 +1149,10 @@ fn hard_delete_entity(conn: &Connection, entity_type: &str, entity_id: &str) -> 
         "harness_task" => conn.execute("DELETE FROM harness_tasks WHERE id = ?1", params![entity_id])?,
         "deadline" => conn.execute("DELETE FROM deadlines WHERE id = ?1", params![entity_id])?,
         "ai_provider" => conn.execute("DELETE FROM ai_providers WHERE id = ?1", params![entity_id])?,
+        "reading_article" => conn.execute("DELETE FROM reading_articles WHERE id = ?1", params![entity_id])?,
+        "reading_translation" => {
+            conn.execute("DELETE FROM reading_translations WHERE id = ?1", params![entity_id])?
+        }
         _ => 0,
     };
     conn.execute(
@@ -1057,8 +1213,407 @@ fn filter_bundle_for_changes(bundle: &SyncBundle, active: &[&SyncChange]) -> Syn
             .filter(|r| keep("ai_provider", &r.id))
             .cloned()
             .collect(),
+        reading_articles: bundle
+            .reading_articles
+            .iter()
+            .filter(|r| keep("reading_article", &r.id))
+            .cloned()
+            .collect(),
+        reading_translations: bundle
+            .reading_translations
+            .iter()
+            .filter(|r| keep("reading_translation", &r.id))
+            .cloned()
+            .collect(),
+        export_warnings: bundle.export_warnings.clone(),
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    None,
+    /// Adopted the remote row verbatim: safe to relay `(ch.device_id, ch.hlc)`.
+    AdoptRelay,
+    /// Locally produced merged/auto-resolved state: must get a new local HLC.
+    LocalNewChange,
+    /// Same HLC but different content (buggy old peer): re-issue local state.
+    HealLocal,
+}
+
+#[derive(Clone)]
+struct SnapshotPlan {
+    apply: Option<EntitySnapshot>,
+    mode: ApplyMode,
+    base_update: Option<(EntitySnapshot, String)>,
+    relay_device: String,
+    relay_hlc: String,
+    auto_merged: usize,
+}
+
+impl SnapshotPlan {
+    fn empty(ch: &SyncChange) -> Self {
+        Self {
+            apply: None,
+            mode: ApplyMode::None,
+            base_update: None,
+            relay_device: ch.device_id.clone(),
+            relay_hlc: ch.hlc.clone(),
+            auto_merged: 0,
+        }
+    }
+}
+
+fn max_iso3(a: &str, b: &str, c: &str) -> String {
+    let mut out = a.to_string();
+    if b > out.as_str() {
+        out = b.to_string();
+    }
+    if c > out.as_str() {
+        out = c.to_string();
+    }
+    out
+}
+
+/// HLC is the primary order, but SQLite triggers stamp HLC at second
+/// granularity while `updated_at` carries millisecond precision. When two
+/// devices edit within the same second their HLC ms part ties and the
+/// per-device counter is not comparable across devices, so fall back to
+/// `updated_at` for that tie before the final HLC lexical tie-break.
+fn remote_wins_lww(
+    remote_hlc: &str,
+    local_hlc: &str,
+    remote_updated_at: &str,
+    local_updated_at: &str,
+) -> bool {
+    let (remote_ms, _) = hlc_parts(remote_hlc);
+    let (local_ms, _) = hlc_parts(local_hlc);
+    if remote_ms != local_ms {
+        return remote_ms > local_ms;
+    }
+    if remote_updated_at != local_updated_at {
+        return remote_updated_at > local_updated_at;
+    }
+    remote_hlc > local_hlc
+}
+
+fn table_row_exists(conn: &Connection, table: &str, id: &str) -> AppResult<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            &format!("SELECT 1 FROM {table} WHERE id = ?1"),
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn close_conflicts_for_entity(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    status: &str,
+) -> AppResult<usize> {
+    let n = conn.execute(
+        "UPDATE sync_conflicts SET status = ?3, resolved_at = ?4
+          WHERE entity_type = ?1 AND entity_id = ?2 AND status = 'open'",
+        params![entity_type, entity_id, status, now_iso()],
+    )?;
+    Ok(n)
+}
+
+/// Single-entity decision tree for course / note / flashcard upserts.
+///
+/// HLC is the sole primary ordering. Rules:
+/// - `ch.hlc == local_hlc`: echo of the exact version we already hold. Never
+///   conflict, never re-apply; only confirm base when content matches.
+/// - same device, older HLC: historical self-echo (e.g. our old change relayed
+///   back by a peer). Never conflict/merge/apply/relay; record the peer's row as
+///   base at that HLC.
+/// - different device: if we haven't changed locally since the cursor, adopt the
+///   newer remote verbatim (relay allowed). If both moved, three-way merge when
+///   a trustworthy base exists; otherwise record a real conflict. LWW tie-break
+///   uses HLC, not `updated_at`.
+/// - deleted tombstones never create conflicts: the newer HLC wins.
+#[allow(clippy::too_many_arguments)]
+fn plan_snapshot_change(
+    conn: &Connection,
+    peer_device_id: &str,
+    local_device: &str,
+    ch: &SyncChange,
+    remote: &EntitySnapshot,
+    local: Option<&EntitySnapshot>,
+    local_hlc: &str,
+    base: Option<&PeerBase>,
+    prev_hlc: &str,
+    existing_base_hlc: &str,
+    now: &str,
+) -> AppResult<(SnapshotPlan, bool)> {
+    let ch_hlc = ch.hlc.as_str();
+    let mut plan = SnapshotPlan::empty(ch);
+    if ch_hlc > existing_base_hlc {
+        plan.base_update = Some((remote.clone(), ch.hlc.clone()));
+    }
+    let bump = |snap: &EntitySnapshot, local_ts: &str| -> EntitySnapshot {
+        let ts = max_iso3(local_ts, snap.updated_at(), now);
+        snap.with_updated_at(&ts)
+    };
+    let adopt_remote = |plan: &mut SnapshotPlan, local_ts: &str| {
+        plan.apply = Some(bump(remote, local_ts));
+        plan.mode = ApplyMode::AdoptRelay;
+    };
+
+    let Some(l) = local else {
+        // Local row missing: adopt remote so missing entities heal / bootstrap.
+        adopt_remote(&mut plan, "");
+        return Ok((plan, false));
+    };
+
+    if ch_hlc == local_hlc {
+        if l.full_equivalent(remote) {
+            return Ok((plan, false));
+        }
+        // Same HLC claims the same change but contents differ (usually an old
+        // peer that relayed a newer HLC with stale row content). Do not apply
+        // or confirm base; re-issue our local version with a fresh HLC.
+        plan.mode = ApplyMode::HealLocal;
+        plan.base_update = None;
+        return Ok((plan, false));
+    }
+    if ch.device_id == local_device && ch_hlc < local_hlc {
+        // Relay of our own earlier change. Never let it overwrite us or count
+        // as a conflict; remember the peer really holds `remote` at this HLC.
+        return Ok((plan, false));
+    }
+
+    let remote_newer = local_hlc.is_empty()
+        || remote_wins_lww(ch_hlc, local_hlc, remote.updated_at(), l.updated_at());
+    if l.is_deleted() || remote.is_deleted() {
+        if remote_newer {
+            adopt_remote(&mut plan, l.updated_at());
+        }
+        return Ok((plan, false));
+    }
+
+    let local_moved = !local_hlc.is_empty() && local_hlc > prev_hlc;
+    if !local_moved {
+        if remote_newer {
+            adopt_remote(&mut plan, l.updated_at());
+        }
+        return Ok((plan, false));
+    }
+
+    if let Some(base) = base {
+        let base_snap = &base.snap;
+        let local_changed = l.changed_fields(base_snap);
+        let remote_changed = remote.changed_fields(base_snap);
+        let differing = l.changed_fields(remote);
+        let mut conflict_fields: Vec<String> = differing
+            .iter()
+            .filter(|field| local_changed.contains(field) && remote_changed.contains(field))
+            .cloned()
+            .collect();
+        if conflict_fields.iter().any(|field| field == "contentMd") {
+            if let Some(outcome) = l.content_line_merge(base_snap, remote) {
+                if !outcome.had_conflict {
+                    conflict_fields.retain(|field| field != "contentMd");
+                }
+            }
+        }
+        let prefer_remote = remote_wins_lww(ch_hlc, local_hlc, remote.updated_at(), l.updated_at());
+        let merged = l.merged_with(base_snap, remote, prefer_remote);
+        let merged_vs_local = merged.changed_fields(l);
+        plan.auto_merged = merged_vs_local
+            .iter()
+            .filter(|field| !conflict_fields.contains(field))
+            .count();
+        let conflict_inserted = if conflict_fields.is_empty() {
+            false
+        } else {
+            let local_choice = l.merged_with(base_snap, remote, false);
+            let remote_choice = l.merged_with(base_snap, remote, true);
+            record_conflict(
+                conn,
+                &local_choice,
+                &remote_choice,
+                &conflict_fields,
+                local_hlc,
+                ch_hlc,
+                local_device,
+                peer_device_id,
+            )?
+        };
+        if !merged.full_equivalent(l) {
+            plan.apply = Some(bump(&merged, l.updated_at()));
+            plan.mode = ApplyMode::LocalNewChange;
+        }
+        return Ok((plan, conflict_inserted));
+    }
+
+    // No trustworthy base: if local changed since the cursor AND remote differs,
+    // this is a genuine concurrent change and must surface as a conflict. Never
+    // guess with HLC LWW for conflicting content (that silently drops edits),
+    // except for picking which whole-row snapshot the DB shows until resolved.
+    let fields = l.changed_fields(remote);
+    if fields.is_empty() {
+        if remote_newer && !remote.full_equivalent(l) {
+            adopt_remote(&mut plan, l.updated_at());
+        }
+        return Ok((plan, false));
+    }
+    let conflict_inserted = record_conflict(
+        conn,
+        l,
+        remote,
+        &fields,
+        local_hlc,
+        ch_hlc,
+        local_device,
+        peer_device_id,
+    )?;
+    if remote_newer {
+        adopt_remote(&mut plan, l.updated_at());
+    }
+    Ok((plan, conflict_inserted))
+}
+
+struct ApplyOutcome {
+    applied: bool,
+    inserted: bool,
+    skipped_older: bool,
+}
+
+fn apply_course_full(conn: &Connection, row: &SyncCourseRow) -> AppResult<ApplyOutcome> {
+    if table_row_exists(conn, "courses", &row.id)? {
+        conn.execute(
+            "UPDATE courses
+                SET name = ?2, semester = ?3, color = ?4, status = ?5, exam_date = ?6,
+                    sort_order = ?7, updated_at = ?8, deleted_at = ?9
+              WHERE id = ?1",
+            params![
+                row.id, row.name, row.semester, row.color, row.status, row.exam_date,
+                row.sort_order, row.updated_at, row.deleted_at
+            ],
+        )?;
+        Ok(ApplyOutcome { applied: true, inserted: false, skipped_older: false })
+    } else {
+        conn.execute(
+            "INSERT INTO courses (id, name, semester, color, status, exam_date, sort_order, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.id, row.name, row.semester, row.color, row.status, row.exam_date,
+                row.sort_order, row.created_at, row.updated_at, row.deleted_at
+            ],
+        )?;
+        Ok(ApplyOutcome { applied: true, inserted: true, skipped_older: false })
+    }
+}
+
+fn apply_note_full(conn: &Connection, row: &SyncNoteRow) -> AppResult<ApplyOutcome> {
+    if !table_row_exists(conn, "courses", &row.course_id)? {
+        return Ok(ApplyOutcome { applied: false, inserted: false, skipped_older: true });
+    }
+    let document_id: Option<String> = match row.document_id.as_deref() {
+        Some(did) if table_row_exists(conn, "documents", did)? => Some(did.to_string()),
+        _ => None,
+    };
+    if table_row_exists(conn, "notes", &row.id)? {
+        conn.execute(
+            "UPDATE notes
+                SET course_id = ?2, document_id = ?3, title = ?4, content_md = ?5,
+                    content_json = ?6, note_type = ?7, tags = ?8, updated_at = ?9, deleted_at = ?10
+              WHERE id = ?1",
+            params![
+                row.id, row.course_id, document_id, row.title, row.content_md,
+                row.content_json, row.note_type, row.tags, row.updated_at, row.deleted_at
+            ],
+        )?;
+        Ok(ApplyOutcome { applied: true, inserted: false, skipped_older: false })
+    } else {
+        conn.execute(
+            "INSERT INTO notes (id, course_id, document_id, parent_id, title, content_md, content_json,
+                                note_type, tags, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                row.id, row.course_id, document_id, row.title, row.content_md, row.content_json,
+                row.note_type, row.tags, row.created_at, row.updated_at, row.deleted_at
+            ],
+        )?;
+        Ok(ApplyOutcome { applied: true, inserted: true, skipped_older: false })
+    }
+}
+
+fn apply_flashcard_full(conn: &Connection, row: &SyncFlashcardRow) -> AppResult<ApplyOutcome> {
+    if !table_row_exists(conn, "courses", &row.course_id)? {
+        return Ok(ApplyOutcome { applied: false, inserted: false, skipped_older: true });
+    }
+    let note_id: Option<&str> = match row.note_id.as_deref() {
+        Some(nid) if table_row_exists(conn, "notes", nid)? => Some(nid),
+        _ => None,
+    };
+    let excerpt_id: Option<&str> = match row.excerpt_id.as_deref() {
+        Some(eid) if table_row_exists(conn, "excerpts", eid)? => Some(eid),
+        _ => None,
+    };
+    if table_row_exists(conn, "flashcards", &row.id)? {
+        conn.execute(
+            "UPDATE flashcards
+                SET course_id = ?2, note_id = ?3, excerpt_id = ?4, front_md = ?5,
+                    back_md = ?6, source_type = ?7, tags = ?8, state = ?9, due = ?10,
+                    stability = ?11, difficulty = ?12, elapsed_days = ?13,
+                    scheduled_days = ?14, reps = ?15, lapses = ?16, last_review = ?17,
+                    updated_at = ?18, deleted_at = ?19
+              WHERE id = ?1",
+            params![
+                row.id, row.course_id, note_id, excerpt_id, row.front_md, row.back_md,
+                row.source_type, row.tags, row.state, row.due, row.stability, row.difficulty,
+                row.elapsed_days, row.scheduled_days, row.reps, row.lapses, row.last_review,
+                row.updated_at, row.deleted_at
+            ],
+        )?;
+        Ok(ApplyOutcome { applied: true, inserted: false, skipped_older: false })
+    } else {
+        conn.execute(
+            "INSERT INTO flashcards (id, course_id, note_id, excerpt_id, front_md, back_md, source_type, tags,
+                                     state, due, stability, difficulty, elapsed_days, scheduled_days, reps, lapses,
+                                     last_review, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            params![
+                row.id, row.course_id, note_id, excerpt_id, row.front_md, row.back_md,
+                row.source_type, row.tags, row.state, row.due, row.stability, row.difficulty,
+                row.elapsed_days, row.scheduled_days, row.reps, row.lapses, row.last_review,
+                row.created_at, row.updated_at, row.deleted_at
+            ],
+        )?;
+        Ok(ApplyOutcome { applied: true, inserted: true, skipped_older: false })
+    }
+}
+
+fn apply_snapshot_full(conn: &Connection, snap: &EntitySnapshot) -> AppResult<ApplyOutcome> {
+    match snap {
+        EntitySnapshot::Course(row) => apply_course_full(conn, row),
+        EntitySnapshot::Note(row) => apply_note_full(conn, row),
+        EntitySnapshot::Flashcard(row) => apply_flashcard_full(conn, row),
+    }
+}
+
+fn empty_merge_report() -> SyncMergeReport {
+    SyncMergeReport {
+        courses_inserted: 0,
+        courses_updated: 0,
+        notes_inserted: 0,
+        notes_updated: 0,
+        flashcards_inserted: 0,
+        flashcards_updated: 0,
+        review_logs_inserted: 0,
+        harness_tasks_inserted: 0,
+        harness_tasks_updated: 0,
+        deadlines_inserted: 0,
+        deadlines_updated: 0,
+        skipped_older: 0,
+        changed_rows: 0,
+    }
+}
+
 
 /// Imports a device feed incrementally (cursor per peer, conflict snapshots, purge
 /// propagation). Returns merge counts plus conflict/purge stats.
@@ -1147,6 +1702,12 @@ pub fn import_sync_feed(
     }
 
     let filtered = filter_bundle_for_changes(&feed.bundle, &active);
+    let index = BundleIndex::new(&filtered);
+    let active_snapshot_keys: HashSet<(String, String)> = active
+        .iter()
+        .filter(|c| c.op == "upsert" && is_snapshot_entity_type(&c.entity_type))
+        .map(|c| (c.entity_type.clone(), c.entity_id.clone()))
+        .collect();
     let mut merge_report: Option<SyncMergeReport> = None;
     let mut conflicts_detected = 0usize;
     let mut purged = 0usize;
@@ -1155,205 +1716,339 @@ pub fn import_sync_feed(
 
     in_savepoint(conn, "sp_import_sync_feed", |tx| {
         set_suppress(tx, true)?;
-        let mut merge_plans: HashMap<(String, String), EntitySnapshot> = HashMap::new();
-
-        // 1) conflict detection & field-level merge planning against pre-merge local state
         for ch in &active {
             if ch.hlc.as_str() > max_remote_hlc.as_str() {
                 max_remote_hlc = ch.hlc.clone();
             }
-            if ch.op != "upsert" || !matches!(ch.entity_type.as_str(), "course" | "note" | "flashcard") {
+        }
+
+        // 1) Single-entity decision tree for course / note / flashcard against
+        // pre-merge local state. HLC is the sole ordering; echo filtering happens
+        // before any conflict or merge logic.
+        let mut plans: HashMap<(String, String), SnapshotPlan> = HashMap::new();
+        let decision_now = now_iso();
+        for ch in &active {
+            if ch.op != "upsert" || !is_snapshot_entity_type(&ch.entity_type) {
                 continue;
             }
-            let remote = match remote_snapshot_from_bundle(&filtered, &ch.entity_type, &ch.entity_id) {
-                Some(r) => r,
-                None => continue,
+            let key = (ch.entity_type.clone(), ch.entity_id.clone());
+            if plans.contains_key(&key) {
+                continue;
+            }
+            let Some(remote) = index.remote_snapshot(&ch.entity_type, &ch.entity_id) else {
+                continue;
             };
-            let local = match load_local_snapshot(tx, &ch.entity_type, &ch.entity_id)? {
-                Some(l) => l,
-                None => continue,
-            };
-            if local.is_deleted() || remote.is_deleted() {
-                continue;
-            }
-            let (local_hlc, _) = latest_local_change(tx, &ch.entity_type, &ch.entity_id)?;
-            if local_hlc.is_empty() || local_hlc.as_str() <= prev_hlc.as_str() {
-                continue;
-            }
-            let base = load_peer_base(tx, &feed.device_id, &ch.entity_type, &ch.entity_id)?;
-            if let Some(base) = base {
-                let local_changed = local.changed_fields(&base);
-                let remote_changed = remote.changed_fields(&base);
-                let differing = local.changed_fields(&remote);
-                // A conflict is a field both sides changed differently since the
-                // last shared snapshot. Fields only one side touched merge cleanly.
-                let mut conflict_fields: Vec<String> = differing
-                    .iter()
-                    .filter(|field| local_changed.contains(field) && remote_changed.contains(field))
-                    .cloned()
-                    .collect();
-                // If both sides edited the note body on disjoint lines, the
-                // line-level merge resolves contentMd cleanly (not a conflict).
-                if conflict_fields.iter().any(|field| field == "contentMd") {
-                    if let Some(outcome) = local.content_line_merge(&base, &remote) {
-                        if !outcome.had_conflict {
-                            conflict_fields.retain(|field| field != "contentMd");
-                        }
-                    }
-                }
-                let remote_wins = remote.updated_at() > local.updated_at();
-                let merged = local.merged_with(&base, &remote, remote_wins);
-                let merged_vs_local = merged.changed_fields(&local);
-                let merged_non_conflict = merged_vs_local
-                    .iter()
-                    .filter(|field| !conflict_fields.contains(field))
-                    .count();
-                auto_merged_fields += merged_non_conflict;
-                if !merged_vs_local.is_empty() {
-                    merge_plans.insert(
-                        (ch.entity_type.clone(), ch.entity_id.clone()),
-                        merged.clone(),
-                    );
-                }
-                if conflict_fields.is_empty() {
-                    continue;
-                }
-                // Conflict snapshots both include the auto-merged non-conflicting
-                // fields, so resolving "local/remote" never throws away the other
-                // side's clean edits.
-                let local_choice = local.merged_with(&base, &remote, false);
-                let remote_choice = local.merged_with(&base, &remote, true);
-                let inserted = record_conflict(
-                    tx,
-                    &local_choice,
-                    &remote_choice,
-                    &conflict_fields,
-                    &local_hlc,
-                    &ch.hlc,
-                    &local_device,
-                    &feed.device_id,
-                )?;
-                if inserted {
-                    conflicts_detected += 1;
-                }
-                continue;
-            }
-            let fields = local.changed_fields(&remote);
-            if fields.is_empty() {
-                continue;
-            }
-            let inserted = record_conflict(
+            let local = load_local_snapshot(tx, &ch.entity_type, &ch.entity_id)?;
+            let (local_hlc, _seq, _op) = latest_local_change(tx, &ch.entity_type, &ch.entity_id)?;
+            // Legacy bases (pre-v14) carry base_hlc='': their source is unknown, so
+            // they must not be trusted as a common ancestor. Treat as no base and
+            // let the next honest observation overwrite them.
+            let base = load_peer_base(tx, &feed.device_id, &ch.entity_type, &ch.entity_id)?
+                .filter(|b| !b.hlc.is_empty());
+            let existing_base_hlc = base.as_ref().map(|b| b.hlc.as_str()).unwrap_or("");
+            let (plan, conflict) = plan_snapshot_change(
                 tx,
-                &local,
-                &remote,
-                &fields,
-                &local_hlc,
-                &ch.hlc,
-                &local_device,
                 &feed.device_id,
+                &local_device,
+                ch,
+                &remote,
+                local.as_ref(),
+                &local_hlc,
+                base.as_ref(),
+                &prev_hlc,
+                existing_base_hlc,
+                &decision_now,
             )?;
-            if inserted {
+            if conflict {
                 conflicts_detected += 1;
             }
+            auto_merged_fields += plan.auto_merged;
+            plans.insert(key, plan);
         }
 
-        // 2) remote hard purges
+        // 2) Remote hard purges. Idempotent convergence: if we already hold a
+        // purge tombstone at >= this HLC and the row is gone, do nothing (no
+        // relay record), which stops the purge ping-pong seq growth.
         for ch in &active {
-            if ch.op == "purge" {
+            if ch.op != "purge" {
+                continue;
+            }
+            let (local_hlc, _seq, local_op) =
+                latest_local_change(tx, &ch.entity_type, &ch.entity_id)?;
+            let exists = entity_exists(tx, &ch.entity_type, &ch.entity_id)?;
+            if !exists && local_op == "purge" && local_hlc.as_str() >= ch.hlc.as_str() {
+                delete_peer_base(tx, &feed.device_id, &ch.entity_type, &ch.entity_id)?;
+                continue;
+            }
+            if exists && !local_hlc.is_empty() && local_hlc.as_str() > ch.hlc.as_str() {
+                // A newer local edit exists than this purge: ignore the stale purge.
+                continue;
+            }
+            if exists {
                 purged += hard_delete_entity(tx, &ch.entity_type, &ch.entity_id)?;
+                close_conflicts_for_entity(tx, &ch.entity_type, &ch.entity_id, "purged")?;
+            }
+            let (after_hlc, _after_seq, after_op) =
+                latest_local_change(tx, &ch.entity_type, &ch.entity_id)?;
+            let already = after_op == "purge" && after_hlc.as_str() >= ch.hlc.as_str();
+            if !already && (after_hlc.is_empty() || after_hlc.as_str() < ch.hlc.as_str()) {
+                // Relay the purge tombstone once so third devices can converge.
+                tx.execute(
+                    "INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+                     VALUES (?1, ?2, ?3, 'purge', ?4, ?5)",
+                    params![ch.device_id, ch.entity_type, ch.entity_id, ch.hlc, now_iso()],
+                )?;
+            }
+            delete_peer_base(tx, &feed.device_id, &ch.entity_type, &ch.entity_id)?;
+        }
+
+        // 2.5) Apply snapshot rows ourselves in dependency order (course -> note
+        // -> flashcard). Non-snapshot rows are still imported by the bundle
+        // importer below; snapshot rows are stripped from its bundle.
+        bump_hlc_floor(tx, &max_remote_hlc)?;
+        let mut manual_report = empty_merge_report();
+        let mut applied_snapshots: Vec<EntitySnapshot> = Vec::new();
+        let mut base_updates: Vec<(EntitySnapshot, String)> = Vec::new();
+        let mut heal_keys: Vec<(String, String)> = Vec::new();
+        let mut plan_keys: Vec<(String, String)> = plans.keys().cloned().collect();
+        plan_keys.sort_by(|a, b| {
+            let rank = |t: &str| match t {
+                "course" => 0,
+                "note" => 1,
+                "flashcard" => 2,
+                _ => 3,
+            };
+            rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.1.cmp(&b.1))
+        });
+        for key in plan_keys {
+            let plan = match plans.get(&key) {
+                Some(p) => p.clone(),
+                None => continue,
+            };
+            match plan.mode {
+                ApplyMode::None => {
+                    if let Some((snap, hlc)) = &plan.base_update {
+                        base_updates.push((snap.clone(), hlc.clone()));
+                    }
+                }
+                ApplyMode::HealLocal => {
+                    heal_keys.push(key);
+                    if let Some((snap, hlc)) = &plan.base_update {
+                        base_updates.push((snap.clone(), hlc.clone()));
+                    }
+                }
+                ApplyMode::AdoptRelay | ApplyMode::LocalNewChange => {
+                    let Some(snap) = plan.apply.clone() else {
+                        continue;
+                    };
+                    let outcome = apply_snapshot_full(tx, &snap)?;
+                    if outcome.skipped_older {
+                        manual_report.skipped_older += 1;
+                        continue;
+                    }
+                    if !outcome.applied {
+                        continue;
+                    }
+                    manual_report.changed_rows += 1;
+                    match snap.entity_type() {
+                        "course" => {
+                            if outcome.inserted {
+                                manual_report.courses_inserted += 1;
+                            } else {
+                                manual_report.courses_updated += 1;
+                            }
+                        }
+                        "note" => {
+                            if outcome.inserted {
+                                manual_report.notes_inserted += 1;
+                            } else {
+                                manual_report.notes_updated += 1;
+                            }
+                            applied_snapshots.push(snap.clone());
+                        }
+                        "flashcard" => {
+                            if outcome.inserted {
+                                manual_report.flashcards_inserted += 1;
+                            } else {
+                                manual_report.flashcards_updated += 1;
+                            }
+                            applied_snapshots.push(snap.clone());
+                        }
+                        _ => {}
+                    }
+                    if plan.mode == ApplyMode::LocalNewChange {
+                        let hlc = next_hlc(tx)?;
+                        tx.execute(
+                            "INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+                             VALUES (?1, ?2, ?3, 'upsert', ?4, ?5)",
+                            params![
+                                local_device,
+                                snap.entity_type(),
+                                snap.entity_id(),
+                                hlc,
+                                now_iso()
+                            ],
+                        )?;
+                    } else {
+                        // Adopted verbatim: honest relay of the original change.
+                        tx.execute(
+                            "INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
+                             VALUES (?1, ?2, ?3, 'upsert', ?4, ?5)",
+                            params![
+                                plan.relay_device,
+                                snap.entity_type(),
+                                snap.entity_id(),
+                                plan.relay_hlc,
+                                now_iso()
+                            ],
+                        )?;
+                    }
+                    if let Some((bsnap, bhlc)) = &plan.base_update {
+                        base_updates.push((bsnap.clone(), bhlc.clone()));
+                    }
+                }
             }
         }
 
-        // 3) LWW merge of the remaining upsert rows
-        let report = import_sync_bundle_with_library(tx, &filtered, library_dir)?;
-        merge_report = Some(report);
-
+        // 3) LWW merge of the remaining (non-snapshot) upsert rows. Snapshot
+        // entities were already decided and applied above.
+        let mut bundle_for_import = filtered.clone();
+        bundle_for_import.courses.retain(|r| {
+            !active_snapshot_keys.contains(&("course".to_string(), r.id.clone()))
+        });
+        bundle_for_import.notes.retain(|r| {
+            !active_snapshot_keys.contains(&("note".to_string(), r.id.clone()))
+        });
+        bundle_for_import.flashcards.retain(|r| {
+            !active_snapshot_keys.contains(&("flashcard".to_string(), r.id.clone()))
+        });
+        let mut report = import_sync_bundle_with_library(tx, &bundle_for_import, library_dir)?;
         // import_sync_bundle resets suppress at its end; re-arm for bookkeeping writes
         set_suppress(tx, true)?;
+        report.courses_inserted += manual_report.courses_inserted;
+        report.courses_updated += manual_report.courses_updated;
+        report.notes_inserted += manual_report.notes_inserted;
+        report.notes_updated += manual_report.notes_updated;
+        report.flashcards_inserted += manual_report.flashcards_inserted;
+        report.flashcards_updated += manual_report.flashcards_updated;
+        report.skipped_older += manual_report.skipped_older;
+        report.changed_rows += manual_report.changed_rows;
+        merge_report = Some(report);
 
-        // 3.5) Apply field-level merged rows. Non-conflicting fields from both
-        // sides are combined; conflicting fields use the LWW side until the
-        // user resolves them in the conflict center. Each changed row emits one
-        // new local change so the merged state reaches other devices.
-        if !merge_plans.is_empty() {
-            bump_hlc_floor(tx, &max_remote_hlc)?;
-            for merged in merge_plans.values() {
-                let current = load_local_snapshot(tx, merged.entity_type(), merged.entity_id())?;
-                let needs_apply = current
-                    .as_ref()
-                    .map(|c| !merged.changed_fields(c).is_empty())
-                    .unwrap_or(true);
-                if !needs_apply {
-                    continue;
+        // Post-bundle FK fixups: documents/excerpts are imported by the bundle
+        // importer after our snapshot rows, so resolve links now that they exist.
+        if !applied_snapshots.is_empty() {
+            let mut notes_touched = false;
+            for snap in &applied_snapshots {
+                match snap {
+                    EntitySnapshot::Note(row) => {
+                        notes_touched = true;
+                        if let Some(doc_id) = row.document_id.as_deref() {
+                            if table_row_exists(tx, "documents", doc_id)? {
+                                tx.execute(
+                                    "UPDATE notes SET document_id = ?2 WHERE id = ?1",
+                                    params![row.id, doc_id],
+                                )?;
+                            }
+                        }
+                        if let Some(parent_id) = row.parent_id.as_deref() {
+                            if parent_id != row.id && table_row_exists(tx, "notes", parent_id)? {
+                                tx.execute(
+                                    "UPDATE notes SET parent_id = ?2 WHERE id = ?1",
+                                    params![row.id, parent_id],
+                                )?;
+                            }
+                        }
+                    }
+                    EntitySnapshot::Flashcard(row) => {
+                        if let Some(eid) = row.excerpt_id.as_deref() {
+                            if table_row_exists(tx, "excerpts", eid)? {
+                                tx.execute(
+                                    "UPDATE flashcards SET excerpt_id = ?2 WHERE id = ?1",
+                                    params![row.id, eid],
+                                )?;
+                            }
+                        }
+                        if let Some(nid) = row.note_id.as_deref() {
+                            if table_row_exists(tx, "notes", nid)? {
+                                tx.execute(
+                                    "UPDATE flashcards SET note_id = ?2 WHERE id = ?1",
+                                    params![row.id, nid],
+                                )?;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                match merged {
-                    EntitySnapshot::Course(row) => apply_course_snapshot(tx, row)?,
-                    EntitySnapshot::Note(row) => apply_note_snapshot(tx, row)?,
-                    EntitySnapshot::Flashcard(row) => apply_flashcard_snapshot(tx, row)?,
-                }
+            }
+            if notes_touched {
+                tx.execute("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')", [])?;
+            }
+        }
+
+        // 3.5) Heal same-HLC content mismatch (buggy old peer): keep our content,
+        // bump updated_at and issue a fresh local HLC so the peer can pull it.
+        for (etype, eid) in &heal_keys {
+            let ts = now_iso();
+            let changed = match etype.as_str() {
+                "course" => tx.execute(
+                    "UPDATE courses SET updated_at = ?2 WHERE id = ?1",
+                    params![eid, ts],
+                )?,
+                "note" => tx.execute(
+                    "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
+                    params![eid, ts],
+                )?,
+                "flashcard" => tx.execute(
+                    "UPDATE flashcards SET updated_at = ?2 WHERE id = ?1",
+                    params![eid, ts],
+                )?,
+                _ => 0,
+            };
+            if changed > 0 {
                 let hlc = next_hlc(tx)?;
                 tx.execute(
                     "INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
                      VALUES (?1, ?2, ?3, 'upsert', ?4, ?5)",
-                    params![
-                        local_device,
-                        merged.entity_type(),
-                        merged.entity_id(),
-                        hlc,
-                        now_iso()
-                    ],
+                    params![local_device, etype, eid, hlc, now_iso()],
                 )?;
             }
         }
 
-        // Relay: make imported/observed state available in this device's own feed so a
-        // third device can bootstrap through any online peer. We reuse the original HLC
-        // and skip when the local latest change already carries it, which prevents
-        // endless echo between devices.
+        // 4) Relay non-snapshot imported rows so third devices can bootstrap
+        // through this peer. Snapshot rows were handled per-plan above (only
+        // verbatim-adopted rows are ever relayed).
         for ch in &active {
-            let (local_hlc, _) = latest_local_change(tx, &ch.entity_type, &ch.entity_id)?;
+            if ch.op != "upsert" || is_snapshot_entity_type(&ch.entity_type) {
+                continue;
+            }
+            let (local_hlc, _, _) =
+                latest_local_change(tx, &ch.entity_type, &ch.entity_id)?;
             if local_hlc == ch.hlc {
                 continue;
             }
             if !local_hlc.is_empty() && local_hlc.as_str() > ch.hlc.as_str() {
                 continue;
             }
-            if ch.op == "upsert" && !entity_exists(tx, &ch.entity_type, &ch.entity_id)? {
-                continue;
-            }
-            if ch.op == "purge" && entity_exists(tx, &ch.entity_type, &ch.entity_id)? {
+            if !entity_exists(tx, &ch.entity_type, &ch.entity_id)? {
                 continue;
             }
             tx.execute(
                 "INSERT INTO sync_changes (device_id, entity_type, entity_id, op, hlc, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, 'upsert', ?4, ?5)",
                 params![
                     ch.device_id,
                     ch.entity_type,
                     ch.entity_id,
-                    ch.op,
                     ch.hlc,
                     now_iso()
                 ],
             )?;
         }
 
-        // Remember the post-merge state as this peer's next common ancestor, so the
-// following sync can do a real three-way field merge instead of treating every
-// different field as a conflict.
-        let mut base_seen: HashSet<(String, String)> = HashSet::new();
-        for ch in &active {
-            if !matches!(ch.entity_type.as_str(), "course" | "note" | "flashcard") {
-                continue;
-            }
-            if !base_seen.insert((ch.entity_type.clone(), ch.entity_id.clone())) {
-                continue;
-            }
-            if ch.op == "purge" {
-                delete_peer_base(tx, &feed.device_id, &ch.entity_type, &ch.entity_id)?;
-            } else if let Some(snap) = load_local_snapshot(tx, &ch.entity_type, &ch.entity_id)? {
-                save_peer_base(tx, &feed.device_id, &snap)?;
-            }
+        // 5) Peer bases: only confirmed remote snapshots, monotonically by HLC.
+        for (snap, hlc) in &base_updates {
+            save_peer_base(tx, &feed.device_id, snap, hlc)?;
         }
 
         let next_seq = prev_seq.max(feed.latest_seq).max(
@@ -1623,27 +2318,53 @@ pub fn resolve_conflict(
         message = format!("已保留当前版本，并把另一版本另存为「冲突副本 · {}」", losing.title);
     } else {
         let chosen = if resolution == "remote" { &remote_snap } else { &local_snap };
-        match entity_type.as_str() {
-            "note" => {
-                let snap: SyncNoteRow = serde_json::from_value(chosen.clone())
-                    .map_err(|_| AppError::Validation("冲突快照损坏".into()))?;
-                apply_note_snapshot(conn, &snap)?;
-                message = format!("已采用{}版本：{}", if resolution == "remote" { "远端" } else { "本机" }, snap.title);
+        // Stale-snapshot protection: if the current row no longer matches either
+        // side of this conflict (e.g. it evolved after bulk imports or later
+        // edits), closing the conflict must never replay an outdated snapshot.
+        let is_snapshot_type = matches!(entity_type.as_str(), "note" | "course" | "flashcard");
+        let stale = if is_snapshot_type {
+            let other_raw = if resolution == "remote" { &local_json } else { &remote_json };
+            let choice = EntitySnapshot::from_json(&entity_type, &chosen.to_string());
+            let other = EntitySnapshot::from_json(&entity_type, other_raw);
+            match (choice, load_local_snapshot(conn, &entity_type, &entity_id)?) {
+                (Some(choice), Some(current)) => {
+                    let matches_choice = current.resolution_matches(&choice);
+                    let matches_other = other
+                        .as_ref()
+                        .map(|o| current.resolution_matches(o))
+                        .unwrap_or(false);
+                    !(matches_choice || matches_other)
+                }
+                _ => true,
             }
-            "course" => {
-                let snap: SyncCourseRow = serde_json::from_value(chosen.clone())
-                    .map_err(|_| AppError::Validation("冲突快照损坏".into()))?;
-                apply_course_snapshot(conn, &snap)?;
-                message = format!("已采用{}版本：{}", if resolution == "remote" { "远端" } else { "本机" }, snap.name);
-            }
-            "flashcard" => {
-                let snap: SyncFlashcardRow = serde_json::from_value(chosen.clone())
-                    .map_err(|_| AppError::Validation("冲突快照损坏".into()))?;
-                apply_flashcard_snapshot(conn, &snap)?;
-                message = "已采用所选闪卡版本".to_string();
-            }
-            other => {
-                return Err(AppError::Validation(format!("暂不支持处理 {other} 类型的冲突")));
+        } else {
+            false
+        };
+        if stale {
+            message = "该条目在冲突产生后已被更新，已保留当前内容并关闭该条冲突".to_string();
+        } else {
+            match entity_type.as_str() {
+                "note" => {
+                    let snap: SyncNoteRow = serde_json::from_value(chosen.clone())
+                        .map_err(|_| AppError::Validation("冲突快照损坏".into()))?;
+                    apply_note_snapshot(conn, &snap)?;
+                    message = format!("已采用{}版本：{}", if resolution == "remote" { "远端" } else { "本机" }, snap.title);
+                }
+                "course" => {
+                    let snap: SyncCourseRow = serde_json::from_value(chosen.clone())
+                        .map_err(|_| AppError::Validation("冲突快照损坏".into()))?;
+                    apply_course_snapshot(conn, &snap)?;
+                    message = format!("已采用{}版本：{}", if resolution == "remote" { "远端" } else { "本机" }, snap.name);
+                }
+                "flashcard" => {
+                    let snap: SyncFlashcardRow = serde_json::from_value(chosen.clone())
+                        .map_err(|_| AppError::Validation("冲突快照损坏".into()))?;
+                    apply_flashcard_snapshot(conn, &snap)?;
+                    message = "已采用所选闪卡版本".to_string();
+                }
+                other => {
+                    return Err(AppError::Validation(format!("暂不支持处理 {other} 类型的冲突")));
+                }
             }
         }
         let _ = entity_label;
@@ -1662,6 +2383,58 @@ pub fn resolve_conflict(
         message,
     })
 }
+
+/// Keeps the current local state and closes one conflict without writing any
+/// snapshot. Used for batch-dismissing stale/false conflicts.
+pub fn dismiss_conflict(conn: &Connection, conflict_id: &str) -> AppResult<ResolveConflictResult> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM sync_conflicts WHERE id = ?1",
+            params![conflict_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status {
+        None => return Err(AppError::NotFound("冲突记录不存在".into())),
+        Some(s) if s != "open" => return Err(AppError::Validation("该冲突已处理".into())),
+        Some(_) => {}
+    }
+    conn.execute(
+        "UPDATE sync_conflicts SET status = 'dismissed', resolved_at = ?2 WHERE id = ?1",
+        params![conflict_id, now_iso()],
+    )?;
+    Ok(ResolveConflictResult {
+        conflict_id: conflict_id.to_string(),
+        status: "dismissed".to_string(),
+        copy_note_id: None,
+        message: "已保留当前内容并忽略该冲突".to_string(),
+    })
+}
+
+/// Batch-dismiss a specific set of open conflicts. Unknown or already-closed
+/// ids are ignored. Returns the number of rows actually closed.
+pub fn dismiss_conflicts(conn: &Connection, conflict_ids: &[String]) -> AppResult<usize> {
+    let now = now_iso();
+    let mut closed = 0usize;
+    for id in conflict_ids {
+        closed += conn.execute(
+            "UPDATE sync_conflicts SET status = 'dismissed', resolved_at = ?2
+              WHERE id = ?1 AND status = 'open'",
+            params![id, now],
+        )?;
+    }
+    Ok(closed)
+}
+
+/// Dismiss every open conflict, keeping the current local content untouched.
+pub fn dismiss_all_conflicts(conn: &Connection) -> AppResult<usize> {
+    let closed = conn.execute(
+        "UPDATE sync_conflicts SET status = 'dismissed', resolved_at = ?1 WHERE status = 'open'",
+        params![now_iso()],
+    )?;
+    Ok(closed)
+}
+
 
 // ---------------------------------------------------------------------------
 // Peers / status
@@ -1724,6 +2497,8 @@ const ALL_CHANGE_TABLES: &[(&str, &str)] = &[
     ("harness_task", "harness_tasks"),
     ("deadline", "deadlines"),
     ("ai_provider", "ai_providers"),
+    ("reading_article", "reading_articles"),
+    ("reading_translation", "reading_translations"),
 ];
 
 pub fn collect_all_entity_ids(conn: &Connection) -> AppResult<Vec<(String, String)>> {

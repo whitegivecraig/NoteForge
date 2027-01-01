@@ -8,6 +8,7 @@ export interface ClippedWebPage {
   title: string;
   markdown: string;
   isMostlyEnglish: boolean;
+  coverUrl?: string;
 }
 
 const REMOVE_BLOCK_TAGS = ["script", "style", "noscript", "nav", "footer", "aside", "svg", "iframe", "form", "template"];
@@ -350,11 +351,53 @@ function detectMostlyEnglish(markdown: string): boolean {
  * - 末尾附 `> 原文链接：<sourceUrl>`；
  * - 返回标题、Markdown 与是否英文为主。
  */
+function resolveHttpImageUrl(raw: string, baseUrl: string): string | undefined {
+  const cleaned = decodeHtmlEntities(String(raw ?? "")).trim();
+  if (!cleaned || /^(data:|javascript:|blob:)/i.test(cleaned)) return undefined;
+  try {
+    const resolved = baseUrl ? new URL(cleaned, baseUrl) : new URL(cleaned);
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return undefined;
+    if (/\b(?:1x1|pixel|spacer|tracking)\b/i.test(resolved.pathname)) return undefined;
+    return resolved.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function extractCoverUrl(rawHtml: string, contentHtml: string, sourceUrl: string): string | undefined {
+  const metaMatches = rawHtml.match(/<meta\b[^>]*>/gi) ?? [];
+  const metaOrder = ["og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"];
+  const found = new Map<string, string>();
+  for (const tag of metaMatches) {
+    const keyMatch = /\b(?:property|name)\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
+    const contentMatch = /\bcontent\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
+    const key = (keyMatch?.[1] ?? keyMatch?.[2] ?? "").trim().toLowerCase();
+    const content = contentMatch?.[1] ?? contentMatch?.[2] ?? "";
+    if (!key || !content || !metaOrder.includes(key)) continue;
+    const resolved = resolveHttpImageUrl(content, sourceUrl);
+    if (resolved && !found.has(key)) found.set(key, resolved);
+  }
+  for (const key of metaOrder) {
+    const hit = found.get(key);
+    if (hit) return hit;
+  }
+  const imgMatches = contentHtml.match(/<img\b[^>]*>/gi) ?? [];
+  for (const tag of imgMatches) {
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
+    const src = srcMatch?.[1] ?? srcMatch?.[2] ?? "";
+    const resolved = resolveHttpImageUrl(src, sourceUrl);
+    if (resolved) return resolved;
+  }
+  return undefined;
+}
+
 export function extractReadableMarkdownFromHtml(html: string, sourceUrl: string): ClippedWebPage {
+  const rawHtml = String(html ?? "");
   const source = String(sourceUrl ?? "").trim();
-  const cleaned = stripBoilerplate(String(html ?? ""));
+  const cleaned = stripBoilerplate(rawHtml);
   const title = extractTitle(cleaned, source);
   const contentHtml = pickContentHtml(cleaned);
+  const coverUrl = extractCoverUrl(rawHtml, contentHtml, source);
   let body = htmlFragmentToMarkdown(contentHtml);
 
   if (!body) {
@@ -370,6 +413,7 @@ export function extractReadableMarkdownFromHtml(html: string, sourceUrl: string)
     title,
     markdown,
     isMostlyEnglish: detectMostlyEnglish(body),
+    ...(coverUrl ? { coverUrl } : {}),
   };
 }
 
@@ -379,16 +423,18 @@ const DATE_META_LINE_RE = new RegExp(
   `^(?:(?:published|updated|posted|last\\s+updated)\\s*(?:on\\s*)?)?(?:${MONTH_NAME_RE}\\s+\\d{1,2},?\\s+\\d{4}|\\d{1,2}\\s+${MONTH_NAME_RE}\\s+\\d{4}|\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2})(?:\\s*[|·•—–-]\\s*(?:\\d+\\s*min(?:ute)?s?(?:\\s*read)?|by\\s+[^|]+))?$`,
   "i",
 );
-const READ_TIME_LINE_RE = /^(?:(?:estimated\s+)?reading\s+time\s*[:：]\s*)?\d+\s*min(?:ute)?s?(?:\s+read)?$/i;
+const READ_TIME_LINE_RE =
+  /^(?:(?:estimated\s+)?reading\s+time\s*[:：]\s*)?\d+\s*min(?:ute)?s?(?:\s+(?:read|listen))?$/i;
 const SHARE_LINE_RE =
-  /^(?:share(?:\s+(?:this(?:\s+(?:article|post|story|page))?|on|via|to|article|post))?|tweet|post\s+on\s+x|facebook|linkedin|reddit|hacker\s+news|copy\s+link|print|bookmark|email)(?:(?:\s*[:：|·•,/&-]\s*|\s+)(?:x|twitter|facebook|linkedin|reddit|email|copy\s+link|hacker\s+news|whatsapp|telegram|bluesky|mastodon))*[\s:：|·•,/&-]*$/i;
+  /^(?:(?:save(?:\s+(?:this|article|essay|video|post))?|share(?:\s+(?:this(?:\s+(?:article|post|story|page|essay|video))?|on\s+x|on|via|to|article|post|essay|video))?|tweet|post\s+on\s+x|facebook|twitter|pinterest|linkedin|reddit|hacker\s+news|copy\s+link|print|bookmark|email|whatsapp|telegram|bluesky|mastodon)(?:\s*[:：|·•,/&-]\s*|\s+))*(?:save(?:\s+(?:this|article|essay|video|post))?|share(?:\s+(?:this(?:\s+(?:article|post|story|page|essay|video))?|on\s+x|on|via|to|article|post|essay|video))?|tweet|post\s+on\s+x|facebook|twitter|pinterest|linkedin|reddit|hacker\s+news|copy\s+link|print|bookmark|email|whatsapp|telegram|bluesky|mastodon)[\s:：|·•,/&-]*$/i;
 const NAV_BOILERPLATE_LINE_RE =
-  /^(?:tags?|categories|filed\s+under|topics?|related\s+(?:posts|articles|stories)|table\s+of\s+contents|skip\s+to\s+(?:main\s+)?content|back\s+to\s+top|subscribe(?:\s+now)?|sign\s+up|follow\s+us|leave\s+a\s+comment|comments?|author|written\s+by|previous|next)\s*[:：]?$/i;
+  /^(?:tags?|categories|filed\s+under|topics?|related\s+(?:posts|articles|stories)|table\s+of\s+contents|skip\s+to\s+(?:main\s+)?content|back\s+to\s+top|subscribe(?:\s+now)?|sign\s+up|follow\s+us|leave\s+a\s+comment|comments?|author|written\s+by|previous|next|listen\s+to\s+this\s+(?:essay|article|story|post)|prefer\s+aeon\s+on\s+google)\s*[:：]?$/i;
 
 function isReadingBoilerplateLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true;
   if (/^[|\s·•—–\-_*~=/\\]+$/.test(trimmed)) return true;
+  if (/^[i×‹›»«]+$/.test(trimmed)) return true;
   if (/^https?:\/\/\S+$/i.test(trimmed)) return true;
   if (SHARE_LINE_RE.test(trimmed)) return true;
   if (DATE_META_LINE_RE.test(trimmed)) return true;

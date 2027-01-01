@@ -62,15 +62,15 @@ export async function runV12ToV20Smoke({
       backHome: Boolean(document.querySelector('[data-testid="vocab-back-home"]')),
       hasNav: Boolean(document.querySelector('nav[aria-label="主工作区切换"]')),
       sidebarToggle: Boolean(document.querySelector('[data-testid="sidebar-toggle"]')),
-      tabs: [...document.querySelectorAll('[data-testid="vocab-center"] [role="tablist"][aria-label="单词本子页签"] button')].map((b) => b.textContent.trim()),
+      tabs: [...document.querySelectorAll('[data-testid="vocab-center"] [role="tablist"][aria-label="英语学习子页签"] button')].map((b) => b.textContent.trim()),
       trackSwitchHidden: !document.querySelector('[data-testid="flashcard-track"]'),
       headerTitle: (document.querySelector('[data-testid="vocab-center"] h2')?.textContent || "").trim(),
     })`);
     check(
-      "v1.5 三层导航 · vocab 纯单词本：← 返回首页 + 单词本标题，子页签背单词/英文精读，隐藏课程 Tab 与侧栏",
+      "v1.5 三层导航 · vocab 英语学习：← 返回首页 + 英语学习标题，子页签背单词/英文精读，隐藏课程 Tab 与侧栏",
       vocabChrome.backHome && !vocabChrome.hasNav && !vocabChrome.sidebarToggle
         && vocabChrome.tabs.join("|") === "背单词|英文精读"
-        && vocabChrome.trackSwitchHidden && vocabChrome.headerTitle === "单词本中心",
+        && vocabChrome.trackSwitchHidden && vocabChrome.headerTitle === "英语学习",
       JSON.stringify(vocabChrome),
     );
     // v1.6 独立单词本新建表单去技术字段：隐藏「归属课程 / 来源类型」，改为「所属词书 / 标签」+ 已有词书快捷标签
@@ -247,6 +247,60 @@ export async function runV12ToV20Smoke({
         && bookmarkFloat.maxHeight !== "none"
         && readerAliveAfterEsc,
       JSON.stringify({ readerTopBefore, findFloat, bookmarkFloat, readerAliveAfterEsc }),
+    );
+
+    // v2.4.0 阅读器收口：左侧笔栏改为绝对定位悬浮后，切「划词 ↔ 手写」不挤压阅读区（reader-scroll 宽度不变），
+    // 悬浮笔栏不遮挡 PDF 页面、页面不超出滚动区、无横向溢出。
+    const railWidthMetrics = await evaluate(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const modeGroup = [...document.querySelectorAll('[role="group"]')].find((g) => g.getAttribute('aria-label') === '阅读交互模式');
+      const btn = (label) => [...(modeGroup?.querySelectorAll('button') || [])].find((b) => (b.getAttribute('aria-label') || b.textContent || '').trim() === label || (b.textContent || '').trim() === label);
+      const snap = () => {
+        const s = document.querySelector('[data-testid="reader-scroll"]');
+        const p = document.getElementById('nf-pdf-page-1');
+        const sr = s.getBoundingClientRect();
+        const pr = p.getBoundingClientRect();
+        const rail = document.querySelector('aside[aria-label="PDF 手写工具栏"]');
+        const rr = rail ? rail.getBoundingClientRect() : null;
+        return {
+          width: Math.round(s.clientWidth),
+          overflowX: Math.round(s.scrollWidth - s.clientWidth),
+          rail: Boolean(rail),
+          railRight: rr ? Math.round(rr.right) : 0,
+          pageLeft: Math.round(pr.left),
+          pageRight: Math.round(pr.right),
+          pageInside: pr.left >= sr.left - 0.5 && pr.right <= sr.right + 0.5,
+          pageWidth: Math.round(pr.width),
+        };
+      };
+      btn('划词')?.click();
+      await sleep(260);
+      const selectSnap = snap();
+      btn('手写')?.click();
+      for (let i = 0; i < 30 && !document.querySelector('aside[aria-label="PDF 手写工具栏"]'); i += 1) await sleep(100);
+      await sleep(420);
+      const inkSnap = snap();
+      btn('划词')?.click();
+      await sleep(260);
+      const backSnap = snap();
+      return { hasGroup: Boolean(modeGroup), selectSnap, inkSnap, backSnap };
+    })()`);
+    check(
+      "v2.4.0 阅读器笔栏悬浮：切「划词 ↔ 手写」reader-scroll 宽度不变，悬浮笔栏不遮挡页面且无横向溢出",
+      railWidthMetrics.hasGroup
+        && railWidthMetrics.selectSnap.rail === false
+        && railWidthMetrics.inkSnap.rail === true
+        && railWidthMetrics.backSnap.rail === false
+        && railWidthMetrics.selectSnap.width === railWidthMetrics.inkSnap.width
+        && railWidthMetrics.selectSnap.width === railWidthMetrics.backSnap.width
+        && railWidthMetrics.inkSnap.railRight <= railWidthMetrics.inkSnap.pageLeft
+        && railWidthMetrics.selectSnap.pageInside
+        && railWidthMetrics.inkSnap.pageInside
+        && railWidthMetrics.backSnap.pageInside
+        && railWidthMetrics.selectSnap.overflowX <= 1
+        && railWidthMetrics.inkSnap.overflowX <= 1
+        && railWidthMetrics.backSnap.overflowX <= 1,
+      JSON.stringify(railWidthMetrics),
     );
 
     // 书内协同侧栏：笔记 | AI 助教 | 闪卡
@@ -566,6 +620,8 @@ export async function runV12ToV20Smoke({
     await waitFor(`(document.querySelector('[data-testid="harness-instruction"]')?.value || "").includes("近义词")`, "harness synonym preset filled");
     const harnessVocabCheck = await evaluate(`({
       checkedCount: [...document.querySelectorAll('[data-testid="harness-card-checkbox"]')].filter((el) => el.checked).length,
+      renderedCheckboxes: document.querySelectorAll('[data-testid="harness-card-checkbox"]').length,
+      loadMoreText: document.querySelector('[data-testid="harness-card-load-more"]')?.textContent || "",
       instruction: document.querySelector('[data-testid="harness-instruction"]')?.value || "",
     })`);
     await evaluate(`(() => {
@@ -574,9 +630,12 @@ export async function runV12ToV20Smoke({
     })()`);
     await waitFor(`!document.querySelector('[data-testid="harness-pick-weak-vocab"]')`, "harness closed after vocab check");
     check(
-      "v1.2.0 文章提词入库 + Harness 按学习记录选易忘词做近义词/相近词例句对比",
+      "v1.2.0 文章提词入库 + Harness 按学习记录选易忘词做近义词/相近词例句对比（万词列表分批渲染不卡顿）",
       articleExtractCount >= 4
         && harnessVocabCheck.checkedCount >= 2
+        && harnessVocabCheck.renderedCheckboxes > 0
+        && harnessVocabCheck.renderedCheckboxes <= 50
+        && harnessVocabCheck.loadMoreText.includes("加载更多（剩余")
         && harnessVocabCheck.instruction.includes("近义词")
         && harnessVocabCheck.instruction.includes("例句"),
       JSON.stringify({ articleExtractCount, harnessVocabCheck }),
@@ -881,7 +940,7 @@ export async function runV12ToV20Smoke({
     await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
     await evaluate(`(() => { window.__qaState.tinyPdf = false; })()`);
 
-    // 每日外刊 RSS：预置 5 源、刷新列表、点文章清洗正文进入精读
+    // 每日外刊 RSS：预置 4 源（v2.4.0 退役 phys-org）、刷新列表、点文章清洗正文进入精读
     await evaluate(`document.querySelector('[data-testid="article-add-toggle"]')?.click()`);
     await waitFor(`document.querySelector('[data-testid="article-add-modal"]')`, "add modal reopened for rss");
     await evaluate(`document.querySelector('[data-testid="article-add-tab-rss"]')?.click()`);
@@ -919,10 +978,10 @@ export async function runV12ToV20Smoke({
       return { source: latest.source || "", title: latest.title || "", hasCleanedText: text.includes("deliberate practice") && text.includes("Focus on weakness") && !text.includes("# Deliberate") && !text.includes("原文链接") };
     })()`);
     check(
-      "v2.0 Batch 3 每日外刊 RSS：预置 5 个公开免费源、查看国内直连标记与自定义入口，刷新最新文章并点击清洗正文进入英文精读",
-      rssPanelUi.sources >= 5 && rssPanelUi.scienceDailyChecked && rssPanelUi.directInCnTag
+      "v2.0 Batch 3 每日外刊 RSS：预置 4 个公开免费源、查看国内直连标记与自定义入口，刷新最新文章并点击清洗正文进入英文精读",
+      rssPanelUi.sources >= 4 && rssPanelUi.scienceDailyChecked && rssPanelUi.directInCnTag
         && rssPanelUi.hasCustomInputs && rssPanelUi.hasReset && rssPanelUi.hasRefresh
-        && rssListUi.count >= 5 && rssListUi.feedFetched && rssListUi.firstText.includes("QA Daily Reading")
+        && rssListUi.count >= 4 && rssListUi.feedFetched && rssListUi.firstText.includes("QA Daily Reading")
         && rssOpened.source.includes("每日外刊：") && rssOpened.hasCleanedText,
       JSON.stringify({ rssPanelUi, rssListUi, rssOpened }),
     );

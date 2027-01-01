@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, type AppUpdateInfo } from "../lib/api";
 import { errorDetail, formatBytes } from "../lib/format";
+import { openExternalLink } from "../lib/externalLink";
 import {
   clearIgnoredUpdateVersion,
   describeUpdateResult,
@@ -9,6 +10,7 @@ import {
   hasInstallerAsset,
   ignoreUpdateVersion,
   isUpdateIgnored,
+  normalizeUpdatePolicy,
   normalizeVersionLabel,
   readIgnoredUpdateVersion,
   resolveDownloadUrl,
@@ -22,7 +24,9 @@ interface UpdatePanelProps {
 
 /**
  * v1.1.5：设置 → 诊断 里的「检查更新」区块。
- * 只在用户点击「检查更新」时请求后端 GitHub Releases API；启动时绝不自动联网、不弹窗。
+ * 点击「检查更新」手动请求后端 GitHub Releases API；启动后前端还会延迟 2 秒静默检查一次，
+ * 只有发布方在 Release 正文标记 `<!-- noteforge:policy=notice -->` 的新版本才会主动弹一次提醒；
+ * 标记为 `silent` 的版本只在这里手动检查时可见（漏写标记按 notice 兜底）。
  * 检查失败（离线 / 限流 / 无正式版本）只在卡片内就地提示，不影响应用正常使用。
  */
 export function UpdatePanel({ currentVersion = "" }: UpdatePanelProps) {
@@ -61,29 +65,14 @@ export function UpdatePanel({ currentVersion = "" }: UpdatePanelProps) {
     const url = resolveDownloadUrl(info);
     setActionNotice(null);
     try {
-      const bridge = (
-        window as unknown as { NoteForgeNative?: { openExternalUrl?: (target: string) => void } }
-      ).NoteForgeNative;
-      if (bridge?.openExternalUrl) {
-        bridge.openExternalUrl(url);
-        setActionNotice(
-          hasInstallerAsset(info)
+      const via = await openExternalLink(url);
+      setActionNotice(
+        via === "window"
+          ? "已在新窗口打开下载链接"
+          : hasInstallerAsset(info)
             ? "已在系统浏览器打开安装包下载链接"
             : "已在系统浏览器打开 Release 页面",
-        );
-        return;
-      }
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-        await api.openExternalUrl(url);
-        setActionNotice(
-          hasInstallerAsset(info)
-            ? "已在系统浏览器打开安装包下载链接"
-            : "已在系统浏览器打开 Release 页面",
-        );
-        return;
-      }
-      window.open(url, "_blank", "noopener,noreferrer");
-      setActionNotice("已在新窗口打开下载链接");
+      );
     } catch (err) {
       setActionNotice(`无法自动打开浏览器：${errorDetail(err)}。请复制下方链接手动打开。`);
     }
@@ -121,7 +110,7 @@ export function UpdatePanel({ currentVersion = "" }: UpdatePanelProps) {
             检查更新
           </h2>
           <p className="mt-0.5 text-xs text-ink-400">
-            当前版本 v{displayCurrent} · 仅点击时联网检查 GitHub Releases，启动时不联网、不弹窗
+            当前版本 v{displayCurrent} · 点击时手动检查 GitHub Releases；启动后还会静默检查一次，仅 notice 策略的新版本会主动提醒
           </p>
         </div>
         <button
@@ -146,7 +135,7 @@ export function UpdatePanel({ currentVersion = "" }: UpdatePanelProps) {
             data-testid="update-idle-hint"
             className="rounded-xl border border-dashed border-ink-900/[0.16] bg-paper-50/40 px-3 py-3 text-meta leading-relaxed text-ink-500"
           >
-            点击「检查更新」查询最新版本。离线、网络受限或 GitHub 接口限流时只会在这里提示原因，不影响正常使用。
+            点击「检查更新」查询最新版本。启动后会自动静默检查一次：silent 策略的新版本只在这里显示，notice 策略的新版本会在发现时弹一次提醒；离线、网络受限或 GitHub 接口限流时只在手动检查这里提示原因，不影响正常使用。
           </p>
         )}
 
@@ -230,6 +219,12 @@ export function UpdatePanel({ currentVersion = "" }: UpdatePanelProps) {
                       {info.assetName
                         ? `安装包：${info.assetName}${info.assetSize ? `（${formatBytes(info.assetSize)}）` : ""}`
                         : "未找到当前平台的安装包，将打开 Release 页面"}
+                    </p>
+                    <p className="mt-0.5 text-meta text-ink-400" data-testid="update-policy-line">
+                      推送策略：
+                      {normalizeUpdatePolicy(info.policy) === "silent"
+                        ? "silent（静默，仅手动检查可见）"
+                        : "notice（启动后提醒一次）"}
                     </p>
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">

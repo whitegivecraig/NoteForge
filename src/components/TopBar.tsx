@@ -289,7 +289,7 @@ export function TopBar({
               </button>
             )}
 
-            {isCourse && onOpenHarness && (
+            {onOpenHarness && (
               <button
                 type="button"
                 data-testid="harness-open-btn"
@@ -419,7 +419,7 @@ export function TopBar({
                     <span>课表</span>
                   </button>
                 )}
-                {isCourse && onOpenHarness && (
+                {onOpenHarness && (
                   <button
                     type="button"
                     role="menuitem"

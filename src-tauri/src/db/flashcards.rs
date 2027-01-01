@@ -265,7 +265,7 @@ pub fn create_flashcard(conn: &Connection, input: &CreateFlashcardInput) -> AppR
         "INSERT INTO flashcards (
             id, course_id, note_id, excerpt_id, front_md, back_md, source_type,
             tags, state, due, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, ?9)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, ?9)",
         params![
             id,
             input.course_id,
@@ -305,7 +305,7 @@ pub fn create_flashcards_batch(
             "INSERT INTO flashcards (
                 id, course_id, note_id, excerpt_id, front_md, back_md, source_type,
                 tags, state, due, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, ?9)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, ?9)",
         )?;
         for input in &inputs {
             let (front_md, back_md) = validate_flashcard_text(&input.front_md, &input.back_md)?;
@@ -525,7 +525,7 @@ pub fn review_flashcard(conn: &Connection, input: &ReviewFlashcardInput) -> AppR
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
 
-        let (next_state, scheduled_days, next_stability, next_difficulty, next_reps, next_lapses) =
+        let (mut next_state, mut scheduled_days, next_stability, next_difficulty, next_reps, next_lapses) =
             fsrs_schedule(
                 card.state,
                 card.stability,
@@ -536,7 +536,24 @@ pub fn review_flashcard(conn: &Connection, input: &ReviewFlashcardInput) -> AppR
                 input.rating,
             );
 
-        let due_modifier = if scheduled_days <= 0.0 {
+        // 短时重学步：单词本「模糊 / 困难」在 10 分钟后回到学习队列；
+        // FSRS 稳定度 / 难度照常按评分记，只把下次到期压回短间隔并标成学习 / 重学状态。
+        let short_minutes = input
+            .short_interval_minutes
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| minutes.min(24 * 60));
+        if short_minutes.is_some() {
+            next_state = if card.reps == 0 || card.state == 0 || card.state == 1 {
+                1
+            } else {
+                3
+            };
+            scheduled_days = 0.0;
+        }
+
+        let due_modifier = if let Some(minutes) = short_minutes {
+            format!("+{minutes} minutes")
+        } else if scheduled_days <= 0.0 {
             "+10 minutes".to_string()
         } else {
             format!("+{} days", scheduled_days as i64)
@@ -809,6 +826,26 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1000);
         assert_eq!(sync_count, 1000, "插入触发器应为每条词卡写入 sync_changes");
+
+        // 回读数据库而不是只看内存里的返回结构：新词卡的 due 必须真的落库为 NULL，
+        // 否则前端会按「已排程待复习」处理整本新导入的词书。
+        let stored_due = db
+            .with_conn(|conn| -> AppResult<(i64, Option<String>)> {
+                let non_null: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM flashcards WHERE course_id = ?1 AND due IS NOT NULL",
+                    params![course.id],
+                    |row| row.get(0),
+                )?;
+                let first_due: Option<String> = conn.query_row(
+                    "SELECT due FROM flashcards WHERE id = ?1",
+                    params![&created[0].id],
+                    |row| row.get(0),
+                )?;
+                Ok((non_null, first_due))
+            })
+            .unwrap();
+        assert_eq!(stored_due.0, 0, "批量导入的新词卡 due 应全部为 NULL");
+        assert!(stored_due.1.is_none());
 
         // 任意一条非法时整批回滚，不留下半截导入结果。
         let bad_batch = vec![

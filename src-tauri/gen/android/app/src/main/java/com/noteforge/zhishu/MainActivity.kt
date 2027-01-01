@@ -1,14 +1,17 @@
 package com.noteforge.zhishu
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.print.PrintAttributes
@@ -20,6 +23,7 @@ import android.util.Base64
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -42,11 +46,15 @@ import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
 
 class MainActivity : TauriActivity() {
   private var bridgeWebView: WebView? = null
   private val syncBusy = AtomicBoolean(false)
   private val discoverBusy = AtomicBoolean(false)
+  /** Android 17 本地网络权限：等待系统授权框结果期间暂存的后续动作与拒绝回调。 */
+  private var pendingLocalNetAction: (() -> Unit)? = null
+  private var pendingLocalNetDenied: (() -> Unit)? = null
   /** v2.3.0 拍题：系统相机输出到 cacheDir 的临时文件（Activity 回传前暂存）。 */
   private var pendingQuestionCameraFile: File? = null
   private var ttsEngine: TextToSpeech? = null
@@ -100,6 +108,21 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun discoverLan(port: Int) {
       val targetPort = if (port > 0) port else 8765
+      runWithLocalNetworkPermission(
+        action = { discoverLanNow(targetPort) },
+        onDenied = {
+          notifyJsDiscovered(
+            JSONObject().apply {
+              put("ok", false)
+              put("servers", JSONArray())
+              put("error", "未获得本地网络权限：请到 系统设置 → 应用 → NoteForge → 权限 中开启「附近设备 / 本地网络」后再搜索")
+            },
+          )
+        },
+      )
+    }
+
+    private fun discoverLanNow(targetPort: Int) {
       if (!discoverBusy.compareAndSet(false, true)) return
       Thread {
         val servers = JSONArray()
@@ -217,19 +240,133 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    /**
+     * 正常从书架 / 搜索打开带 PDF 的原生手写页：只恢复上次保存的缩放与滚动位置，
+     * 不写一次性强制落页契约（否则从书架重开已看过的 PDF 会被重置到传入页码，通常是第 1 页）。
+     */
     @JavascriptInterface
     fun openInkWithPdf(docId: String, title: String, pageNumber: Int, pdfPath: String) {
       runOnUiThread {
+        val safePage = max(1, pageNumber)
+        // 清理可能残留的强制落页键（例如上次强制跳页启动失败），避免影响本次正常恢复。
+        getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC)
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM)
+          .remove(NativeInkActivity.KEY_PENDING_TOOL)
+          .remove(NativeInkActivity.KEY_PENDING_COLOR)
+          .remove(NativeInkActivity.KEY_PENDING_WIDTH)
+          .apply()
+        launchNativeInk(docId, title, safePage, pdfPath)
+      }
+    }
+
+    /**
+     * 从 WebView 划词页切回原生手写（或按页码显式跳转）：写入一次性强制页码契约，
+     * 由 InkCanvasView.restoreViewportState() 消费并清除，确保精准落到同一页。
+     * key 名称 / 类型与 InkCanvasView 的读取端共用同一组常量，逐字一致。
+     */
+    @JavascriptInterface
+    fun openInkWithPdfAtPage(docId: String, title: String, pageNumber: Int, pdfPath: String) {
+      runOnUiThread {
+        val safePage = max(1, pageNumber)
+        getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .putString(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC, docId)
+          .putInt(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM, safePage)
+          .apply()
+        launchNativeInk(docId, title, safePage, pdfPath)
+      }
+    }
+
+    /**
+     * v2.4.x：APK 划词 WebView 左侧笔栏（与原生手写页同一套 UI）点笔 / 荧 / 擦 / 线宽 / 颜色后回跳：
+     * 写入一次性强制落页契约 + 工具预置（tool / color 传空串、width ≤ 0 表示该项保持原生页当前选择），
+     * 由 NativeInkActivity 在 onCreate / onNewIntent / onResume 消费并删除。
+     */
+    @JavascriptInterface
+    fun openInkWithPdfAtPagePreset(
+      docId: String,
+      title: String,
+      pageNumber: Int,
+      pdfPath: String,
+      tool: String,
+      color: String,
+      width: Float,
+    ) {
+      runOnUiThread {
+        val safePage = max(1, pageNumber)
+        val editor = getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .putString(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC, docId)
+          .putInt(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM, safePage)
+        if (tool.isNotBlank()) editor.putString(NativeInkActivity.KEY_PENDING_TOOL, tool)
+        if (color.isNotBlank()) editor.putString(NativeInkActivity.KEY_PENDING_COLOR, color)
+        if (width > 0f) editor.putFloat(NativeInkActivity.KEY_PENDING_WIDTH, width)
+        editor.apply()
+        launchNativeInk(docId, title, safePage, pdfPath)
+      }
+    }
+
+    private fun launchNativeInk(docId: String, title: String, safePage: Int, pdfPath: String) {
+      try {
         val intent = Intent(this@MainActivity, NativeInkActivity::class.java).apply {
+          // 优先把已保活的 NativeInkActivity 提至前台，经 onNewIntent 复用 PdfRenderer 与缓存位图，0 重建秒切。
+          addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
           putExtra(NativeInkActivity.EXTRA_DOC_ID, docId)
           putExtra(NativeInkActivity.EXTRA_TITLE, title)
-          putExtra(NativeInkActivity.EXTRA_PAGE, pageNumber)
+          putExtra(NativeInkActivity.EXTRA_PAGE, safePage)
           if (pdfPath.isNotBlank()) {
             putExtra(NativeInkActivity.EXTRA_PDF_PATH, pdfPath)
           }
         }
         startActivity(intent)
+        // 取消系统默认的转场动画：从划词页切回原生手写时无跳闪切换。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        } else {
+          @Suppress("DEPRECATION")
+          overridePendingTransition(0, 0)
+        }
+      } catch (_: Exception) {
+        // 启动失败时清掉刚写入的强制页码，避免残留契约污染之后从书架的正常打开。
+        getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC)
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM)
+          .remove(NativeInkActivity.KEY_PENDING_TOOL)
+          .remove(NativeInkActivity.KEY_PENDING_COLOR)
+          .remove(NativeInkActivity.KEY_PENDING_WIDTH)
+          .apply()
       }
+    }
+
+    /** 前端消费「划词」回传载荷后确认清除，native 侧据此停止重试派发。 */
+    @JavascriptInterface
+    fun ackSelectReader() {
+      getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+        .edit()
+        .remove(NativeInkActivity.KEY_PENDING_SELECT_READER)
+        .apply()
+    }
+
+    /**
+     * v2.4.x 笔盒：划词 WebView 左侧笔栏的「笔盒」面板与原生 Kotlin 手写页共用同一份数据，
+     * 统一存在 noteforge_ink_prefs（pen_box_v1）。读取返回 JSON 数组；保存校验失败返回 false。
+     */
+    @JavascriptInterface
+    fun getInkPenBox(): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      return InkPenBox.toJson(InkPenBox.load(prefs))
+    }
+
+    @JavascriptInterface
+    fun saveInkPenBox(json: String): Boolean {
+      val parsed = InkPenBox.parse(json) ?: return false
+      if (parsed.isEmpty() || parsed.size > InkPenBox.MAX_PENS) return false
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      InkPenBox.save(prefs, parsed)
+      return true
     }
 
     private fun authHeader(username: String, password: String): String {
@@ -266,6 +403,20 @@ class MainActivity : TauriActivity() {
      */
     @JavascriptInterface
     fun syncNativeAll(baseUrl: String, localBundleJson: String, username: String, password: String, syncAttachments: Boolean) {
+      runWithLocalNetworkPermission(
+        action = { syncNativeAllNow(baseUrl, localBundleJson, username, password, syncAttachments) },
+        onDenied = {
+          notifyJsInkSynced(
+            JSONObject().apply {
+              put("ok", false)
+              put("error", "未获得本地网络权限：Android 17 起局域网同步需要允许「附近设备 / 本地网络」权限，请到 系统设置 → 应用 → NoteForge → 权限 中开启后重试")
+            },
+          )
+        },
+      )
+    }
+
+    private fun syncNativeAllNow(baseUrl: String, localBundleJson: String, username: String, password: String, syncAttachments: Boolean) {
       val cleanBase = baseUrl.trim().trimEnd('/')
       val auth = authHeader(username, password)
       if (!syncBusy.compareAndSet(false, true)) {
@@ -1497,6 +1648,58 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /**
+   * Android 17（API 37）起强制本地网络保护：以 SDK 37 为目标的应用默认被系统禁止一切
+   * 局域网 TCP/UDP（「搜索电脑」的 UDP 广播和局域网同步的 HTTP 请求都会被拦截），
+   * 必须先声明并在运行时获得 ACCESS_LOCAL_NETWORK（属于「附近设备」权限组）。
+   */
+  private fun hasLocalNetworkPermission(): Boolean {
+    if (Build.VERSION.SDK_INT < 37) return true
+    return checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+  }
+
+  /** 缺本地网络权限时弹系统授权框，点「允许」后自动续跑刚才被拦下的搜索/同步动作。 */
+  private fun runWithLocalNetworkPermission(action: () -> Unit, onDenied: () -> Unit) {
+    if (hasLocalNetworkPermission()) {
+      action()
+      return
+    }
+    runOnUiThread {
+      if (hasLocalNetworkPermission()) {
+        action()
+        return@runOnUiThread
+      }
+      if (pendingLocalNetAction != null) return@runOnUiThread
+      pendingLocalNetAction = action
+      pendingLocalNetDenied = onDenied
+      requestPermissions(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK), REQUEST_CODE_LOCAL_NETWORK)
+    }
+  }
+
+  private fun showLocalNetworkDeniedHint() {
+    Toast.makeText(
+      this,
+      "需要「本地网络 / 附近设备」权限才能搜索电脑和局域网同步：请到 系统设置 → 应用 → NoteForge → 权限 中允许",
+      Toast.LENGTH_LONG,
+    ).show()
+  }
+
+  override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode != REQUEST_CODE_LOCAL_NETWORK) return
+    val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+    val action = pendingLocalNetAction
+    val denied = pendingLocalNetDenied
+    pendingLocalNetAction = null
+    pendingLocalNetDenied = null
+    if (granted) {
+      action?.invoke()
+    } else {
+      showLocalNetworkDeniedHint()
+      denied?.invoke()
+    }
+  }
+
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     bridgeWebView = webView
@@ -1505,6 +1708,14 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    // 划词请求优先派发：不等待 350ms 延迟与其它清理逻辑，回到主界面立刻切到 WebView 阅读器，
+    // 尽量缩短中间露出的书架帧。载荷由前端消费后调用 ackSelectReader() 确认清除；
+    // 未确认前多档延迟重试兜底 WebView 冷启 / 页面刷新，避免一次性请求丢失。
+    val selectRetryHandler = android.os.Handler(mainLooper)
+    dispatchPendingSelectReader()
+    for (delay in longArrayOf(350L, 900L, 1800L, 3200L)) {
+      selectRetryHandler.postDelayed({ dispatchPendingSelectReader() }, delay)
+    }
     android.os.Handler(mainLooper).postDelayed({
       val prefs = getSharedPreferences("noteforge_harness_bridge", MODE_PRIVATE)
       val raw = prefs.getString("pending_task_json", null)
@@ -1525,19 +1736,8 @@ class MainActivity : TauriActivity() {
           null,
         )
       }
-      // v1.2.0 划词：原生手写页左侧「划词」按钮写下的请求 → 交给前端以划词模式打开 WebView 阅读器。
-      // 页面还没注册处理器（如进程被回收后冷启）时先暂存在 window.__pendingNativeOpenSelect。
-      val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
-      val selectReaderRaw = inkPrefs.getString(NativeInkActivity.KEY_PENDING_SELECT_READER, null)
-      if (!selectReaderRaw.isNullOrBlank()) {
-        inkPrefs.edit().remove(NativeInkActivity.KEY_PENDING_SELECT_READER).apply()
-        val quotedSelect = JSONObject.quote(selectReaderRaw)
-        bridgeWebView?.evaluateJavascript(
-          "(function(r){ if (window.__noteforgeNativeOpenSelect) { window.__noteforgeNativeOpenSelect(r); } else { window.__pendingNativeOpenSelect = r; } })($quotedSelect);",
-          null,
-        )
-      }
       // 单写入口：将在原生手写页里用橡皮擦掉的桌面批注 ID 队列交回前端，统一走 Rust delete_annotation 写库。
+      val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
       val deletedAnnosRaw = inkPrefs.getString("pending_deleted_annotations_json", null)
       if (!deletedAnnosRaw.isNullOrBlank()) {
         inkPrefs.edit().remove("pending_deleted_annotations_json").apply()
@@ -1577,6 +1777,29 @@ class MainActivity : TauriActivity() {
         }
       }
     }, 350)
+  }
+
+  /**
+   * v1.2.0 划词：读取原生手写页左侧「划词」写下的一次性请求并交给 WebView 前端，
+   * 以划词模式打开同一文档、同一页。页面还没注册处理器（如进程被回收后冷启）时
+   * 注入的脚本先暂存在 window.__pendingNativeOpenSelect；只有前端处理器真正消费后
+   * 调用 [ackSelectReader] 才清除载荷，因此注入到未加载完成的页面也不会丢请求。
+   */
+  private fun dispatchPendingSelectReader(): Boolean {
+    val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+    val raw = inkPrefs.getString(NativeInkActivity.KEY_PENDING_SELECT_READER, null)
+    if (raw.isNullOrBlank()) return true
+    val webView = bridgeWebView ?: return false
+    val quoted = JSONObject.quote(raw)
+    try {
+      webView.evaluateJavascript(
+        "(function(r){ if (window.__noteforgeNativeOpenSelect) { window.__noteforgeNativeOpenSelect(r); } else { window.__pendingNativeOpenSelect = r; } })($quoted);",
+        null,
+      )
+    } catch (_: Exception) {
+      return false
+    }
+    return true
   }
 
   /**
@@ -1623,6 +1846,7 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.light(paperColor, paperColor),
     )
     super.onCreate(savedInstanceState)
+    instance = this
     maybeRunOcrSelfTest()
 
     val content = findViewById<View>(android.R.id.content)
@@ -1666,6 +1890,39 @@ class MainActivity : TauriActivity() {
     }
     ttsEngine = null
     ttsReady = false
+    if (instance === this) instance = null
     super.onDestroy()
+  }
+
+  /**
+   * 原生手写页框选截图后不再退出阅读页：把刚写入 noteforge_harness_bridge 的载荷立即交给
+   * 后台 WebView 里注册的前端处理器（__noteforgeNativeClipNote / __noteforgeNativeHarnessTask）。
+   * 回调 true 表示前端处理器已接收并会异步写库（此时才清除待处理载荷，避免 onResume 重复派发）；
+   * 回调 false 表示 WebView 或处理器不可用，调用方应保留载荷并 finish() 走 onResume 兜底。
+   */
+  fun dispatchPendingBridgeNow(prefKey: String, globalFn: String, onResult: (Boolean) -> Unit) {
+    val prefs = getSharedPreferences("noteforge_harness_bridge", MODE_PRIVATE)
+    val raw = prefs.getString(prefKey, null)
+    val webView = bridgeWebView
+    if (raw.isNullOrBlank() || webView == null) {
+      onResult(false)
+      return
+    }
+    val quoted = JSONObject.quote(raw)
+    webView.evaluateJavascript(
+      "(function(){ try { if (typeof window.$globalFn === 'function') { window.$globalFn($quoted); return '1'; } return '0'; } catch (e) { return '0'; } })()",
+    ) { result ->
+      val ok = result != null && result.contains("1")
+      if (ok) prefs.edit().remove(prefKey).apply()
+      onResult(ok)
+    }
+  }
+
+  companion object {
+    private const val REQUEST_CODE_LOCAL_NETWORK = 3741
+
+    /** 存活的 MainActivity 实例；原生手写页据此在后台派发框选载荷，不退出 PDF。 */
+    @Volatile
+    var instance: MainActivity? = null
   }
 }

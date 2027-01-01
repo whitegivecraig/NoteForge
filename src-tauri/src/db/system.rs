@@ -1011,6 +1011,8 @@ pub fn restore_backup(db: &Database, file_name: &str) -> AppResult<RestoreResult
                 "ai_messages",
                 "ai_conversations",
                 "ai_providers",
+                "reading_articles",
+                "reading_translations",
                 "notes",
                 "documents",
                 "courses",

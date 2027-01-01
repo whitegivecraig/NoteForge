@@ -5,6 +5,7 @@ pub mod flashcards;
 pub mod harness;
 pub mod history;
 pub mod migrations;
+pub mod reading;
 pub mod recycle;
 pub mod repo;
 pub mod selftest;

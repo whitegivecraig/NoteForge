@@ -30,6 +30,9 @@ export interface UseAndroidNativeBridgeOptions {
   webTargetCourseId: string | null;
   onboardingOpen: boolean;
   setOnboardingOpen: Dispatch<SetStateAction<boolean>>;
+  /** v2.3.5：更新提醒弹窗是否打开（Android 返回键先关它，并记住版本已提醒）。 */
+  updateNoticeOpen: boolean;
+  closeUpdateNotice: () => void;
   toolsOpen: boolean;
   setToolsOpen: Dispatch<SetStateAction<boolean>>;
   harnessOpen: boolean;
@@ -70,6 +73,8 @@ export function useAndroidNativeBridge({
   webTargetCourseId,
   onboardingOpen,
   setOnboardingOpen,
+  updateNoticeOpen,
+  closeUpdateNotice,
   toolsOpen,
   setToolsOpen,
   harnessOpen,
@@ -272,6 +277,11 @@ export function useAndroidNativeBridge({
         if (!docId) return;
         const page =
           typeof payload.page === "number" && payload.page > 0 ? Math.floor(payload.page) : 1;
+        // 与状态更新并行预热阅读器懒加载 chunk：即便本次没走过「书架 → 原生手写」的预载
+        // 路径（例如冷启动回放待派发请求），DocumentReader 也能尽快命中已加载模块。
+        void import("../components/DocumentReader").catch(() => {
+          // 预热失败不影响正常打开，Suspense 中的 lazy 加载会自行重试。
+        });
         setActiveTab("documents");
         setReaderRequest((prev) => ({
           docId,
@@ -281,6 +291,15 @@ export function useAndroidNativeBridge({
         }));
       } catch {
         // 忽略格式错误的原生回调
+      } finally {
+        // 通知 Android 侧本次「划词」回传已消费，停止延迟重试派发（未注册 ack 的旧壳/测试可安全跳过）。
+        try {
+          (
+            window as unknown as { NoteForgeNative?: { ackSelectReader?: () => void } }
+          ).NoteForgeNative?.ackSelectReader?.();
+        } catch {
+          // 忽略原生确认失败，不影响本次打开
+        }
       }
     };
     win.__noteforgeNativeOpenSelect = handleNativeOpenSelect;
@@ -547,6 +566,10 @@ export function useAndroidNativeBridge({
         setOnboardingOpen(false);
         return true;
       }
+      if (updateNoticeOpen) {
+        closeUpdateNotice();
+        return true;
+      }
       if (toolsOpen) {
         setToolsOpen(false);
         return true;
@@ -576,6 +599,8 @@ export function useAndroidNativeBridge({
   }, [
     onboardingOpen,
     setOnboardingOpen,
+    updateNoticeOpen,
+    closeUpdateNotice,
     toolsOpen,
     setToolsOpen,
     harnessOpen,

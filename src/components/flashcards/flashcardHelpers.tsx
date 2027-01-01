@@ -115,8 +115,16 @@ export function fsrsNextInterval(stability: number): number {
   return Math.min(FSRS_MAX_INTERVAL, Math.max(1, Math.round(interval)));
 }
 
-export function previewFsrsInterval(card: Flashcard, rating: 1 | 2 | 3 | 4): string {
+export function previewFsrsInterval(
+  card: Flashcard,
+  rating: 1 | 2 | 3 | 4,
+  options: { shortRelearnMinutes?: number } = {},
+): string {
   if (rating === 1) return "10 分钟";
+  // 单词本把「模糊 / 困难」当作短时学习步：10 分钟后回到待复习，而不是排到明天。
+  if (rating === 2 && options.shortRelearnMinutes && options.shortRelearnMinutes > 0) {
+    return `${options.shortRelearnMinutes} 分钟`;
+  }
   let days = 1;
   if (card.reps === 0 || card.state === 0 || card.stability <= 0) {
     const s0 = Math.max(0.1, FSRS_W[rating - 1]);

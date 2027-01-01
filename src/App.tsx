@@ -26,6 +26,7 @@ import {
 } from "./lib/noteFlashcardSync";
 import { WebHubPanel } from "./components/WebHubPanel";
 import { OnboardingModal } from "./components/OnboardingModal";
+import { UpdateNoticeModal } from "./components/UpdateNoticeModal";
 import { useAndroidNativeBridge } from "./hooks/useAndroidNativeBridge";
 import type { FeynmanSeed } from "./lib/knowledgeMap";
 import { saveExportBlob } from "./lib/exportFile";
@@ -44,6 +45,7 @@ import {
 import {
   api,
   isTauriRuntime,
+  type AppUpdateInfo,
   type BackupVerifyReport,
   type Course,
   type CreateCourseInput,
@@ -71,13 +73,14 @@ import {
   type WorkspaceHit,
 } from "./lib/api";
 import { STATUS_META, errorDetail, errorMessage, formatBytes } from "./lib/format";
+import { markUpdateSeen, shouldPushUpdateNotice } from "./lib/appUpdate";
 import {
   countOpenHarnessTasks,
   describeHarnessCompletion,
   harnessTaskSignature,
 } from "./lib/harness";
 import { clampDailyGoal, computeStudyStats, readDailyGoal, saveDailyGoal } from "./lib/studyStats";
-import { VOCAB_COURSE_NAME, isVocabCourse } from "./lib/vocab";
+import { VOCAB_COURSE_NAME, hasVocabTag, isVocabCourse, withVocabKilled } from "./lib/vocab";
 import { STARTER_PROFILES, planStarterCourses, type StarterProfileId } from "./lib/starterProfiles";
 import {
   isMistakeUnmastered,
@@ -114,6 +117,8 @@ import {
 // Scope key for "all courses + due only / all cards (study ahead)" — matches the
 // key built when fetching flashcards so the review queue never opens stale/empty.
 const reviewScopeKey = (dueOnlyMode: boolean): string => `*:${dueOnlyMode ? "1" : "0"}`;
+// v2.3.5 启动后台检查更新的延迟（同 Starlore：等首屏稳定后再静默请求，不抢启动资源）。
+const AUTO_UPDATE_CHECK_DELAY_MS = 2000;
 
 // v2.1 Batch 1：触控平板横屏（width >= 1024 且 width >= height）启用常驻左课程栏；
 // 仅手机、窄屏与触屏竖屏退化为浮层抽屉。纯函数与 qa/pure 共用同一规则。
@@ -146,6 +151,8 @@ export default function App() {
     setFlashcardsRefreshKey((key) => key + 1);
     setDocumentsRefreshKey((key) => key + 1);
     setAiRefreshKey((key) => key + 1);
+    // 通知已挂载的面板（如英文精读文章/译文）重新从 SQLite 对齐，同步拉到的新数据即时可见。
+    window.dispatchEvent(new Event("nf-data-refreshed"));
   }, []);
   const notesCourseRef = useRef<string | null | undefined>(undefined);
   const flashcardsScopeRef = useRef<string | undefined>(undefined);
@@ -231,6 +238,9 @@ export default function App() {
   const [fontScale, setFontScale] = useState<FontScale>(() => readFontScale());
   // v1.1.1 first-run onboarding — shown once, reopenable from 设置 → 偏好.
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !isOnboardingDone());
+  // v2.3.5 更新推送：启动后台检查命中 notice 策略的新版本时，弹出一次「发现新版本」提醒。
+  const [updateNotice, setUpdateNotice] = useState<AppUpdateInfo | null>(null);
+  const updateAutoCheckRef = useRef(false);
   const [pendingLinkedSync, setPendingLinkedSync] = useState<{
     note: Note;
     cards: Flashcard[];
@@ -644,6 +654,36 @@ export default function App() {
     };
   }, [tauriRuntime, bootAttempt]);
 
+  // v2.3.5 启动后延迟 2 秒静默检查一次更新（同 Starlore 的 silent/notice 推送策略）：
+  // - 仅 policy=notice、有新版本、未被「忽略此版本」、该版本还没提醒过时，弹一次提醒；
+  // - policy=silent 只留待「设置 → 诊断 → 检查更新」手动查看；
+  // - 新手引导未关闭时不抢焦点，等引导关闭后再开始 2 秒倒计时；
+  // - 离线 / 限流 / 接口异常全部静默忽略，绝不影响启动与正常使用。
+  const hasSystemInfo = Boolean(info);
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError || !hasSystemInfo || onboardingOpen) return;
+    if (updateAutoCheckRef.current) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || updateAutoCheckRef.current) return;
+      updateAutoCheckRef.current = true;
+      void (async () => {
+        try {
+          const result = await api.checkAppUpdate();
+          if (cancelled || !result) return;
+          if (!shouldPushUpdateNotice(result)) return;
+          setUpdateNotice(result);
+        } catch {
+          // 启动自动检查失败保持静默；用户仍可在设置里手动检查看到具体原因。
+        }
+      })();
+    }, AUTO_UPDATE_CHECK_DELAY_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [tauriRuntime, booting, bootError, hasSystemInfo, onboardingOpen]);
+
   // Notes for the selected course (null = all courses).
   useEffect(() => {
     // Invalidate any in-flight request before deciding whether to start a new one.
@@ -1052,6 +1092,13 @@ export default function App() {
       });
   }, [refreshHarnessTasks]);
 
+  // v2.3.5 关闭更新提醒弹窗：无论「稍后再说」/「忽略此版本」/「前往下载」/ Esc / 点遮罩，
+  // 都记住该版本已提醒过（noteforge:seen-update-version），同一版本下次启动不再自动弹窗。
+  const handleCloseUpdateNotice = useCallback(() => {
+    if (updateNotice) markUpdateSeen(updateNotice.latestVersion);
+    setUpdateNotice(null);
+  }, [updateNotice]);
+
   useAndroidNativeBridge({
     tauriRuntime,
     booting,
@@ -1062,6 +1109,8 @@ export default function App() {
     webTargetCourseId,
     onboardingOpen,
     setOnboardingOpen,
+    updateNoticeOpen: Boolean(updateNotice),
+    closeUpdateNotice: handleCloseUpdateNotice,
     toolsOpen,
     setToolsOpen,
     harnessOpen,
@@ -1285,7 +1334,7 @@ export default function App() {
     flashcardsScopeRef.current = scopeKey;
     if (scopeChanged) setFlashcardsLoading(true);
     api
-      .listFlashcards(selectedCourseId, dueOnly)
+      .listFlashcards(selectedCourseId, dueOnly, 20000)
       .then((list) => {
         if (isCurrent()) {
           setFlashcards(list);
@@ -1345,9 +1394,13 @@ export default function App() {
     };
   }, [tauriRuntime, booting, bootError, flashcardsRefreshKey, activeTab, viewMode]);
 
+  // 单词本卡片有自己的队列和每日词量目标（见 WordbookPanel / computeVocabToday），
+  // 不参与学科闪卡的「今天到期 / 今日计划」统计，否则今日条和复习提醒会被几千个新词淹没。
+  const deckFlashcards = useMemo(() => allFlashcards.filter((c) => !hasVocabTag(c.tags)), [allFlashcards]);
+
   const studyStats = useMemo(
-    () => computeStudyStats(allFlashcards, courses, reviewDays, new Date(), dailyGoal),
-    [allFlashcards, courses, reviewDays, dailyGoal],
+    () => computeStudyStats(deckFlashcards, courses, reviewDays, new Date(), dailyGoal),
+    [deckFlashcards, courses, reviewDays, dailyGoal],
   );
 
   // Plan A: TodayBar follows the sidebar course selection, while the global
@@ -1359,13 +1412,13 @@ export default function App() {
   const todayBarStats = useMemo(() => {
     if (selectedCourseId === null) return studyStats;
     return computeStudyStats(
-      allFlashcards.filter((c) => c.courseId === selectedCourseId),
+      deckFlashcards.filter((c) => c.courseId === selectedCourseId),
       courses.filter((c) => c.id === selectedCourseId),
       reviewDays,
       new Date(),
       dailyGoal,
     );
-  }, [allFlashcards, courses, reviewDays, dailyGoal, selectedCourseId, studyStats]);
+  }, [deckFlashcards, courses, reviewDays, dailyGoal, selectedCourseId, studyStats]);
 
   // SG-09: keep <html> in sync with the chosen mode (and follow OS changes in "system").
   useEffect(() => {
@@ -1593,7 +1646,7 @@ export default function App() {
     }
   }, [showToast]);
 
-  // 首页「开始背单词」：确保独立课程「单词本」存在，并让闪卡面板以
+  // 首页「进入英语学习」：确保独立课程「单词本」存在，并让闪卡面板以
   // forceVocabTrack 挂载在独立「单词本」模式（课程工作区不再切到单词本）。
   const handleStartHomeVocab = useCallback(async () => {
     setViewMode("vocab");
@@ -1947,6 +2000,45 @@ export default function App() {
       showToast("error", `更新闪卡失败：${errorMessage(error)}`);
       return false;
     }
+  };
+
+  /**
+   * 单词本「斩杀」：太简单的词（a / an / the…）打上或去掉「斩杀」标签，批量写回。
+   * 只改 tags，不动正反面与 FSRS 进度；写完后统一刷新一次列表并弹一条汇总提示。
+   */
+  const handleSetVocabKilled = async (
+    targets: Flashcard[],
+    killed: boolean,
+  ): Promise<{ updated: number; failed: number }> => {
+    if (targets.length === 0) return { updated: 0, failed: 0 };
+    let updated = 0;
+    let failed = 0;
+    for (const card of targets) {
+      try {
+        await api.updateFlashcard({
+          id: card.id,
+          frontMd: card.frontMd,
+          backMd: card.backMd,
+          tags: withVocabKilled(card.tags, killed),
+        });
+        updated += 1;
+      } catch (error) {
+        failed += 1;
+        console.error("Failed to update vocab kill tag:", error);
+      }
+    }
+    if (updated > 0) {
+      setFlashcardsRefreshKey((key) => key + 1);
+      showToast(
+        "success",
+        killed
+          ? `已斩杀 ${updated} 个太简单的词，不再进背诵队列（词单「已斩杀」里可恢复）`
+          : `已恢复 ${updated} 个词，重新回到背诵队列`,
+      );
+    } else if (failed > 0) {
+      showToast("error", `斩杀没保存成功（${failed} 个词都失败了），请稍后重试`);
+    }
+    return { updated, failed };
   };
 
   useEffect(() => {
@@ -2429,6 +2521,16 @@ export default function App() {
   dataChangedRef.current = handleDataChanged;
   const showToastRef = useRef(showToast);
   showToastRef.current = showToast;
+  // 进入课程 / 打开 PDF（都属于 course 视图）后不再弹自动同步提示，首页等「外面」视图照常提示；
+  // 自动同步本身照常进行，只是不弹提示。
+  const autoSyncToastSilencedRef = useRef(false);
+  autoSyncToastSilencedRef.current = viewMode === "course";
+  const autoSyncToastIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (viewMode !== "course") return;
+    // 刚进入课程 / 阅读器时，把还在屏幕上的自动同步提示一并收起。
+    setToast((current) => (current && current.id === autoSyncToastIdRef.current ? null : current));
+  }, [viewMode]);
 
   // Automatic two-way sync (every 45s while the app is in foreground):
   // desktop serves its live snapshot through the built-in hub; Android pulls /
@@ -2469,7 +2571,10 @@ export default function App() {
         });
         if (res.dataChanged) {
           await dataChangedRef.current();
-          showToastRef.current("success", `已同步新数据：${res.message}`);
+          if (!autoSyncToastSilencedRef.current) {
+            showToastRef.current("success", `已同步新数据：${res.message}`);
+            autoSyncToastIdRef.current = toastIdRef.current;
+          }
         }
       } catch (error) {
         if (!cancelled) {
@@ -2522,12 +2627,15 @@ export default function App() {
             report.flashcardsInserted +
             report.flashcardsUpdated;
       void dataChangedRef.current();
-      showToastRef.current(
-        "success",
-        changed > 0
-          ? `平板已同步到电脑：合并 ${changed} 条变更`
-          : "平板已同步到电脑，已刷新最新数据",
-      );
+      if (!autoSyncToastSilencedRef.current) {
+        showToastRef.current(
+          "success",
+          changed > 0
+            ? `平板已同步到电脑：合并 ${changed} 条变更`
+            : "平板已同步到电脑，已刷新最新数据",
+        );
+        autoSyncToastIdRef.current = toastIdRef.current;
+      }
     })
       .then((stop) => {
         if (disposed) stop();
@@ -2657,7 +2765,7 @@ export default function App() {
           }, 0);
         }}
         courseName={activeCourseName}
-        flashcardCount={flashcards.length}
+        flashcardCount={flashcards.filter((card) => !hasVocabTag(card.tags)).length}
         documentCount={documents.length}
         harnessOpenCount={countOpenHarnessTasks(harnessTasks)}
         onOpenHarness={() => openHarness("queue")}
@@ -2825,24 +2933,40 @@ export default function App() {
               />
             ) : viewMode === "vocab" ? (
               <div className="space-y-3" data-testid="vocab-center">
-                <div className="card flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                <div
+                  className={
+                    isPhone
+                      ? "card flex items-center justify-between gap-2 px-3 py-2"
+                      : "card flex flex-wrap items-center justify-between gap-2 px-4 py-3"
+                  }
+                >
                   <div className="flex min-w-0 items-center gap-2">
-                    <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-emerald-600/10 text-emerald-700">
+                    <span
+                      className={`grid shrink-0 place-items-center rounded-xl bg-emerald-600/10 text-emerald-700 ${
+                        isPhone ? "h-8 w-8" : "h-9 w-9"
+                      }`}
+                    >
                       <BookOpenIcon className="h-4 w-4" />
                     </span>
                     <div className="min-w-0">
-                      <h2 className="font-display text-lg font-bold leading-tight text-ink-900">
-                        单词本中心
+                      <h2
+                        className={`font-display font-bold leading-tight text-ink-900 ${
+                          isPhone ? "text-base" : "text-lg"
+                        }`}
+                      >
+                        英语学习
                       </h2>
-                      <p className="text-meta text-ink-400">
-                        背单词与英文精读都在这里，和课程空间互不干扰
-                      </p>
+                      {!isPhone && (
+                        <p className="text-meta text-ink-400">
+                          背单词与英文精读都在这里，和课程空间互不干扰
+                        </p>
+                      )}
                     </div>
                   </div>
                   <div
                     role="tablist"
-                    aria-label="单词本子页签"
-                    className="flex gap-0.5 rounded-xl border border-ink-900/10 bg-paper-50/80 p-0.5"
+                    aria-label="英语学习子页签"
+                    className="flex shrink-0 gap-0.5 rounded-xl border border-ink-900/10 bg-paper-50/80 p-0.5"
                   >
                     <button
                       type="button"
@@ -2850,7 +2974,9 @@ export default function App() {
                       aria-selected={vocabSection === "practice"}
                       data-testid="vocab-tab-practice"
                       onClick={() => setVocabSection("practice")}
-                      className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                      className={`min-h-[36px] rounded-lg py-1.5 text-xs font-semibold transition ${
+                        isPhone ? "nf-compact-btn px-2.5" : "px-3.5"
+                      } ${
                         vocabSection === "practice"
                           ? "bg-ink-900 text-paper-50 shadow-sm"
                           : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
@@ -2864,7 +2990,9 @@ export default function App() {
                       aria-selected={vocabSection === "reading"}
                       data-testid="vocab-tab-reading"
                       onClick={() => setVocabSection("reading")}
-                      className={`min-h-[36px] rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                      className={`min-h-[36px] rounded-lg py-1.5 text-xs font-semibold transition ${
+                        isPhone ? "nf-compact-btn px-2.5" : "px-3.5"
+                      } ${
                         vocabSection === "reading"
                           ? "bg-ink-900 text-paper-50 shadow-sm"
                           : "text-ink-600 hover:bg-ink-900/[0.04] hover:text-ink-900"
@@ -2886,6 +3014,7 @@ export default function App() {
                     onCreateFlashcard={handleCreateFlashcard}
                     onCreateFlashcards={handleCreateFlashcards}
                     onUpdateFlashcard={handleUpdateFlashcard}
+                    onSetVocabKilled={handleSetVocabKilled}
                     onReviewFlashcard={handleReviewFlashcard}
                     onUndoReview={handleUndoFlashcardReview}
                     onDeleteFlashcard={handleDeleteFlashcard}
@@ -3096,6 +3225,7 @@ export default function App() {
                 onCreateFlashcard={handleCreateFlashcard}
                 onCreateFlashcards={handleCreateFlashcards}
                 onUpdateFlashcard={handleUpdateFlashcard}
+                onSetVocabKilled={handleSetVocabKilled}
                 onReviewFlashcard={handleReviewFlashcard}
                 onUndoReview={handleUndoFlashcardReview}
                 onDeleteFlashcard={handleDeleteFlashcard}
@@ -3279,6 +3409,10 @@ export default function App() {
           showStarterProfiles={webCourses.length === 0}
           onApplyStarterProfile={handleApplyStarterProfile}
         />
+      )}
+
+      {updateNotice && !onboardingOpen && (
+        <UpdateNoticeModal info={updateNotice} onClose={handleCloseUpdateNotice} />
       )}
 
       {pendingLinkedSync && (

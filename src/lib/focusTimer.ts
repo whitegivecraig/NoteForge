@@ -1,5 +1,6 @@
 import type { Deadline, Flashcard } from "./api";
 import { daysUntilDue, describeDeadline, localDateKey } from "./deadlines.ts";
+import { hasVocabTag } from "./vocab.ts";
 import type { TimetableSlot } from "./timetable.ts";
 
 /**
@@ -427,8 +428,9 @@ const ACTION_PRIORITY = {
 } as const;
 
 /**
- * 合并「今日剩余课程」「3 天内截止的 DDL」「今日到期闪卡/单词」，
+ * 合并「今日剩余课程」「3 天内截止的 DDL」「今日到期学科闪卡」，
  * 生成按优先级排序的今日行动流（UI 默认展示前 5 条 + 展开）。
+ * 单词本卡片不计入：它有独立的「单词书 · 每日背词」入口与队列。
  */
 export function buildTodayActionItems({
   todaySlots,
@@ -498,7 +500,10 @@ export function buildTodayActionItems({
     59,
     999,
   ).getTime();
+  // 单词本卡片不计入「今日到期闪卡」：这里点「去复习」进的是课程工作区的学科闪卡队列，
+  // 单词本走自己的「单词书 · 每日背词」入口，把单词算进来只会点进去看不到这些词。
   const dueCount = flashcards.filter((card) => {
+    if (hasVocabTag(card.tags)) return false;
     if (!card.due) return true;
     const dueMs = new Date(card.due).getTime();
     return Number.isNaN(dueMs) || dueMs <= endOfToday;
@@ -508,7 +513,7 @@ export function buildTodayActionItems({
       id: "review:due",
       kind: "review",
       title: `复习 ${dueCount} 张到期卡片`,
-      subtitle: "今日到期闪卡 / 单词，趁热打铁",
+      subtitle: "今日到期闪卡，趁热打铁",
       actionLabel: "去复习",
       priority: ACTION_PRIORITY.dueReview,
       tone: "normal",

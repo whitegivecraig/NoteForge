@@ -79,7 +79,7 @@ fn row_to_summary(row: &Row) -> rusqlite::Result<HarnessTaskSummary> {
 fn task_by_id(conn: &Connection, id: &str) -> AppResult<Option<HarnessTask>> {
     let summary = conn
         .query_row(
-            &format!("{TASK_SELECT} WHERE t.id = ?1"),
+            &format!("{TASK_SELECT} WHERE t.id = ?1 AND t.deleted_at IS NULL"),
             params![id],
             row_to_summary,
         )
@@ -93,7 +93,7 @@ fn task_by_id(conn: &Connection, id: &str) -> AppResult<Option<HarnessTask>> {
                     (SELECT name FROM courses WHERE id = t.course_id),
                     (SELECT title FROM documents WHERE id = t.source_doc_id),
                     t.claimed_by, t.lease_expires_at
-               FROM harness_tasks t WHERE t.id = ?1",
+               FROM harness_tasks t WHERE t.id = ?1 AND t.deleted_at IS NULL",
             params![id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
@@ -311,7 +311,7 @@ pub fn create_task(conn: &Connection, input: &CreateHarnessTaskInput) -> AppResu
 pub fn list_tasks(conn: &Connection, limit: Option<i64>) -> AppResult<Vec<HarnessTaskSummary>> {
     let limit = limit.unwrap_or(20).clamp(1, 100);
     let mut stmt = conn.prepare(&format!(
-        "{TASK_SELECT} ORDER BY t.created_at DESC LIMIT ?1"
+        "{TASK_SELECT} WHERE t.deleted_at IS NULL ORDER BY t.created_at DESC LIMIT ?1"
     ))?;
     let rows = stmt.query_map(params![limit], row_to_summary)?;
     let mut out = Vec::new();
@@ -344,8 +344,9 @@ pub fn claimable_tasks(conn: &Connection) -> AppResult<Vec<HarnessTask>> {
     let ids: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT id FROM harness_tasks
-              WHERE status = 'pending'
-                 OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?1)
+              WHERE deleted_at IS NULL
+                AND (status = 'pending'
+                 OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?1))
               ORDER BY created_at ASC
               LIMIT 50",
         )?;
@@ -392,7 +393,8 @@ pub fn claim_task(
         None => tx
             .query_row(
                 "SELECT id FROM harness_tasks
-                  WHERE (status = 'pending'
+                  WHERE deleted_at IS NULL
+                    AND (status = 'pending'
                      OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?1))
                     AND (target_worker IS NULL OR TRIM(target_worker) = '' OR LOWER(TRIM(target_worker)) = LOWER(?2))
                   ORDER BY created_at ASC LIMIT 1",
@@ -408,6 +410,7 @@ pub fn claim_task(
         "UPDATE harness_tasks
             SET status = 'running', claimed_by = ?1, lease_expires_at = ?2, updated_at = ?3
           WHERE id = ?4
+            AND deleted_at IS NULL
             AND (status = 'pending'
                  OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?3))
             AND (target_worker IS NULL OR TRIM(target_worker) = '' OR LOWER(TRIM(target_worker)) = LOWER(?1))",
@@ -427,7 +430,8 @@ pub fn ensure_capture_metadata(conn: &Connection) -> AppResult<usize> {
     let rows: Vec<(String, String, Option<String>, Option<String>)> = {
         let mut stmt = conn.prepare(
             "SELECT id, capture_path, capture_file_name, capture_sha256 FROM harness_tasks
-              WHERE capture_path IS NOT NULL AND TRIM(capture_path) <> ''
+              WHERE deleted_at IS NULL
+                AND capture_path IS NOT NULL AND TRIM(capture_path) <> ''
                 AND (capture_sha256 IS NULL OR capture_sha256 = '' OR capture_file_name IS NULL OR capture_file_name = '')",
         )?;
         let mapped = stmt.query_map([], |r| {
@@ -497,7 +501,8 @@ pub struct CaptureDownload {
 pub fn capture_upload_candidates(conn: &Connection, data_dir: &Path) -> AppResult<Vec<CaptureUpload>> {
     let mut stmt = conn.prepare(
         "SELECT capture_path, capture_file_name, capture_sha256 FROM harness_tasks
-          WHERE capture_sha256 IS NOT NULL AND capture_sha256 <> ''",
+          WHERE deleted_at IS NULL
+            AND capture_sha256 IS NOT NULL AND capture_sha256 <> ''",
     )?;
     let rows: Vec<(Option<String>, Option<String>, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -531,7 +536,8 @@ pub fn capture_upload_candidates(conn: &Connection, data_dir: &Path) -> AppResul
 pub fn capture_download_candidates(conn: &Connection, data_dir: &Path) -> AppResult<Vec<CaptureDownload>> {
     let mut stmt = conn.prepare(
         "SELECT capture_path, capture_file_name, capture_sha256 FROM harness_tasks
-          WHERE capture_sha256 IS NOT NULL AND capture_sha256 <> ''
+          WHERE deleted_at IS NULL
+            AND capture_sha256 IS NOT NULL AND capture_sha256 <> ''
             AND capture_file_name IS NOT NULL AND capture_file_name <> ''",
     )?;
     let rows: Vec<(Option<String>, String, String)> = stmt
@@ -560,7 +566,7 @@ pub fn capture_download_candidates(conn: &Connection, data_dir: &Path) -> AppRes
 fn merge_result(task_id: &str, conn: &Connection, mutate: impl FnOnce(&mut HarnessTaskResult)) -> AppResult<()> {
     let raw: Option<String> = conn
         .query_row(
-            "SELECT result_json FROM harness_tasks WHERE id = ?1",
+            "SELECT result_json FROM harness_tasks WHERE id = ?1 AND deleted_at IS NULL",
             params![task_id],
             |row| row.get(0),
         )
@@ -917,7 +923,7 @@ pub fn fail_task(conn: &Connection, id: &str, reason: &str) -> AppResult<Harness
     if changed == 0 {
         let exists: Option<String> = conn
             .query_row(
-                "SELECT id FROM harness_tasks WHERE id = ?1",
+                "SELECT id FROM harness_tasks WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
                 |row| row.get(0),
             )
@@ -942,8 +948,16 @@ pub fn cancel_task(conn: &Connection, id: &str) -> AppResult<HarnessTask> {
     task_by_id(conn, id)?.ok_or_else(|| AppError::NotFound(format!("任务 {id} 不存在")))
 }
 
+/// 软删除：只写 `deleted_at` 墓碑并刷新 `updated_at`，让删除能随整包 / 变更流做 LWW 传播。
+/// 已删除的任务不再出现在队列、角标、MCP 可领取列表里，也不能再被领取或完成。
 pub fn delete_task(conn: &Connection, id: &str) -> AppResult<()> {
-    let changed = conn.execute("DELETE FROM harness_tasks WHERE id = ?1", params![id])?;
+    let now = now_iso();
+    let changed = conn.execute(
+        "UPDATE harness_tasks
+            SET deleted_at = ?1, updated_at = ?1, lease_expires_at = NULL
+          WHERE id = ?2 AND deleted_at IS NULL",
+        params![now, id],
+    )?;
     if changed == 0 {
         return Err(AppError::NotFound(format!("任务 {id} 不存在")));
     }
@@ -956,7 +970,7 @@ pub fn find_capture(conn: &Connection, doc_id: &str, page: i64) -> AppResult<Opt
     let path: Option<String> = conn
         .query_row(
             "SELECT capture_path FROM harness_tasks
-              WHERE source_doc_id = ?1 AND source_page = ?2
+              WHERE source_doc_id = ?1 AND source_page = ?2 AND deleted_at IS NULL
                 AND capture_path IS NOT NULL AND capture_path <> ''
               ORDER BY created_at DESC LIMIT 1",
             params![doc_id, page],

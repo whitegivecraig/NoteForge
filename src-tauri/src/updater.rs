@@ -1,12 +1,15 @@
-//! In-app update check (v1.1.5).
+//! In-app update check (v1.1.5, extended with silent/notice push policy).
 //!
 //! Everything that decides *whether* an update exists is pure and unit-tested:
 //! strict SemVer 2.0.0 comparison (with `v` prefix tolerated, pre-release
 //! precedence, build metadata ignored, malformed strings rejected), GitHub
-//! Release parsing, and per-platform asset matching (Windows `.msi` / `.exe`,
-//! Android `.apk`). Only `fetch_latest_release_json` / `open_external_url`
-//! touch the network or the OS, and both are invoked manually from
-//! 设置 → 诊断 → 检查更新 — never on startup, so offline launch is unaffected.
+//! Release parsing, per-platform asset matching (Windows `.msi` / `.exe`,
+//! Android `.apk`) and the publisher-declared push policy marker
+//! (`<!-- noteforge:policy=silent|notice -->` in the release body, default notice).
+//! Only `fetch_latest_release_json` / `open_external_url` touch the network or
+//! the OS: the front-end calls `check_app_update` once in the background after
+//! startup (only `notice` releases pop a one-time reminder; failures stay
+//! silent) and again from 设置 → 诊断 → 检查更新 manual checks.
 
 use std::cmp::Ordering;
 use std::time::Duration;
@@ -43,6 +46,112 @@ fn user_agent() -> String {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RELEASE_NOTES_CHARS: usize = 4000;
+
+// ---------------------------------------------------------------------------
+// Publisher-declared push policy (same convention as the Starlore repo)
+// ---------------------------------------------------------------------------
+
+/// 发布方在 GitHub Release 正文里用 HTML 注释声明这一版的客户端推送策略：
+/// - `<!-- noteforge:policy=silent -->`：静默更新，启动时不主动弹窗，只在
+///   「设置 → 诊断 → 检查更新」手动检查时可见；
+/// - `<!-- noteforge:policy=notice -->`：提醒更新，启动后台检查发现新版本后
+///   自动弹出一次提醒（同一版本只弹一次）。
+///
+/// 正文没有标记、标记值无法识别或注释未闭合时一律按 `Notice` 处理，避免发布方
+/// 漏写标记时更新悄悄推不出去（与 Starlore 的 normalizePolicy 保持一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePolicy {
+    Silent,
+    Notice,
+}
+
+impl UpdatePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdatePolicy::Silent => "silent",
+            UpdatePolicy::Notice => "notice",
+        }
+    }
+}
+
+const POLICY_MARKER_PREFIX: &str = "noteforge:policy=";
+
+/// 注释内部若是 `noteforge:policy=<value>` 标记，返回 `<value>` 去掉首尾空白后的部分。
+fn policy_marker_value(comment_inner: &str) -> Option<&str> {
+    let trimmed = comment_inner.trim();
+    let prefix = trimmed.as_bytes().get(..POLICY_MARKER_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(POLICY_MARKER_PREFIX.as_bytes()) {
+        return None;
+    }
+    Some(trimmed[POLICY_MARKER_PREFIX.len()..].trim())
+}
+
+fn next_html_comment<'a>(rest: &'a str) -> Option<(usize, &'a str, &'a str)> {
+    let start = rest.find("<!--")?;
+    let after_open = &rest[start + 4..];
+    let end = after_open.find("-->")?;
+    Some((start, &after_open[..end], &after_open[end + 3..]))
+}
+
+/// 读取 Release 正文里的策略标记；重复出现时第一处有效标记生效。
+pub fn parse_policy_marker(body: &str) -> Option<UpdatePolicy> {
+    let mut rest = body;
+    while let Some((_, inner, after)) = next_html_comment(rest) {
+        if let Some(value) = policy_marker_value(inner) {
+            if value.eq_ignore_ascii_case("silent") {
+                return Some(UpdatePolicy::Silent);
+            }
+            if value.eq_ignore_ascii_case("notice") {
+                return Some(UpdatePolicy::Notice);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// 这一版最终生效的推送策略；没有可识别标记时默认 `Notice`。
+pub fn release_update_policy(body: &str) -> UpdatePolicy {
+    parse_policy_marker(body).unwrap_or(UpdatePolicy::Notice)
+}
+
+/// 从展示给用户的更新说明里剔除 `noteforge:policy` 标记注释（其他 HTML 注释原样保留）。
+/// 标记独占一行时整行删掉，避免更新说明里留下多余空行；行内标记只删注释本身。
+pub fn strip_policy_markers(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some((start, inner, after)) = next_html_comment(rest) {
+        if policy_marker_value(inner).is_some() {
+            let before = &rest[..start];
+            let line_start = before.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+            let only_space_before = before[line_start..].trim().is_empty();
+            let after_line_end = after.find('\n').unwrap_or(after.len());
+            let only_space_after = after[..after_line_end].trim().is_empty();
+            if only_space_before && only_space_after {
+                out.push_str(&before[..line_start]);
+                rest = if after_line_end < after.len() {
+                    &after[after_line_end + 1..]
+                } else {
+                    ""
+                };
+            } else {
+                out.push_str(before);
+                rest = after;
+            }
+        } else {
+            out.push_str(&rest[..start]);
+            out.push_str("<!--");
+            out.push_str(inner);
+            out.push_str("-->");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
+}
 
 // ---------------------------------------------------------------------------
 // Strict SemVer 2.0.0 parsing + ordering
@@ -256,6 +365,8 @@ pub struct AppUpdateInfo {
     pub asset_size: Option<u64>,
     pub published_at: Option<String>,
     pub platform: String,
+    /// 发布方声明的推送策略：`silent`（静默）或 `notice`（启动提醒一次）。
+    pub policy: String,
 }
 
 /// Parses a release tag into an optional platform channel and its SemVer.
@@ -515,24 +626,27 @@ pub fn build_update_info(
     } else {
         release.html_url.trim().to_string()
     };
+    let policy = release_update_policy(&release.body);
+    let release_notes = clip_release_notes(&strip_policy_markers(&release.body));
     Ok(AppUpdateInfo {
         current_version: current_normalized,
         latest_version,
         update_available,
         release_name,
-        release_notes: clip_release_notes(&release.body),
+        release_notes,
         release_url,
         asset_name: asset.map(|a| a.name.clone()),
         asset_url: asset.map(|a| a.browser_download_url.clone()),
         asset_size: asset.and_then(|a| a.size),
         published_at: release.published_at.clone(),
         platform: platform.to_string(),
+        policy: policy.as_str().to_string(),
     })
 }
 
 // ---------------------------------------------------------------------------
-// Network fetch (blocking; called from a Tauri blocking task only when the
-// user clicks 「检查更新」)
+// Network fetch (blocking; called from a Tauri blocking task from the startup
+// background check or the manual 「检查更新」 button)
 // ---------------------------------------------------------------------------
 
 fn humanize_transport_error(err: &attohttpc::Error) -> String {
@@ -946,6 +1060,107 @@ mod tests {
         release.body = "  ".into();
         let info = build_update_info(&release, "1.1.5", "windows").unwrap();
         assert_eq!(info.release_notes, "");
+    }
+
+    #[test]
+    fn policy_marker_parsing_defaults_and_precedence() {
+        assert_eq!(
+            parse_policy_marker("<!-- noteforge:policy=silent -->"),
+            Some(UpdatePolicy::Silent)
+        );
+        assert_eq!(
+            parse_policy_marker("说明\n<!--noteforge:policy=notice-->"),
+            Some(UpdatePolicy::Notice)
+        );
+        assert_eq!(
+            parse_policy_marker("<!--  NOTEFORGE:POLICY=Silent  -->"),
+            Some(UpdatePolicy::Silent)
+        );
+        assert_eq!(
+            parse_policy_marker("<!--\n  noteforge:policy=notice\n-->"),
+            Some(UpdatePolicy::Notice)
+        );
+        // 重复标记时第一处有效标记生效。
+        assert_eq!(
+            parse_policy_marker(
+                "<!-- noteforge:policy=silent -->\n正文\n<!-- noteforge:policy=notice -->"
+            ),
+            Some(UpdatePolicy::Silent)
+        );
+        assert_eq!(
+            parse_policy_marker(
+                "<!-- noteforge:policy=notice -->\n正文\n<!-- noteforge:policy=silent -->"
+            ),
+            Some(UpdatePolicy::Notice)
+        );
+        // 无法识别 / 格式不合法 / 没有标记 → None，最终按 notice 兜底。
+        for none in [
+            "",
+            "## 更新说明\n- 普通正文",
+            "<!-- noteforge:policy=urgent -->",
+            "<!-- noteforge:policy= -->",
+            "<!-- noteforge:policy = force -->",
+            "<!-- noteforge:policy=force", // 注释未闭合
+            "noteforge:policy=force",
+            "<!-- other:policy=silent -->",
+        ] {
+            assert_eq!(parse_policy_marker(none), None, "should ignore {none:?}");
+            assert_eq!(release_update_policy(none), UpdatePolicy::Notice);
+        }
+        assert_eq!(release_update_policy("<!-- noteforge:policy=silent -->"), UpdatePolicy::Silent);
+    }
+
+    #[test]
+    fn strip_policy_markers_keeps_notes_and_other_comments() {
+        assert_eq!(
+            strip_policy_markers("<!-- noteforge:policy=notice -->\n## 新增\n- 提醒"),
+            "## 新增\n- 提醒"
+        );
+        assert_eq!(
+            strip_policy_markers("## 说明\r\n<!--noteforge:policy=silent-->\r\n- 第一条"),
+            "## 说明\n- 第一条"
+        );
+        assert_eq!(
+            strip_policy_markers("<!-- 其他注释 -->\n正文\n<!-- noteforge:policy=ghost -->"),
+            "<!-- 其他注释 -->\n正文"
+        );
+        assert_eq!(strip_policy_markers("纯正文"), "纯正文");
+        assert_eq!(
+            strip_policy_markers("末尾没有闭合 <!-- noteforge:policy=notice"),
+            "末尾没有闭合 <!-- noteforge:policy=notice"
+        );
+    }
+
+    #[test]
+    fn build_update_info_applies_policy_and_hides_marker_in_notes() {
+        let release = GithubRelease {
+            tag_name: "v2.4.0".into(),
+            name: "v2.4.0".into(),
+            body: "<!-- noteforge:policy=silent -->\n## 新增\n- 启动静默检查".into(),
+            html_url: "https://github.com/whitegivecraig/NoteForge/releases/tag/v2.4.0".into(),
+            published_at: None,
+            assets: vec![],
+            draft: false,
+            prerelease: false,
+        };
+        let silent = build_update_info(&release, "2.3.5", "windows").unwrap();
+        assert_eq!(silent.policy, "silent");
+        assert_eq!(silent.release_notes, "## 新增\n- 启动静默检查");
+        assert!(!silent.release_notes.contains("noteforge:policy"));
+        assert!(silent.update_available);
+
+        let mut notice_release = release.clone();
+        notice_release.body = "<!-- noteforge:policy=notice -->\n## 修复\n- 修复问题".into();
+        let notice = build_update_info(&notice_release, "2.3.5", "windows").unwrap();
+        assert_eq!(notice.policy, "notice");
+        assert_eq!(notice.release_notes, "## 修复\n- 修复问题");
+
+        // 没有标记的旧发布页按 notice 处理，正文保持原样。
+        let mut legacy = release.clone();
+        legacy.body = "## 旧版说明".into();
+        let fallback = build_update_info(&legacy, "2.3.5", "windows").unwrap();
+        assert_eq!(fallback.policy, "notice");
+        assert_eq!(fallback.release_notes, "## 旧版说明");
     }
 
     #[test]

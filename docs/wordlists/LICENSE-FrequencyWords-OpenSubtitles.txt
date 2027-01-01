@@ -1,0 +1,23 @@
+FrequencyWords — English frequency list
+======================================
+
+Source
+------
+hermitdave/FrequencyWords
+https://github.com/hermitdave/FrequencyWords
+File used: content/2018/en/en_50k.txt (English frequency list derived from OpenSubtitles)
+
+License
+-------
+The FrequencyWords project code is MIT licensed.
+The frequency lists are licensed under Creative Commons Attribution-ShareAlike 4.0
+International (CC BY-SA 4.0):
+https://creativecommons.org/licenses/by-sa/4.0/legalcode
+
+Modifications for NoteForge
+---------------------------
+NoteForge keeps only the first 15,000 entries made of ASCII letters, drops the
+frequency counts, groups the words into 5 frequency bands (rank 1-1000,
+1001-2000, 2001-4000, 4001-8000, 8001-15000), and stores them in
+src/lib/wordFrequencyData.ts as WORD_FREQUENCY_BAND_TEXTS. The adapted data file
+is distributed under the same CC BY-SA 4.0 license as the source list.

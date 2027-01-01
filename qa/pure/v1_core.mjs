@@ -1,7 +1,7 @@
 import { pureEnv } from "./env.mjs";
 
 export async function runV1Core() {
-  const { assert, readFileSync, existsSync, stripTypeScriptTypes, buildPreviewMarkdown, previewMarkdown, unescapeMarkdownInline, RICH_TEXT_INLINE_TOKENS, checks, check, checkAsync, aiAnswerNoteTitle, distillAiFlashcardAnswer, isLocalModelEndpoint, sanitizePdfText, cleanTextForSpeech, isTtsAvailable, normalizeSpeechLang, pickVoice, resolveSpeechLang, speakText, splitSpeechChunks, stopSpeaking, daysUntilDue, describeDeadline, formatDeadlineDate, localDateKey, sortDeadlines, FOCUS_ACTIVE_TIMER_STORAGE_KEY, FOCUS_SESSION_MAX_RECORDS, FOCUS_SESSIONS_STORAGE_KEY, POMODORO_PRESET_MINUTES, appendFocusSession, buildFocusRecord, buildTodayActionItems, computeFocusSummary, focusElapsedSec, focusRemainingSec, formatFocusClock, formatFocusDuration, idleFocusTimer, isPomodoroComplete, loadFocusActiveTimer, loadFocusSessions, normalizeFocusActiveTimer, saveFocusActiveTimer, saveFocusSessions, dismissReminderForDay, normalizeReminderSettings, normalizeReminderTime, shouldShowReminder, buildMistakeNoteDraft, filterMistakeNotes, mistakeMastery, mistakeReasonOf, mistakeReasonTag, splitMistakeContent, splitMistakeTags, toggleMistakeReason, DEFAULT_WEB_BOOKMARKS, WEB_CATEGORY_META, WEB_HUB_STORAGE_KEY, deleteWebBookmark, filterWebBookmarks, loadWebBookmarks, normalizeWebUrl, parseWebCapturePayload, resetDefaultBookmarks, saveWebBookmarks, upsertWebBookmark, extractReadableMarkdownFromHtml, LAST_AUTO_WEEK_STORAGE_KEY, LATEST_DIGEST_STORAGE_KEY, WEEKLY_AUTO_REFRESH_STORAGE_KEY, buildExamSprintPrompt, buildLearningDigest, buildWeeklyReportPrompt, generateLocalExamSprintPlan, generateLocalWeeklyReport, getLastAutoWeekKey, isWeeklyAutoRefreshEnabled, loadLatestDigest, saveLatestDigest, setLastAutoWeekKey, setWeeklyAutoRefreshEnabled, shouldAutoRefreshWeeklyDigest, weekKeyOf, cleanDraftBody, draftFlashcardFromExcerpt, draftFlashcardFromNote, firstSentence, normalizeThemeMode, resolveThemeMode, installPdfRuntimePolyfills, backHandlerCount, pushBackHandler, resetBackHandlers, runBackHandlers, DEFAULT_PERIODS, PERIOD_PRESETS, applyPeriodPreset, createDefaultTimetableConfig, exportTimetableToIcs, getCurrentSemesterWeek, getNextClassToday, getTodaySlots, hhmmToMinutes, isSlotActiveInWeek, isValidPeriodSequence, minutesToHhmm, normalizeHhmm, normalizePeriods, parseAiTimetableJson, parseHtmlTimetable, parseIcsTimetable, parseWakeUpOrCsvTimetable, computeStudyStats, buildMcpHttpBlocks, countOpenHarnessTasks, describeHarnessCompletion, harnessTaskSignature, parseDocWikilink, KNOWLEDGE_MASTERY_META, buildCourseKnowledgeGraph, buildFeynmanSeedFromNode, extractWikilinks, filterKnowledgeNodes, layoutKnowledgeGraph, FEYNMAN_HISTORY_LIMIT, FEYNMAN_HISTORY_STORAGE_KEY, FEYNMAN_MODE_META, appendFeynmanHistory, buildFeynmanReviewNote, buildFeynmanSystemPrompt, buildFeynmanTopicContext, buildFreeWebFeynmanPrompt, loadFeynmanHistory, normalizeFeynmanHistory, parseFeynmanGapsFromReply, pickCourseWeakTopics, saveFeynmanHistory, argbIntToCssColor, mapContinuousNativeInkToPages, mapScratchNativeInkToPage, parseNativeInkPayload, collectHandwritingPages, isAndroidPenOnlyEnv, isSelectableTextDocument, pdfjsAssetPaths, pdfjsDocumentOptions, isLegacyHarnessCaptureText, LEGACY_HARNESS_CAPTION_PREFIX, NOTE_TEMPLATES, getNoteTemplate, DOUBLE_CONFIRM_WINDOW_MS, nextConfirmState, FONT_SCALE_OPTIONS, FONT_SCALE_STORAGE_KEY, applyFontScale, normalizeFontScale, readFontScale, saveFontScale, ONBOARDING_STEPS, ONBOARDING_STORAGE_KEY, clampOnboardingStep, isOnboardingDone, markOnboardingDone, resetOnboarding, IGNORED_UPDATE_KEY, RELEASES_PAGE_URL, clearIgnoredUpdateVersion, describeUpdateResult, formatReleaseDate, formatReleaseNotes, hasInstallerAsset, ignoreUpdateVersion, isUpdateIgnored, normalizeVersionLabel, readIgnoredUpdateVersion, resolveDownloadUrl, VOCAB_IMPORT_LIMIT, articleCandidateToEntry, buildPastedVocabPreview, buildVocabPreview, describeVocabFormat, describeVocabPreview, extractArticleVocab, hasVocabTag, normalizeVocabWord, splitDelimitedRows, vocabDraft, vocabKeyFromFront, DEFAULT_VOCAB_DAILY_GOAL, MAX_VOCAB_DAILY_GOAL, MIN_VOCAB_DAILY_GOAL, VOCAB_DAILY_GOAL_STORAGE_KEY, VOCAB_TAG, buildVocabCloze, buildVocabQueue, checkSpelling, clampVocabDailyGoal, computeVocabToday, filterVocabCards, vocabHasVocabTag, isSpellingCorrect, isVocabCard, maskVocabWord, maskWordInSentence, normalizeSpellingAnswer, parseVocabCard, parseVocabEntry, readVocabDailyGoal, saveVocabDailyGoal, serializeVocabEntry, spellingHint, validateVocabEntry, vocabDocLink, vocabTags, DICT_CACHE_KEY, WORD_ENCOUNTERS_STORAGE_KEY, WRITING_LEVELS, buildWritingCorrectionPrompt, extractCorrectionPhrases, findLocalVocabCard, getHighFreqWords, getWordEncounter, isSingleEnglishWord, looksEnglishText, lookupWord, lookupWordWithAiContext, offlineEntryToLookupResult, parseAiWordJson, parseDictionaryApiJson, recordWordEncounter, splitArticleSentences, tokenizeArticleParagraphs, translateWithAi, wordMatchesVocab, PDF_READING_MAX_PAGES, parsePageRange, reconstructPdfPageText, shouldFallbackToOcr, DEFAULT_RSS_FEEDS, RSS_FEEDS_STORAGE_KEY, RSS_MAX_ITEMS_PER_FEED, appendCustomRssFeed, loadRssFeeds, mergeRssFeedItems, parseRssOrAtomXml, resetRssFeeds, saveRssFeeds, STARTER_PROFILES, normalizeStarterCourseKey, planStarterCourses } = pureEnv;
+  const { assert, readFileSync, existsSync, stripTypeScriptTypes, buildPreviewMarkdown, previewMarkdown, unescapeMarkdownInline, RICH_TEXT_INLINE_TOKENS, checks, check, checkAsync, aiAnswerNoteTitle, distillAiFlashcardAnswer, isLocalModelEndpoint, sanitizePdfText, cleanTextForSpeech, isTtsAvailable, normalizeSpeechLang, pickVoice, resolveSpeechLang, speakText, splitSpeechChunks, stopSpeaking, daysUntilDue, describeDeadline, formatDeadlineDate, localDateKey, sortDeadlines, FOCUS_ACTIVE_TIMER_STORAGE_KEY, FOCUS_SESSION_MAX_RECORDS, FOCUS_SESSIONS_STORAGE_KEY, POMODORO_PRESET_MINUTES, appendFocusSession, buildFocusRecord, buildTodayActionItems, computeFocusSummary, focusElapsedSec, focusRemainingSec, formatFocusClock, formatFocusDuration, idleFocusTimer, isPomodoroComplete, loadFocusActiveTimer, loadFocusSessions, normalizeFocusActiveTimer, saveFocusActiveTimer, saveFocusSessions, dismissReminderForDay, normalizeReminderSettings, normalizeReminderTime, shouldShowReminder, buildMistakeNoteDraft, filterMistakeNotes, mistakeMastery, mistakeReasonOf, mistakeReasonTag, splitMistakeContent, splitMistakeTags, toggleMistakeReason, DEFAULT_WEB_BOOKMARKS, WEB_CATEGORY_META, WEB_HUB_STORAGE_KEY, deleteWebBookmark, filterWebBookmarks, loadWebBookmarks, normalizeWebUrl, parseWebCapturePayload, resetDefaultBookmarks, saveWebBookmarks, upsertWebBookmark, extractReadableMarkdownFromHtml, LAST_AUTO_WEEK_STORAGE_KEY, LATEST_DIGEST_STORAGE_KEY, WEEKLY_AUTO_REFRESH_STORAGE_KEY, buildExamSprintPrompt, buildLearningDigest, buildWeeklyReportPrompt, generateLocalExamSprintPlan, generateLocalWeeklyReport, getLastAutoWeekKey, isWeeklyAutoRefreshEnabled, loadLatestDigest, saveLatestDigest, setLastAutoWeekKey, setWeeklyAutoRefreshEnabled, shouldAutoRefreshWeeklyDigest, weekKeyOf, cleanDraftBody, draftFlashcardFromExcerpt, draftFlashcardFromNote, firstSentence, normalizeThemeMode, resolveThemeMode, installPdfRuntimePolyfills, backHandlerCount, pushBackHandler, resetBackHandlers, runBackHandlers, DEFAULT_PERIODS, PERIOD_PRESETS, applyPeriodPreset, createDefaultTimetableConfig, exportTimetableToIcs, getCurrentSemesterWeek, getNextClassToday, getTodaySlots, hhmmToMinutes, isSlotActiveInWeek, isValidPeriodSequence, minutesToHhmm, normalizeHhmm, normalizePeriods, parseAiTimetableJson, parseHtmlTimetable, parseIcsTimetable, parseWakeUpOrCsvTimetable, computeStudyStats, buildMcpHttpBlocks, countOpenHarnessTasks, describeHarnessCompletion, harnessTaskSignature, parseDocWikilink, KNOWLEDGE_MASTERY_META, buildCourseKnowledgeGraph, buildFeynmanSeedFromNode, extractWikilinks, filterKnowledgeNodes, layoutKnowledgeGraph, FEYNMAN_HISTORY_LIMIT, FEYNMAN_HISTORY_STORAGE_KEY, FEYNMAN_MODE_META, appendFeynmanHistory, buildFeynmanReviewNote, buildFeynmanSystemPrompt, buildFeynmanTopicContext, buildFreeWebFeynmanPrompt, loadFeynmanHistory, normalizeFeynmanHistory, parseFeynmanGapsFromReply, pickCourseWeakTopics, saveFeynmanHistory, argbIntToCssColor, mapContinuousNativeInkToPages, mapScratchNativeInkToPage, parseNativeInkPayload, collectHandwritingPages, isAndroidPenOnlyEnv, isSelectableTextDocument, pdfjsAssetPaths, pdfjsDocumentOptions, isLegacyHarnessCaptureText, LEGACY_HARNESS_CAPTION_PREFIX, NOTE_TEMPLATES, getNoteTemplate, DOUBLE_CONFIRM_WINDOW_MS, nextConfirmState, FONT_SCALE_OPTIONS, FONT_SCALE_STORAGE_KEY, applyFontScale, normalizeFontScale, readFontScale, saveFontScale, ONBOARDING_STEPS, ONBOARDING_STORAGE_KEY, clampOnboardingStep, isOnboardingDone, markOnboardingDone, resetOnboarding, IGNORED_UPDATE_KEY, RELEASES_PAGE_URL, clearIgnoredUpdateVersion, describeUpdateResult, formatReleaseDate, formatReleaseNotes, hasInstallerAsset, ignoreUpdateVersion, isUpdateIgnored, normalizeVersionLabel, readIgnoredUpdateVersion, resolveDownloadUrl, SEEN_UPDATE_KEY, compareVersionLabels, markUpdateSeen, normalizeUpdatePolicy, readSeenUpdateVersion, shouldAutoShowUpdate, shouldPushUpdateNotice, VOCAB_IMPORT_LIMIT, articleCandidateToEntry, buildPastedVocabPreview, buildVocabPreview, describeVocabFormat, describeVocabPreview, extractArticleVocab, hasVocabTag, normalizeVocabWord, splitDelimitedRows, vocabDraft, vocabKeyFromFront, DEFAULT_VOCAB_DAILY_GOAL, MAX_VOCAB_DAILY_GOAL, MIN_VOCAB_DAILY_GOAL, VOCAB_DAILY_GOAL_STORAGE_KEY, VOCAB_TAG, buildVocabCloze, buildVocabQueue, checkSpelling, clampVocabDailyGoal, computeVocabToday, filterVocabCards, vocabHasVocabTag, isSpellingCorrect, isVocabCard, maskVocabWord, maskWordInSentence, normalizeSpellingAnswer, parseVocabCard, parseVocabEntry, readVocabDailyGoal, saveVocabDailyGoal, serializeVocabEntry, spellingHint, validateVocabEntry, vocabDocLink, vocabTags, DICT_CACHE_KEY, WORD_ENCOUNTERS_STORAGE_KEY, WRITING_LEVELS, buildWritingCorrectionPrompt, extractCorrectionPhrases, findLocalVocabCard, getHighFreqWords, getWordEncounter, isSingleEnglishWord, looksEnglishText, lookupWord, lookupWordWithAiContext, offlineEntryToLookupResult, parseAiWordJson, parseDictionaryApiJson, recordWordEncounter, splitArticleSentences, tokenizeArticleParagraphs, translateWithAi, wordMatchesVocab, PDF_READING_MAX_PAGES, parsePageRange, reconstructPdfPageText, shouldFallbackToOcr, DEFAULT_RSS_FEEDS, RSS_FEEDS_STORAGE_KEY, RSS_MAX_ITEMS_PER_FEED, appendCustomRssFeed, loadRssFeeds, mergeRssFeedItems, parseRssOrAtomXml, resetRssFeeds, saveRssFeeds, STARTER_PROFILES, normalizeStarterCourseKey, planStarterCourses } = pureEnv;
 // NF-056: AI answer → note title
 check("NF-056 取首个标题，去掉 ## 标记", () => {
   const title = aiAnswerNoteTitle("## 一句话解释\n矩阵的秩是矩阵中线性无关的行（或列）的最大数量。");
@@ -969,6 +969,95 @@ check("v1.1.5 检查更新：更新说明整理与结论文案", () => {
   );
 });
 
+// v2.3.5: silent / notice push policy (same convention as the Starlore repo)
+check("v2.3.5 更新推送策略：silent/notice 归一（缺省与未知值按 notice），已提醒版本只弹一次", () => {
+  assert.equal(normalizeUpdatePolicy("silent"), "silent");
+  assert.equal(normalizeUpdatePolicy(" SILENT "), "silent");
+  assert.equal(normalizeUpdatePolicy("notice"), "notice");
+  assert.equal(normalizeUpdatePolicy("Notice"), "notice");
+  assert.equal(normalizeUpdatePolicy("force"), "notice");
+  assert.equal(normalizeUpdatePolicy(""), "notice");
+  assert.equal(normalizeUpdatePolicy(undefined), "notice");
+  assert.equal(normalizeUpdatePolicy(null), "notice");
+
+  assert.equal(compareVersionLabels("v2.4.0", "2.3.5"), 1);
+  assert.equal(compareVersionLabels("2.3.5", "2.3.5"), 0);
+  assert.equal(compareVersionLabels("2.3.4", "2.3.5"), -1);
+  assert.equal(compareVersionLabels("2.10.0", "2.9.9"), 1);
+  assert.equal(compareVersionLabels("2.4", "2.4.0"), 0);
+
+  const store = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+  try {
+    assert.equal(SEEN_UPDATE_KEY, "noteforge:seen-update-version");
+    assert.equal(readSeenUpdateVersion(), null);
+    assert.equal(shouldAutoShowUpdate("2.3.5"), true);
+    assert.equal(markUpdateSeen("v2.3.5"), "2.3.5");
+    assert.equal(store.get(SEEN_UPDATE_KEY), "2.3.5");
+    assert.equal(readSeenUpdateVersion(), "2.3.5");
+    assert.equal(shouldAutoShowUpdate("2.3.5"), false);
+    assert.equal(shouldAutoShowUpdate("2.3.6"), true);
+    assert.equal(shouldAutoShowUpdate("2.3.4"), false);
+    assert.equal(shouldAutoShowUpdate("2.3.5", null), true);
+
+    const notice = { latestVersion: "2.4.0", updateAvailable: true, policy: "notice" };
+    assert.equal(shouldPushUpdateNotice(notice, { seenVersion: null, ignoredVersion: null }), true);
+    assert.equal(
+      shouldPushUpdateNotice({ ...notice, policy: "silent" }, { seenVersion: null, ignoredVersion: null }),
+      false,
+    );
+    assert.equal(
+      shouldPushUpdateNotice({ ...notice, policy: undefined }, { seenVersion: null, ignoredVersion: null }),
+      true,
+    );
+    assert.equal(
+      shouldPushUpdateNotice({ ...notice, policy: "weird" }, { seenVersion: null, ignoredVersion: null }),
+      true,
+    );
+    assert.equal(
+      shouldPushUpdateNotice({ ...notice, updateAvailable: false }, { seenVersion: null, ignoredVersion: null }),
+      false,
+    );
+    assert.equal(shouldPushUpdateNotice(notice, { seenVersion: "2.4.0", ignoredVersion: null }), false);
+    assert.equal(shouldPushUpdateNotice(notice, { seenVersion: "2.3.5", ignoredVersion: null }), true);
+    assert.equal(shouldPushUpdateNotice(notice, { seenVersion: null, ignoredVersion: "2.4.0" }), false);
+    assert.equal(shouldPushUpdateNotice(notice, { seenVersion: null, ignoredVersion: "v2.4.0" }), false);
+
+    // 默认从存储读取：已提醒过（2.3.5 < 2.4.0 仍会提醒；记住 2.4.0 后不再提醒）
+    assert.equal(shouldPushUpdateNotice(notice), true);
+    ignoreUpdateVersion("2.4.0");
+    assert.equal(shouldPushUpdateNotice(notice), false);
+    clearIgnoredUpdateVersion();
+    assert.equal(shouldPushUpdateNotice(notice), true);
+    markUpdateSeen("2.4.0");
+    assert.equal(shouldPushUpdateNotice(notice), false);
+    assert.equal(shouldPushUpdateNotice({ ...notice, latestVersion: "2.4.1" }), true);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+check("v2.3.5 更新推送策略：更新说明剔除 noteforge:policy 标记但保留其他 HTML 注释", () => {
+  assert.equal(
+    formatReleaseNotes("<!-- noteforge:policy=notice -->\n## 新增\n- 启动提醒"),
+    "## 新增\n- 启动提醒",
+  );
+  assert.equal(
+    formatReleaseNotes("## 说明\r\n<!--noteforge:policy=silent-->\r\n- 静默更新"),
+    "## 说明\n- 静默更新",
+  );
+  assert.equal(
+    formatReleaseNotes("<!-- noteforge:policy=notice -->\n<!-- 其他注释 -->\n正文"),
+    "<!-- 其他注释 -->\n正文",
+  );
+  assert.equal(formatReleaseNotes("<!-- noteforge:policy=notice -->"), "");
+});
+
 check("v1.1.4 手写页索引：汇总 annotations 与 noteforge_ink 页码，去重升序并过滤非法页", () => {
   const pages = collectHandwritingPages(
     [{ pageNumber: 9 }, { pageNumber: 2 }, { pageNumber: 2 }, { pageNumber: 0 }, { pageNumber: 99 }],
@@ -1050,7 +1139,7 @@ check("v1.1.4 截图记笔记 vs Harness 任务截图：旧版 Harness 截图标
     readFileSync(new URL("../../src/components/reader/PdfPageItem.tsx", import.meta.url), "utf8");
   assert.equal(readerSrc.includes("api.saveHarnessCapture("), true);
   assert.equal(readerSrc.includes("pdfjsLib.getDocument(pdfjsDocumentOptions(bytes))"), true);
-  assert.equal(readerSrc.includes("Math.abs(pageNumber - activePage) <= 2"), true);
+  assert.equal(readerSrc.includes("Math.abs(pNum - pageNumber) <= 2"), true);
   assert.equal(readerSrc.includes("重试渲染"), true);
   assert.equal(readerSrc.includes("pdf-page-error-"), true);
   assert.equal(readerSrc.includes("// ignore transient render cancel on fast scroll or resize"), false);

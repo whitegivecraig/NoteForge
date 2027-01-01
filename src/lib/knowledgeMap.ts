@@ -309,7 +309,8 @@ export function buildCourseKnowledgeGraph(input: BuildKnowledgeGraphInput): Know
     else noteNodesByDoc.set(docId, [node]);
   }
 
-  const docNodes: KnowledgeNode[] = documents.map((doc) => {
+  const docNodes: KnowledgeNode[] = [];
+  for (const doc of documents) {
     const children = noteNodesByDoc.get(doc.id) ?? [];
     const childNoteIds = new Set(children.map((node) => node.noteIds[0]));
     const docCards = cards.filter(
@@ -318,7 +319,11 @@ export function buildCourseKnowledgeGraph(input: BuildKnowledgeGraphInput): Know
         (card.excerptId ? excerptDocId.get(card.excerptId) === doc.id : false),
     );
     const excerptCount = excerptCountByDoc.get(doc.id) ?? 0;
-    // 有子节点就按子节点聚合；没有子节点时，只划未学（有摘录却零笔记 / 零闪卡）或直接未开工。
+    // 空教材（无摘录、无关联笔记/错题、无闪卡）不进入知识地图与关系图谱，只保留在「阅读」书架。
+    if (children.length === 0 && docCards.length === 0 && excerptCount === 0) {
+      continue;
+    }
+    // 有子节点就按子节点聚合；没有子节点时，只划未学（有摘录却零笔记 / 零闪卡）。
     const derived = childMastery(children);
     const mastery: MasteryLevel = derived ?? (docCards.length > 0 ? "learning" : "unlearned");
 
@@ -329,7 +334,7 @@ export function buildCourseKnowledgeGraph(input: BuildKnowledgeGraphInput): Know
       }
     }
 
-    return {
+    docNodes.push({
       id: `doc:${doc.id}`,
       type: "doc",
       title: doc.title.trim() || "未命名资料",
@@ -349,8 +354,8 @@ export function buildCourseKnowledgeGraph(input: BuildKnowledgeGraphInput): Know
       tags: tagUnion.slice(0, 8),
       noteIds: children.map((node) => node.noteIds[0]),
       summary: `${doc.fileType || "资料"} · ${doc.pageCount || 0} 页 · 摘录 ${excerptCount} 条`,
-    };
-  });
+    });
+  }
 
   // ---- 主题节点 -----------------------------------------------------------
   // 直接复用笔记节点上已过滤好的普通标签，避免二次解析标签与 O(n²) 查找。

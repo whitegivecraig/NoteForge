@@ -801,7 +801,11 @@ function decodeHtmlEntities(input: string): string {
 
 /** 把一段 HTML 片段转成按行组织的纯文本（保留 <br> / 块级换行，并保留 <br><br> 空行分隔以支持同格多课）。 */
 function htmlFragmentToText(html: string): string {
-  const withBreaks = html
+  // 先剥离注释、<head>、<script>、<style>、<noscript> 及其内部文本，避免 CSS/JS（如 font-size / color）混入正文被误解析成课程。
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<\s*(script|style|noscript|head|template|svg)\b[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, " ");
+  const withBreaks = cleaned
     // 连续两个及以上 <br> 视为同格多课的空行分隔符
     .replace(/(?:<\s*br\s*\/?\s*>\s*){2,}/gi, "\n\n")
     .replace(/<\s*br\s*\/?\s*>/gi, "\n")
@@ -1071,6 +1075,18 @@ interface CourseBlockContext {
 
 let htmlSlotSeq = 0;
 
+/** 过滤 CSS 属性 / JS 关键字等绝不可能是课程名的噪声词（防止登录页或残留样式被误拆为课程）。 */
+const CSS_OR_CODE_NOISE_RE =
+  /^(?:font(?:-size|-weight|-family|-style)?|color|background(?:-color|-image|-position|-size)?|margin(?:-(?:top|right|bottom|left))?|padding(?:-(?:top|right|bottom|left))?|border(?:-(?:radius|color|width|style|top|right|bottom|left))?|width|height|min-width|max-width|min-height|max-height|display|position|overflow(?:-[xy])?|text-align|line-height|vertical-align|z-index|opacity|cursor|float|clear|visibility|box-sizing|flex|grid|top|left|right|bottom|content|src|href|var|const|let|function|return|document|window|null|undefined|true|false|charset|utf-8|doctype|html|body|head|style|script|div|span|table|tbody|thead|tr|td|th)$/i;
+
+function looksLikeLoginOrAuthHtml(html: string): boolean {
+  if (/<\s*input\b[^>]*type\s*=\s*["']?password["']?/i.test(html)) return true;
+  if (/(?:统一身份认证|统一登录|校园门户登录|请先登录|登录超时|会话已过期|authserver\/login|cas\/login|ids\/login|userlogin)/i.test(html)) {
+    return true;
+  }
+  return false;
+}
+
 function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot[] {
   let text = block
     .replace(/\u3000/g, " ")
@@ -1202,6 +1218,11 @@ function parseCourseBlock(block: string, ctx: CourseBlockContext): TimetableSlot
   }
   courseName = courseName.replace(/\s+/g, " ").trim();
   if (!courseName || courseName.length > 40) return [];
+  if (CSS_OR_CODE_NOISE_RE.test(courseName)) return [];
+  // 纯 CSS/代码样式声明残留（如 "font-size: 12px" / "{ color: #333 }"）直接丢弃
+  if (!ctx.fromTable && /[;{}]|:\s*(?:#[0-9a-f]{3,8}|\d+(?:px|em|rem|%|pt|vh|vw)\b)/i.test(block)) {
+    return [];
+  }
 
   const weekFound = ranges.length > 0;
   if (!ctx.fromTable && !(weekFound || periodFromText || weekdayFromText || location || teacher)) return [];
@@ -1582,6 +1603,13 @@ export function parseHtmlTimetable(
     if (embedded.length > 0) {
       return { slots: embedded, source: "json", message: `已从网页内嵌数据解析 ${embedded.length} 个课程时段` };
     }
+    if (looksLikeLoginOrAuthHtml(text)) {
+      return {
+        slots: [],
+        message:
+          "该页面需要登录后才能查看（教务系统拦截了未登录请求）：请点「打开网页登录」在内置浏览器登录后点击「读取当前页课表」，或直接截图 Ctrl+V 识图导入",
+      };
+    }
     const plain = htmlFragmentToText(text);
     const fromText = dedupeSlots(parseTimetableFromText(plain, safePeriods, totalWeeks));
     if (fromText.length > 0) {
@@ -1590,7 +1618,7 @@ export function parseHtmlTimetable(
     return {
       slots: [],
       message:
-        "未能在网页中识别到结构化课表：请确认页面已完整加载课表，或点击「复制提取书签脚本」在课表页面执行后把内容粘贴回来，也可改用 AI 截图识图导入",
+        "未能在网页中识别到结构化课表：若教务系统需要登录，请点「打开网页登录」进入课表页后点「读取当前页课表」，也可直接截图 Ctrl+V 识图导入",
     };
   }
 

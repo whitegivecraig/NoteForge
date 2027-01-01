@@ -119,9 +119,10 @@ pub async fn export_exam_sprint_pack(
         .with_conn(|conn| system::export_exam_sprint_pack(conn, course_id.as_deref()))
 }
 
-/// 应用内检查更新（v1.1.5）：仅在设置 → 诊断 → 「检查更新」手动点击时调用。
+/// 应用内检查更新（v1.1.5）：设置 → 诊断 → 「检查更新」手动点击时调用，
+/// 启动后也会由前端延迟 2 秒静默调用一次（仅 `policy=notice` 的版本会弹一次提醒）。
 /// 在后端请求 GitHub Releases API（带 User-Agent 与超时），避免前端 CORS / 限流报错；
-/// 网络不可用、限流或无正式版本时返回中文错误，由设置页就地提示，绝不阻塞启动。
+/// 网络不可用、限流或无正式版本时返回中文错误，由调用方决定就地提示或静默忽略，绝不阻塞启动。
 #[tauri::command]
 pub async fn check_app_update() -> AppResult<AppUpdateInfo> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -201,6 +202,246 @@ pub async fn open_study_web_window(
             .build()
             .map_err(|err| AppError::Validation(format!("创建学习浏览器窗口失败：{err}")))?;
         Ok(())
+    }
+}
+
+/// 打开内置课表登录浏览器窗口（桌面端独立 WebView2 窗口，保留 Cookie 与统一认证弹窗），
+/// 用户登录后可直接由 `extract_timetable_from_web_window` 一键读取课表 DOM，无需按 F12。
+#[tauri::command]
+pub async fn open_timetable_web_window(
+    app: tauri::AppHandle,
+    url: String,
+) -> AppResult<()> {
+    let safe = updater::validate_external_url(&url)?;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, safe);
+        Err(AppError::Validation(
+            "移动端暂不支持从内置浏览器窗口直接读取课表，请改用截图识图或复制文字导入".into(),
+        ))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::{webview::NewWindowResponse, Manager, WebviewUrl, WebviewWindowBuilder};
+        let parsed: tauri::Url = safe
+            .parse()
+            .map_err(|err| AppError::Validation(format!("链接格式无效：{err}")))?;
+        let window_title = "教务课表登录 · NoteForge（登录打开课表后回到主窗口点「读取当前页课表」）";
+        if let Some(window) = app.get_webview_window("timetable-web") {
+            let _ = window.set_title(window_title);
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            window
+                .navigate(parsed)
+                .map_err(|err| AppError::Validation(format!("导航课表网页失败：{err}")))?;
+            return Ok(());
+        }
+        let mut builder = WebviewWindowBuilder::new(&app, "timetable-web", WebviewUrl::External(parsed))
+            .title(window_title)
+            .inner_size(1200.0, 800.0)
+            .min_inner_size(720.0, 520.0)
+            .on_new_window(|new_url, _features| {
+                if matches!(new_url.scheme(), "http" | "https" | "about" | "blob") {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
+                }
+            });
+        if let Ok(base) = app.path().app_data_dir() {
+            let profile_dir = base.join("study_web_profile");
+            if std::fs::create_dir_all(&profile_dir).is_ok() {
+                builder = builder.data_directory(profile_dir);
+            }
+        }
+        builder
+            .build()
+            .map_err(|err| AppError::Validation(format!("创建课表浏览器窗口失败：{err}")))?;
+        Ok(())
+    }
+}
+
+/// 直接从已打开的内置课表浏览器窗口（`timetable-web`）提取当前页（含同源 iframe）中的课表表格或可见文本。
+#[tauri::command]
+pub async fn extract_timetable_from_web_window(app: tauri::AppHandle) -> AppResult<String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Err(AppError::Validation(
+            "移动端暂不支持从内置浏览器直接读取课表，请使用截图识图或复制文字导入".into(),
+        ))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use tauri::Manager;
+
+        let window = app.get_webview_window("timetable-web").ok_or_else(|| {
+            AppError::Validation(
+                "尚未打开教务浏览器窗口：请先点击「打开网页登录」，登录并进入课表页面后再点读取".into(),
+            )
+        })?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|err| AppError::Validation(format!("启动本地回传端口失败：{err}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| AppError::Validation(format!("读取本地端口失败：{err}")))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| AppError::Validation(format!("配置本地端口失败：{err}")))?;
+
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let expected_path = format!("/collect/{token}");
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let mut buf = Vec::with_capacity(8192);
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end: Option<usize> = None;
+                        let mut content_len: usize = 0;
+
+                        while buf.len() < 4 * 1024 * 1024 {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if header_end.is_none() {
+                                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            header_end = Some(pos + 4);
+                                            let header_str = String::from_utf8_lossy(&buf[..pos]);
+                                            for line in header_str.lines() {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(he) = header_end {
+                                        if buf.len() >= he + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+
+                        let Some(he) = header_end else {
+                            continue;
+                        };
+                        let header_str = String::from_utf8_lossy(&buf[..he]);
+                        let first_line = header_str.lines().next().unwrap_or("");
+                        let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n";
+
+                        if first_line.starts_with("OPTIONS ") {
+                            let _ = stream.write_all(format!("HTTP/1.1 204 No Content\r\n{cors}").as_bytes());
+                            let _ = stream.flush();
+                            continue;
+                        }
+
+                        let req_path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        if first_line.starts_with("POST ") && req_path == expected_path {
+                            let body_end = (he + content_len).min(buf.len());
+                            let body = String::from_utf8_lossy(&buf[he..body_end]).to_string();
+                            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{cors}OK").as_bytes());
+                            let _ = stream.flush();
+                            let _ = tx.send(Ok(body));
+                            return;
+                        }
+
+                        let _ = stream.write_all(format!("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{cors}").as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(format!("监听回传失败：{err}")));
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(Err(
+                "读取网页超时（可能是教务系统启用了严格安全策略拦截本地回传，或页面尚未加载完）：请确认课表已显示，或直接截屏 Ctrl+V 识图导入".into(),
+            ));
+        });
+
+        let endpoint = format!("http://127.0.0.1:{port}/collect/{token}");
+        let script = format!(
+            r#"(function(){{
+  function collectDocs(win, depth, out){{
+    if(!win || depth > 4) return;
+    try{{
+      if(win.document) out.push(win.document);
+      var frames = win.frames;
+      for(var i=0;i<frames.length;i++){{ collectDocs(frames[i], depth+1, out); }}
+    }}catch(e){{}}
+  }}
+  function vis(el){{
+    try{{
+      var r = el.getBoundingClientRect();
+      var cs = (el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window).getComputedStyle(el);
+      return r.width > 1 && r.height > 1 && cs.display !== 'none' && cs.visibility !== 'hidden';
+    }}catch(e){{ return true; }}
+  }}
+  function score(t){{
+    if(!vis(t)) return -1;
+    if(t.closest && t.closest('.ui-dialog,.ui-widget,[role="dialog"]')) return -1;
+    var cls = typeof t.className === 'string' ? t.className : '';
+    if(/ui_(border|dialog|title)/.test(cls)) return -1;
+    var txt = (t.innerText || '').replace(/\s+/g, '');
+    if(txt.length < 12) return -1;
+    var s = 0;
+    if(/星期[一二三四五六日天]|周[一二三四五六日天]/.test(txt)) s += 2;
+    if(/第?[一二三四五六七八九十\d]+大?节/.test(txt)) s += 1;
+    if(/周/.test(txt) && /(节|课|教室|老师|教师|地点)/.test(txt)) s += 1;
+    if(/dgListWs|kbtable|kb|kcb|schedule|timetable|course/i.test(t.id || '')) s += 3;
+    return s;
+  }}
+  var docs = [];
+  collectDocs(window, 0, docs);
+  var scored = [];
+  for(var d=0; d<docs.length; d++){{
+    var tables = [].slice.call(docs[d].querySelectorAll('table'));
+    for(var i=0; i<tables.length; i++){{
+      var sc = score(tables[i]);
+      if(sc >= 2) scored.push([tables[i], sc]);
+    }}
+  }}
+  scored.sort(function(a,b){{ return b[1]-a[1]; }});
+  var picked = scored.slice(0, 3).map(function(p){{ return p[0].outerHTML; }});
+  var payload = picked.length ? picked.join('\n') : docs.map(function(doc){{ return (doc.body && doc.body.innerText) || ''; }}).join('\n');
+  fetch({endpoint_json}, {{ method: 'POST', mode: 'cors', headers: {{ 'Content-Type': 'text/plain;charset=utf-8' }}, body: payload }}).catch(function(){{}});
+}})();"#,
+            endpoint_json = serde_json::to_string(&endpoint).unwrap_or_else(|_| "\"\"".to_string()),
+        );
+
+        window
+            .eval(&script)
+            .map_err(|err| AppError::Validation(format!("向教务浏览器窗口注入提取脚本失败：{err}")))?;
+
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(Duration::from_secs(11)).map_err(|_| {
+                "读取网页超时：请确认教务浏览器窗口已完整加载课表页面后重试，或直接截图 Ctrl+V 识图".to_string()
+            })?
+        })
+        .await
+        .map_err(|err| AppError::Validation(format!("等待网页读取任务异常：{err}")))?;
+
+        result.map_err(AppError::Validation)
     }
 }
 

@@ -8,6 +8,7 @@ import type {
   Flashcard,
   Note,
   OfflineDictStats,
+  ReadingTranslationRow,
 } from "../lib/api";
 import {
   PDF_READING_MAX_PAGES,
@@ -26,9 +27,7 @@ import {
   type RssFeedSource,
 } from "../lib/rssReader";
 import {
-  isVocabCard,
   isVocabCourse,
-  parseVocabEntry,
   serializeVocabEntry,
   VOCAB_TAG,
 } from "../lib/vocab";
@@ -37,13 +36,17 @@ import {
   buildWritingCorrectionPrompt,
   extractCorrectionPhrases,
   getHighFreqWords,
+  getVocabCardIndex,
+  LEGACY_WORD_ENCOUNTERS_STORAGE_KEY,
   lookupWord,
   lookupWordWithAiContext,
+  normalizeLookupWord,
+  pickVocabCardForToken,
   recordWordEncounter,
   splitArticleSentences,
   tokenizeArticleParagraphs,
   translateWithAi,
-  wordMatchesVocab,
+  vocabIndexMatches,
   writingLevelLabel,
   type ArticleParagraph,
   type LookupProviders,
@@ -51,6 +54,13 @@ import {
   type WordLookupResult,
   type WritingLevelId,
 } from "../lib/wordLookup";
+import {
+  classifyArticleWord,
+  estimateVocabLevel,
+  levelBandLabel,
+  type ArticleWordVerdict,
+} from "../lib/vocabMastery";
+import { loadWordFrequencyIndex, type WordFrequencyIndex } from "../lib/wordFrequency";
 import { cleanTextForSpeech, speakText, stopSpeaking } from "../lib/tts";
 import { diffSpellingLetters } from "../lib/spellDiff";
 import {
@@ -75,16 +85,20 @@ import {
   CURRENT_ARTICLE_KEY,
   SAMPLE_ARTICLE,
   TRANSLATIONS_KEY,
+  TRANSLATION_VIEW_KEY,
   copyTextToClipboard,
   formatBytesCompact,
   formatRssDate,
   loadArticles,
   loadTranslations,
+  loadTranslationViews,
   titleFromText,
   translationKey,
   type AddArticleTab,
+  type ArticleTranslationView,
   type SavedArticle,
 } from "./reading/articleStorage";
+import { articleToRow, mergeReadingLibrary, translationToRow } from "./reading/readingSync";
 
 interface ArticleReaderPanelProps {
   cards: Flashcard[];
@@ -95,6 +109,7 @@ interface ArticleReaderPanelProps {
   onToast?: (kind: "success" | "error" | "info", message: string) => void;
 }
 
+// v2.4 体验收口：高亮与点词查词共用 wordLookup 侧按 cards 引用弱引用缓存的词卡索引（见 getVocabCardIndex）。
 
 export function ArticleReaderPanel({
   cards,
@@ -151,9 +166,60 @@ export function ArticleReaderPanel({
   const [dictCsvText, setDictCsvText] = useState("");
   const [dictPath, setDictPath] = useState("");
   const dictFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [bilingual, setBilingual] = useState(false);
+  const [translationViews, setTranslationViews] = useState<Record<string, ArticleTranslationView>>(() =>
+    loadTranslationViews(),
+  );
+  // v2.4 封面书架：阅读页点「← 全部文章」或删文后回到 shelf；默认仍直接进入当前文章，
+  // 保证「PDF 本页精读 / 网页剪藏送入精读」等显式跳转落到正文，而不是停在书架列表。
+  const [viewMode, setViewMode] = useState<"shelf" | "reading">("reading");
+  const [brokenCovers, setBrokenCovers] = useState<Set<string>>(() => new Set());
+  const markCoverBroken = useCallback((url: string) => {
+    setBrokenCovers((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }, []);
   const [translations, setTranslations] = useState<Record<string, string>>(() => loadTranslations());
-  const [revealedTranslations, setRevealedTranslations] = useState<Set<string>>(() => new Set());
+  // 精读文章与译文缓存落 SQLite 并接入多端同步：电脑上翻译一次，手机/平板复用缓存译文，不再重复消耗 Token。
+  // synced*Ref 为 null 表示尚未与数据库对齐（或当前端不支持），此时只写 localStorage，不回写数据库。
+  const articlesRef = useRef(articles);
+  articlesRef.current = articles;
+  const translationsRef = useRef(translations);
+  translationsRef.current = translations;
+  const currentIdRef = useRef(currentId);
+  currentIdRef.current = currentId;
+  const syncedArticlesRef = useRef<Map<string, number> | null>(null);
+  const syncedTranslationsRef = useRef<Map<string, string> | null>(null);
+
+  const pullReadingLibrary = useCallback(async () => {
+    let library;
+    try {
+      library = await api.listReadingLibrary();
+    } catch {
+      return;
+    }
+    if (!library || !Array.isArray(library.articles)) return;
+    const merged = mergeReadingLibrary(articlesRef.current, translationsRef.current, library);
+    syncedArticlesRef.current = merged.syncedArticles;
+    syncedTranslationsRef.current = merged.syncedTranslations;
+    setTranslations(merged.translations);
+    setArticles(merged.articles);
+    if (!merged.articles.some((item) => item.id === currentIdRef.current)) {
+      setCurrentId(merged.articles[0]?.id ?? SAMPLE_ARTICLE.id);
+    }
+  }, []);
+
+  // 面板打开时对齐一次数据库；同步拉到新数据（App 广播 nf-data-refreshed）后再对齐一次。
+  useEffect(() => {
+    void pullReadingLibrary();
+    const onRefreshed = () => {
+      void pullReadingLibrary();
+    };
+    window.addEventListener("nf-data-refreshed", onRefreshed);
+    return () => window.removeEventListener("nf-data-refreshed", onRefreshed);
+  }, [pullReadingLibrary]);
   const [translatingParagraph, setTranslatingParagraph] = useState<number | null>(null);
   const [translatingAll, setTranslatingAll] = useState(false);
   const [translationError, setTranslationError] = useState<string | null>(null);
@@ -182,6 +248,7 @@ export function ArticleReaderPanel({
   const [highFreqOpen, setHighFreqOpen] = useState(false);
   const [highFreqList, setHighFreqList] = useState<WordEncounter[]>(() => getHighFreqWords());
   const [highFreqAdding, setHighFreqAdding] = useState(false);
+  const [freqIndex, setFreqIndex] = useState<WordFrequencyIndex | null>(null);
 
   const [dictationInputs, setDictationInputs] = useState<Record<number, string>>({});
   const [dictationChecked, setDictationChecked] = useState<Record<number, boolean>>({});
@@ -215,6 +282,7 @@ export function ArticleReaderPanel({
     markdown: string;
     isMostlyEnglish: boolean;
     sourceUrl: string;
+    coverUrl?: string;
   } | null>(null);
 
   const providers = useMemo<LookupProviders>(
@@ -245,6 +313,26 @@ export function ArticleReaderPanel({
     void refreshDictStats();
   }, [refreshDictStats]);
 
+  // v2.6 生词判定：懒加载常见度词频表（单独 chunk），并丢弃旧版按点击次数累加的遭遇计数。
+  useEffect(() => {
+    let alive = true;
+    void loadWordFrequencyIndex()
+      .then((index) => {
+        if (alive) setFreqIndex(index);
+      })
+      .catch(() => {
+        // 词频表加载失败时退化为只按背词记录判定（未学词先标「未判定」）。
+      });
+    try {
+      localStorage.removeItem(LEGACY_WORD_ENCOUNTERS_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   useEffect(() => {
     saveRssFeeds(rssFeeds);
   }, [rssFeeds]);
@@ -269,38 +357,95 @@ export function ArticleReaderPanel({
     [article.content],
   );
 
-  const vocabWordSet = useMemo(() => {
-    const set = new Set<string>();
-    for (const card of cards) {
-      if (!isVocabCard(card)) continue;
-      const entry = parseVocabEntry(card.frontMd, card.backMd);
-      const word = entry.word || card.frontMd;
-      if (word.trim()) set.add(word.trim().toLowerCase());
+  // 译文显示状态（是否中英双语 / 纯英文下已展开的段落）按文章持久化在 localStorage：
+  // 旧版本只缓存了译文没存显示状态的文章，只要已有缓存译文就默认直接中英双语展示，
+  // 避免“上次翻译过、下次进入又变回纯英文”的假丢失。
+  const currentTranslationView = translationViews[article.id];
+  const hasCachedTranslation = useMemo(
+    () =>
+      paragraphs.some((para, index) => Boolean(translations[translationKey(article.id, index, para.text)])),
+    [article.id, paragraphs, translations],
+  );
+  const bilingual = currentTranslationView ? currentTranslationView.bilingual : hasCachedTranslation;
+  const revealedTranslations = useMemo(
+    () => new Set(currentTranslationView?.revealed ?? []),
+    [currentTranslationView],
+  );
+  const updateTranslationView = useCallback(
+    (updater: (view: ArticleTranslationView) => ArticleTranslationView) => {
+      setTranslationViews((prev) => {
+        const current = prev[article.id] ?? { bilingual: hasCachedTranslation, revealed: [] };
+        return { ...prev, [article.id]: updater(current) };
+      });
+    },
+    [article.id, hasCachedTranslation],
+  );
+  const revealTranslationKey = useCallback(
+    (key: string) => {
+      updateTranslationView((view) =>
+        view.revealed.includes(key) ? view : { ...view, revealed: [...view.revealed, key] },
+      );
+    },
+    [updateTranslationView],
+  );
+
+  // v2.6 生词判定：不再看「是否在单词本」，而是按背词掌握度 + 词频水平推断（见 lib/vocabMastery.ts）。
+  const vocabCardIndex = useMemo(() => getVocabCardIndex(cards), [cards]);
+  const vocabLookup = vocabCardIndex.lookup;
+
+  const vocabLevel = useMemo(
+    () => estimateVocabLevel(cards, (word) => (freqIndex ? freqIndex.bandOf(word) : null)),
+    [cards, freqIndex],
+  );
+  const wordVerdicts = useMemo(() => {
+    const verdicts = new Map<string, ArticleWordVerdict>();
+    for (const para of paragraphs) {
+      for (const token of para.tokens) {
+        if (token.type !== "word" || !token.word || verdicts.has(token.word)) continue;
+        const card = pickVocabCardForToken(vocabCardIndex, token.word);
+        const band = freqIndex ? freqIndex.bandOf(token.word) : null;
+        verdicts.set(token.word, classifyArticleWord(card, band, vocabLevel));
+      }
     }
-    return [...set];
-  }, [cards]);
+    return verdicts;
+  }, [paragraphs, vocabCardIndex, freqIndex, vocabLevel]);
 
   const highlightedWords = useMemo(() => {
     const matched = new Set<string>();
-    for (const para of paragraphs) {
-      for (const token of para.tokens) {
-        if (token.type !== "word" || !token.word) continue;
-        if (vocabWordSet.some((vocabWord) => wordMatchesVocab(vocabWord, token.word!))) {
-          matched.add(token.word);
-        }
-      }
+    for (const [word, verdict] of wordVerdicts) {
+      if (verdict.isNew) matched.add(word);
     }
     return matched;
-  }, [paragraphs, vocabWordSet]);
+  }, [wordVerdicts]);
+
+  // 文中已在单词本内的词：只作为「收录范围」展示，不再计作生词。
+  const inVocabWords = useMemo(() => {
+    const matched = new Set<string>();
+    for (const word of wordVerdicts.keys()) {
+      if (vocabIndexMatches(vocabLookup, word)) matched.add(word);
+    }
+    return matched;
+  }, [wordVerdicts, vocabLookup]);
+
+  // 高频生词只展示当前仍判为生词、且在不同文章出现过 ≥ 2 篇的词（已掌握/已斩杀/未学但属常见档的自动移出；不要求出现在当前文章）。
+  const activeHighFreqList = useMemo(
+    () =>
+      highFreqList.filter((item) => {
+        const card = pickVocabCardForToken(vocabCardIndex, item.word);
+        const band = freqIndex ? freqIndex.bandOf(item.word) : null;
+        return classifyArticleWord(card, band, vocabLevel).isNew;
+      }),
+    [highFreqList, vocabCardIndex, freqIndex, vocabLevel],
+  );
 
   const isWordInVocab = useCallback(
     (word: string): boolean => {
       const key = word.trim().toLowerCase();
       if (!key) return false;
       if (addedWords.has(key)) return true;
-      return vocabWordSet.some((vocabWord) => wordMatchesVocab(vocabWord, key));
+      return vocabIndexMatches(vocabLookup, key);
     },
-    [addedWords, vocabWordSet],
+    [addedWords, vocabLookup],
   );
 
   const sentences = useMemo(() => splitArticleSentences(article.content), [article.content]);
@@ -318,6 +463,29 @@ export function ArticleReaderPanel({
     } catch {
       // 忽略存储配额错误
     }
+    const synced = syncedArticlesRef.current;
+    if (!synced) return;
+    const pending = articles.filter(
+      (item) => item.id !== SAMPLE_ARTICLE.id && synced.get(item.id) !== item.updatedAt,
+    );
+    for (const item of pending) synced.set(item.id, item.updatedAt);
+    if (pending.length > 0) {
+      void api.saveReadingArticles(pending.map(articleToRow)).catch(() => {
+        for (const item of pending) {
+          if (synced.get(item.id) === item.updatedAt) synced.delete(item.id);
+        }
+      });
+    }
+    const liveIds = new Set(articles.map((item) => item.id));
+    const removed = [...synced.keys()].filter(
+      (id) => id !== SAMPLE_ARTICLE.id && !liveIds.has(id),
+    );
+    for (const id of removed) synced.delete(id);
+    for (const id of removed) {
+      void api.deleteReadingArticle(id).catch(() => {
+        // 删除失败不阻塞界面；下次同步对齐时本机文章仍会被识别为“待删除/待上传”的最新状态。
+      });
+    }
   }, [articles]);
 
   useEffect(() => {
@@ -334,11 +502,35 @@ export function ArticleReaderPanel({
     } catch {
       // ignore
     }
+    const synced = syncedTranslationsRef.current;
+    if (!synced) return;
+    const now = Date.now();
+    const pending: ReadingTranslationRow[] = [];
+    for (const [key, text] of Object.entries(translations)) {
+      if (typeof text !== "string" || !text.trim()) continue;
+      if (synced.get(key) === text) continue;
+      synced.set(key, text);
+      pending.push(translationToRow(key, key.split(":")[0] ?? "", text, now));
+    }
+    if (pending.length > 0) {
+      void api.saveReadingTranslations(pending).catch(() => {
+        for (const row of pending) {
+          if (synced.get(row.id) === row.text) synced.delete(row.id);
+        }
+      });
+    }
   }, [translations]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(TRANSLATION_VIEW_KEY, JSON.stringify(translationViews));
+    } catch {
+      // ignore
+    }
+  }, [translationViews]);
+
+  useEffect(() => {
     setSelectedWord(null);
-    setRevealedTranslations(new Set());
     setTranslationError(null);
     setVocabError(null);
     setImportError(null);
@@ -409,7 +601,7 @@ export function ArticleReaderPanel({
       title: string,
       content: string,
       source: string,
-      extra?: { sourceDocId?: string; sourcePage?: number },
+      extra?: { sourceDocId?: string; sourcePage?: number; coverUrl?: string },
     ) => {
       const trimmed = content.trim();
       if (!trimmed) {
@@ -417,6 +609,7 @@ export function ArticleReaderPanel({
         return;
       }
       const now = Date.now();
+      const cover = extra?.coverUrl?.trim();
       const item: SavedArticle = {
         id: `article-${now}-${Math.random().toString(36).slice(2, 7)}`,
         title: title.trim() || titleFromText(trimmed, "未命名文章"),
@@ -424,6 +617,7 @@ export function ArticleReaderPanel({
         source,
         createdAt: now,
         updatedAt: now,
+        ...(cover && /^https?:\/\//i.test(cover) ? { coverUrl: cover } : {}),
         ...(extra?.sourceDocId?.trim()
           ? { sourceDocId: extra.sourceDocId.trim() }
           : {}),
@@ -433,6 +627,7 @@ export function ArticleReaderPanel({
       };
       setArticles((prev) => [item, ...prev]);
       setCurrentId(item.id);
+      setViewMode("reading");
       setAddOpen(false);
       setAddTab("paste");
       setImportTitle("");
@@ -503,8 +698,14 @@ export function ArticleReaderPanel({
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
     setVocabError(null);
-    const encounter = recordWordEncounter(word, article.title);
-    setHighFreqList(getHighFreqWords());
+    const verdict = wordVerdicts.get(normalizeLookupWord(word));
+    // 只有按掌握度判为「生词」的词才计入高频生词；且同一篇文章内重复点击不累加（见 recordWordEncounter）。
+    let highFreqCount = 0;
+    if (verdict?.isNew) {
+      const encounter = recordWordEncounter(word, article.title || article.id);
+      highFreqCount = encounter?.count ?? 0;
+      setHighFreqList(getHighFreqWords());
+    }
     setSelectedWord({
       word,
       display,
@@ -515,7 +716,7 @@ export function ArticleReaderPanel({
       loading: true,
       error: null,
       aiLoading: false,
-      highFreqCount: encounter?.count ?? 0,
+      highFreqCount,
     });
     try {
       const result = await lookupWord(word, sentence, cards, providers);
@@ -680,7 +881,7 @@ export function ArticleReaderPanel({
     if (highFreqAdding) return;
     setHighFreqAdding(true);
     try {
-      const items = highFreqList.map((item) => ({
+      const items = activeHighFreqList.map((item) => ({
         word: item.word,
         example: item.sources[0] ? `高频出处：${item.sources[0]}` : "",
         tag: "高频生词",
@@ -916,11 +1117,15 @@ export function ArticleReaderPanel({
   const handleClipSendReading = () => {
     if (!clipResult) return;
     const readingText = cleanMarkdownForIntensiveReading(clipResult.markdown) || clipResult.markdown;
-    saveNewArticle(clipResult.title, readingText, `网页剪藏：${clipResult.sourceUrl}`);
+    saveNewArticle(
+      clipResult.title,
+      readingText,
+      `网页剪藏：${clipResult.sourceUrl}`,
+      clipResult.coverUrl ? { coverUrl: clipResult.coverUrl } : undefined,
+    );
     setClipResult(null);
     setClipUrl("");
     setStudyMode("reading");
-    setBilingual(false);
   };
 
   // v2.0 Batch 3：PDF 精读（课程书架 / 本地 PDF + 页码范围 + 文字层/扫描 OCR 自动识别）
@@ -1012,7 +1217,6 @@ export function ArticleReaderPanel({
       );
       setPdfNotice(notice);
       setStudyMode("reading");
-      setBilingual(false);
     } catch (err) {
       setPdfError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1094,15 +1298,30 @@ export function ArticleReaderPanel({
       const extracted = extractReadableMarkdownFromHtml(html, item.link);
       const cleaned = cleanMarkdownForIntensiveReading(extracted.markdown) || item.summary.trim();
       if (!cleaned) throw new Error("正文清洗结果为空");
+      const coverUrl = extracted.coverUrl || item.coverUrl;
       saveNewArticle(
         extracted.title || item.title,
         cleaned,
         `每日外刊：${item.feedName} · ${item.link}`,
+        coverUrl ? { coverUrl } : undefined,
       );
       setStudyMode("reading");
-      setBilingual(false);
     } catch (err) {
-      setRssErrors([`打开文章失败：${formatRssFetchError(err, "article")}`]);
+      const reason = formatRssFetchError(err, "article");
+      const fallbackSummary = item.summary.trim();
+      if (fallbackSummary) {
+        saveNewArticle(
+          item.title,
+          fallbackSummary,
+          `每日外刊（RSS 摘要）：${item.feedName} · ${item.link}`,
+          item.coverUrl ? { coverUrl: item.coverUrl } : undefined,
+        );
+        setStudyMode("reading");
+        setRssMessage(`原网页暂不可访问（${reason}），已载入 RSS 摘要供精读`);
+        onToast?.("info", "原网页拒绝访问，已载入 RSS 摘要");
+      } else {
+        setRssErrors([`打开文章失败：${reason}`]);
+      }
     } finally {
       setRssClipBusy(null);
     }
@@ -1225,7 +1444,7 @@ export function ArticleReaderPanel({
       const key = translationKey(article.id, index, para.text);
       const cached = translations[key];
       if (cached && !force) {
-        setRevealedTranslations((prev) => new Set(prev).add(key));
+        revealTranslationKey(key);
         return true;
       }
       setTranslatingParagraph(index);
@@ -1234,7 +1453,7 @@ export function ArticleReaderPanel({
         const translated = await translateWithAi(para.text, providers);
         if (!translated) throw new Error("AI 返回了空译文，请稍后重试");
         setTranslations((prev) => ({ ...prev, [key]: translated }));
-        setRevealedTranslations((prev) => new Set(prev).add(key));
+        revealTranslationKey(key);
         return true;
       } catch (err) {
         setTranslationError(err instanceof Error ? err.message : String(err));
@@ -1243,12 +1462,12 @@ export function ArticleReaderPanel({
         setTranslatingParagraph((current) => (current === index ? null : current));
       }
     },
-    [article.id, paragraphs, providers, translations],
+    [article.id, paragraphs, providers, translations, revealTranslationKey],
   );
 
   const translateAll = async () => {
     if (translatingAll) return;
-    setBilingual(true);
+    updateTranslationView((view) => ({ ...view, bilingual: true }));
     setTranslatingAll(true);
     setTranslationError(null);
     try {
@@ -1263,14 +1482,19 @@ export function ArticleReaderPanel({
     }
   };
 
-  const deleteCurrentArticle = () => {
-    if (article.id === SAMPLE_ARTICLE.id) return;
+  const deleteArticleById = (id: string) => {
+    if (id === SAMPLE_ARTICLE.id) return;
     setArticles((prev) => {
-      const next = prev.filter((item) => item.id !== article.id);
+      const next = prev.filter((item) => item.id !== id);
       const list = next.length > 0 ? next : [SAMPLE_ARTICLE];
-      setCurrentId(list[0].id);
+      if (currentId === id) setCurrentId(list[0].id);
       return list;
     });
+  };
+
+  const deleteCurrentArticle = () => {
+    deleteArticleById(article.id);
+    setViewMode("shelf");
   };
 
   const textDocs = useMemo(
@@ -1298,6 +1522,25 @@ export function ArticleReaderPanel({
     : false;
   const selectedChinese = selectedWord?.result?.chineseMeaning ?? "";
   const selectedDefinitions = selectedWord?.result?.definitions ?? [];
+  const selectedWordVerdict = selectedWord
+    ? wordVerdicts.get(normalizeLookupWord(selectedWord.word))
+    : undefined;
+  const selectedVerdictBadge = selectedWordVerdict ? (
+    <span
+      data-testid="article-popover-mastery"
+      data-verdict={selectedWordVerdict.kind}
+      title={selectedWordVerdict.detail}
+      className={
+        selectedWordVerdict.isNew
+          ? "rounded bg-amber-400/25 px-1.5 py-0.5 text-meta font-semibold text-amber-900"
+          : selectedWordVerdict.kind === "pending"
+            ? "rounded bg-ink-900/[0.06] px-1.5 py-0.5 text-meta font-semibold text-ink-500"
+            : "rounded bg-emerald-600/10 px-1.5 py-0.5 text-meta font-semibold text-emerald-800"
+      }
+    >
+      {selectedWordVerdict.shortLabel}
+    </span>
+  ) : null;
 
   // v2.1 Batch 2：lg+ 横屏右栏常驻「词典与生词侧栏」，替代遮挡正文的悬浮查词层。
   const sideInspector = isLgViewport ? (
@@ -1327,6 +1570,7 @@ export function ArticleReaderPanel({
                   label={`朗读单词 ${selectedWord.result?.word || selectedWord.word}`}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
                 />
+                {selectedVerdictBadge}
                 {selectedWord.highFreqCount >= 2 && (
                   <span
                     data-testid="article-popover-highfreq"
@@ -1463,7 +1707,7 @@ export function ArticleReaderPanel({
           </div>
           <div>
             <p className="text-meta font-semibold text-ink-500">
-              本文已收录生词（{[...highlightedWords].length}）
+              本文生词（{highlightedWords.size}）
             </p>
             {highlightedWords.size > 0 ? (
               <div className="mt-1.5 flex flex-wrap gap-1.5" data-testid="article-side-vocab-list">
@@ -1477,16 +1721,43 @@ export function ArticleReaderPanel({
                 ))}
               </div>
             ) : (
-              <p className="mt-1 text-meta text-ink-400">本文暂无已收录生词，点词后可一键加入单词本。</p>
+              <p className="mt-1 text-meta text-ink-400">
+                {freqIndex ? "按背词掌握度判断，本文暂无生词。" : "正在加载词频表并分析背词掌握度…"}
+              </p>
+            )}
+            <p
+              data-testid="article-side-level-hint"
+              className="mt-1.5 text-meta leading-relaxed text-ink-400"
+            >
+              {vocabLevel.reviewedCount > 0
+                ? `按 ${vocabLevel.reviewedCount} 条背词记录估计：已掌握到${levelBandLabel(vocabLevel.cutoff)}；未学词低于该档按熟词，高于该档按生词。`
+                : "暂无背词记录：默认前 4000 词按熟词，超出按生词。"}
+            </p>
+            {inVocabWords.size > 0 && (
+              <details className="mt-2">
+                <summary className="cursor-pointer text-meta font-semibold text-ink-500">
+                  单词本已收录（{inVocabWords.size}）
+                </summary>
+                <div className="mt-1.5 flex flex-wrap gap-1.5" data-testid="article-side-in-vocab-list">
+                  {[...inVocabWords].slice(0, 12).map((word) => (
+                    <span
+                      key={word}
+                      className="rounded-md border border-ink-900/10 bg-ink-900/[0.04] px-1.5 py-0.5 font-mono text-meta text-ink-500"
+                    >
+                      {word}
+                    </span>
+                  ))}
+                </div>
+              </details>
             )}
           </div>
           <div>
             <p className="text-meta font-semibold text-ink-500">
-              高频生词速览（{highFreqList.length}）
+              高频生词速览（{activeHighFreqList.length}）
             </p>
-            {highFreqList.length > 0 ? (
+            {activeHighFreqList.length > 0 ? (
               <ul className="mt-1.5 space-y-1" data-testid="article-side-highfreq-list">
-                {highFreqList.slice(0, 8).map((item) => (
+                {activeHighFreqList.slice(0, 8).map((item) => (
                   <li key={item.word} className="flex items-center justify-between gap-2 text-meta text-ink-600">
                     <span className="truncate font-mono">{item.word}</span>
                     <span className="shrink-0 text-ink-400">×{item.count}</span>
@@ -1494,7 +1765,7 @@ export function ArticleReaderPanel({
                 ))}
               </ul>
             ) : (
-              <p className="mt-1 text-meta text-ink-400">查词 ≥ 2 次的词会自动汇总到这里。</p>
+              <p className="mt-1 text-meta text-ink-400">生词在不同文章出现 ≥ 2 篇才会汇总；同一篇内重复点不累加。</p>
             )}
           </div>
           <button
@@ -1625,7 +1896,7 @@ export function ArticleReaderPanel({
             }}
             className="btn-secondary !min-h-[32px] !px-2.5 !py-1 text-meta"
           >
-            高频生词{highFreqList.length > 0 ? ` (${highFreqList.length})` : ""}
+            高频生词{activeHighFreqList.length > 0 ? ` (${activeHighFreqList.length})` : ""}
           </button>
         </div>
       </div>
@@ -1637,25 +1908,25 @@ export function ArticleReaderPanel({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-semibold text-ink-700">
-              高频生词 · 跨文章查词 ≥ 2 次自动汇总（{highFreqList.length}）
+              高频生词 · 在不同文章遇到 ≥ 2 篇自动汇总（{activeHighFreqList.length}）
             </p>
             <button
               type="button"
               data-testid="article-highfreq-add-all"
-              disabled={highFreqAdding || highFreqList.length === 0}
+              disabled={highFreqAdding || activeHighFreqList.length === 0}
               onClick={() => void handleBatchAddHighFreq()}
               className="btn-primary !min-h-[32px] !px-3 !py-1 text-meta disabled:opacity-50"
             >
               {highFreqAdding ? "加入中…" : "一键批量加入单词本"}
             </button>
           </div>
-          {highFreqList.length === 0 ? (
+          {activeHighFreqList.length === 0 ? (
             <p className="mt-2 text-meta text-ink-400">
-              还没有高频生词。在「精读查词」里点击单词查词，遇到 ≥ 2 次的词会自动出现在这里。
+              还没有高频生词。只统计按背词掌握度判为生词的词；同一篇文章内重复点同一个词只算 1 篇，换一篇文章再遇到才累加。
             </p>
           ) : (
             <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
-              {highFreqList.slice(0, 24).map((item) => (
+              {activeHighFreqList.slice(0, 24).map((item) => (
                 <div
                   key={item.word}
                   data-testid={`article-highfreq-item-${item.word}`}
@@ -1664,7 +1935,7 @@ export function ArticleReaderPanel({
                   <div className="min-w-0">
                     <span className="font-mono text-xs font-semibold text-ink-800">{item.word}</span>
                     <span className="ml-1.5 rounded bg-amber-400/25 px-1.5 py-0.5 text-meta font-semibold text-amber-900">
-                      高频生词 ×{item.count}
+                      高频生词 ×{item.count} 篇
                     </span>
                     {item.sources.length > 0 && (
                       <p className="truncate text-meta text-ink-400">最近出处：{item.sources.join(" / ")}</p>
@@ -1725,12 +1996,26 @@ export function ArticleReaderPanel({
         </div>
       )}
 
+      {studyMode !== "writing" && (
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-900/[0.07] px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
+          {studyMode === "reading" && viewMode === "reading" && (
+            <button
+              type="button"
+              data-testid="article-back-shelf"
+              onClick={() => setViewMode("shelf")}
+              className="btn-ghost !min-h-[32px] shrink-0 !px-2.5 !py-1 text-xs font-semibold text-ink-600 hover:text-ink-900"
+            >
+              ← 全部文章
+            </button>
+          )}
           <select
             data-testid="article-select"
             value={article.id}
-            onChange={(event) => setCurrentId(event.target.value)}
+            onChange={(event) => {
+              setCurrentId(event.target.value);
+              if (studyMode === "reading") setViewMode("reading");
+            }}
             aria-label="选择文章"
             className="max-w-[260px] rounded-lg border border-ink-900/[0.14] bg-paper-50 px-2.5 py-1.5 text-xs font-semibold text-ink-800 outline-none focus:border-ocean-500 focus:ring-2 focus:ring-ocean-500/15"
           >
@@ -1741,10 +2026,12 @@ export function ArticleReaderPanel({
             ))}
           </select>
           <span className="hidden truncate text-meta text-ink-400 sm:inline">
-            {article.source} · {paragraphs.length} 段
+            {studyMode === "reading" && viewMode === "shelf"
+              ? `共 ${articles.length} 篇文章 · 点击卡片开始精读`
+              : `${article.source} · ${paragraphs.length} 段`}
           </span>
         </div>
-        {studyMode === "reading" && (
+        {studyMode === "reading" && viewMode === "reading" && (
         <div className="flex flex-wrap items-center gap-1.5">
           <div
             role="tablist"
@@ -1756,7 +2043,7 @@ export function ArticleReaderPanel({
               role="tab"
               aria-selected={!bilingual}
               data-testid="article-mode-english"
-              onClick={() => setBilingual(false)}
+              onClick={() => updateTranslationView((view) => ({ ...view, bilingual: false }))}
               className={
                 !bilingual
                   ? "rounded-lg bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-800 shadow-sm"
@@ -1770,7 +2057,7 @@ export function ArticleReaderPanel({
               role="tab"
               aria-selected={bilingual}
               data-testid="article-mode-bilingual"
-              onClick={() => setBilingual(true)}
+              onClick={() => updateTranslationView((view) => ({ ...view, bilingual: true }))}
               className={
                 bilingual
                   ? "rounded-lg bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-800 shadow-sm"
@@ -1802,6 +2089,7 @@ export function ArticleReaderPanel({
         </div>
         )}
       </div>
+      )}
 
       {studyMode === "reading" && translationError && (
         <div
@@ -1821,7 +2109,122 @@ export function ArticleReaderPanel({
         </div>
       )}
 
-      {studyMode === "reading" && (
+      {studyMode === "reading" && viewMode === "shelf" && (
+        <div
+          data-testid="article-shelf-grid"
+          className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6"
+        >
+          <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+            {articles.map((item) => {
+              const paras = item.content
+                .split(/\n{2,}/)
+                .map((p) => p.trim())
+                .filter(Boolean);
+              const wordCount = (item.content.match(/[A-Za-z]+/g) ?? []).length;
+              const preview = paras[0] && paras[0] !== item.title ? paras[0] : (paras[1] ?? paras[0] ?? "");
+              const sourceLabel = item.source.split("·")[0]?.trim() || "文章";
+              const hasCover = Boolean(item.coverUrl && !brokenCovers.has(item.coverUrl));
+              const isActive = item.id === article.id;
+              return (
+                <div
+                  key={item.id}
+                  data-testid={`article-card-${item.id}`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setCurrentId(item.id);
+                    setViewMode("reading");
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      setCurrentId(item.id);
+                      setViewMode("reading");
+                    }
+                  }}
+                  className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border bg-paper-50 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
+                    isActive
+                      ? "border-ocean-500/45 ring-1 ring-ocean-500/15"
+                      : "border-ink-900/10 hover:border-ocean-500/35"
+                  }`}
+                >
+                  <div className="relative aspect-[16/9] w-full overflow-hidden bg-gradient-to-br from-paper-100 via-ocean-500/[0.06] to-amber-500/[0.09]">
+                    {hasCover ? (
+                      <img
+                        src={item.coverUrl}
+                        alt=""
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        onError={() => markCoverBroken(item.coverUrl!)}
+                        className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-400">
+                        <BookOpenIcon className="h-7 w-7 opacity-45" />
+                        <span className="px-3 text-center text-meta font-semibold text-ink-500">
+                          {sourceLabel}
+                        </span>
+                      </div>
+                    )}
+                    <span className="absolute left-2.5 top-2.5 max-w-[72%] truncate rounded-lg bg-paper-50/90 px-2 py-0.5 text-meta font-semibold text-ink-700 shadow-sm backdrop-blur-sm">
+                      {sourceLabel}
+                    </span>
+                    {item.id !== SAMPLE_ARTICLE.id && (
+                      <button
+                        type="button"
+                        aria-label={`删除文章 ${item.title}`}
+                        title="删除这篇文章"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          deleteArticleById(item.id);
+                        }}
+                        className="absolute right-2 top-2 inline-flex h-7 w-7 items-center justify-center rounded-lg bg-paper-50/90 text-ink-400 opacity-90 shadow-sm backdrop-blur-sm transition hover:bg-vermilion-50 hover:text-vermilion-600"
+                      >
+                        <TrashIcon className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-1 flex-col p-3.5">
+                    <h3 className="line-clamp-2 font-display text-[15px] font-bold leading-snug text-ink-900 group-hover:text-ocean-800">
+                      {item.title}
+                    </h3>
+                    {preview && (
+                      <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-ink-500">
+                        {preview}
+                      </p>
+                    )}
+                    <div className="mt-auto flex items-center justify-between gap-2 pt-3 text-meta text-ink-400">
+                      <span>
+                        {paras.length} 段 · 约 {wordCount} 词
+                      </span>
+                      <span className="font-semibold text-ocean-700 opacity-85 group-hover:opacity-100">
+                        开始精读 →
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            <button
+              type="button"
+              data-testid="article-shelf-add-card"
+              onClick={() => {
+                setAddTab("rss");
+                setAddOpen(true);
+              }}
+              className="flex min-h-[210px] flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-ink-900/20 bg-paper-50/50 p-5 text-center transition hover:border-ocean-500/45 hover:bg-ocean-500/[0.04]"
+            >
+              <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-ocean-500/10 text-ocean-700">
+                <PlusIcon className="h-5 w-5" />
+              </span>
+              <span className="text-sm font-semibold text-ink-700">添加外刊 / 文章</span>
+              <span className="text-meta text-ink-400">每日外刊 RSS · PDF · 网页剪藏 · 粘贴</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {studyMode === "reading" && viewMode === "reading" && (
       <div
         data-testid="article-reading-layout"
         className={
@@ -1831,6 +2234,17 @@ export function ArticleReaderPanel({
         }
       >
         <div className="min-w-0">
+        {article.coverUrl && !brokenCovers.has(article.coverUrl) && (
+          <div className="mb-5 overflow-hidden rounded-2xl border border-ink-900/10 bg-paper-100 shadow-sm">
+            <img
+              src={article.coverUrl}
+              alt={article.title}
+              referrerPolicy="no-referrer"
+              onError={() => markCoverBroken(article.coverUrl!)}
+              className="max-h-60 w-full object-cover"
+            />
+          </div>
+        )}
         <article className="space-y-5 font-serif text-[17px] leading-[1.95] text-ink-800 sm:text-[18px]">
           {paragraphs.map((para, index) => {
             const key = translationKey(article.id, index, para.text);
@@ -1963,7 +2377,8 @@ export function ArticleReaderPanel({
               </button>
             </div>
             <span className="text-meta text-ink-400">
-              共 {sentences.length} 句 · 默认遮盖原文，核对用逐字 diff 标错
+              <span className="font-semibold text-ink-600">正在听写《{article.title}》</span> · 共{" "}
+              {sentences.length} 句 · 默认遮盖原文，核对用逐字 diff 标错
             </span>
           </div>
           {sentences.length === 0 ? (
@@ -2174,7 +2589,10 @@ export function ArticleReaderPanel({
         >
           <div className="min-w-0 rounded-2xl border border-ink-900/[0.08] bg-paper-50/70 p-3.5 lg:col-start-1 lg:row-start-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-ink-700">英文写作 / 翻译批改</p>
+              <p className="text-xs font-semibold text-ink-700">
+                英文写作 / 翻译批改
+                <span className="ml-2 font-normal text-ink-400">通用工具 · 与当前文章无关</span>
+              </p>
               <label className="flex items-center gap-1.5 text-meta text-ink-500">
                 目标档位
                 <select
@@ -3006,6 +3424,7 @@ export function ArticleReaderPanel({
                   label={`朗读单词 ${selectedWord.result?.word || selectedWord.word}`}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-ink-900/10 bg-paper-50 text-ocean-700 transition hover:bg-ocean-500/10"
                 />
+                {selectedVerdictBadge}
                 {selectedWord.highFreqCount >= 2 && (
                   <span
                     data-testid="article-popover-highfreq"

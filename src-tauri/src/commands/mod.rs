@@ -6,5 +6,6 @@ pub mod documents;
 pub mod flashcards;
 pub mod harness;
 pub mod notes;
+pub mod reading;
 pub mod sync;
 pub mod system;

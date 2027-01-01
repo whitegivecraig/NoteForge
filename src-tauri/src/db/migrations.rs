@@ -70,6 +70,26 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0011_sync_ai_providers",
         sql: include_str!("../../migrations/0011_sync_ai_providers.sql"),
     },
+    Migration {
+        version: 12,
+        name: "0012_sync_reading_library",
+        sql: include_str!("../../migrations/0012_sync_reading_library.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "0013_harness_soft_delete",
+        sql: include_str!("../../migrations/0013_harness_soft_delete.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "0014_sync_v2_hardening",
+        sql: include_str!("../../migrations/0014_sync_v2_hardening.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "0015_sync_conflict_dismissed",
+        sql: include_str!("../../migrations/0015_sync_conflict_dismissed.sql"),
+    },
 ];
 
 /// Applies all migrations that are not yet recorded in `schema_migrations`.

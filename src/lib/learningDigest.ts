@@ -1,7 +1,7 @@
 import type { Course, Deadline, Flashcard, Note } from "./api";
 import { daysUntilDue, localDateKey } from "./deadlines.ts";
 import { mistakeMastery, splitMistakeTags } from "./mistake.ts";
-import { isVocabCard, isVocabCourse } from "./vocab.ts";
+import { computeVocabToday, isVocabCard, isVocabCourse } from "./vocab.ts";
 import type { FocusSessionRecord } from "./focusTimer.ts";
 import type { TimetableConfig } from "./timetable.ts";
 
@@ -314,16 +314,17 @@ export function buildLearningDigest(input: BuildLearningDigestInput): LearningDi
   let dueCards = 0;
   let highLapse = 0;
   let vocabTotal = 0;
-  let vocabDue = 0;
   for (const card of cards) {
     const due = isDueCard(card, nowMs);
     if (due) dueCards += 1;
     if ((card.lapses ?? 0) >= 2 || (card.difficulty ?? 0) >= 7) highLapse += 1;
     if (isVocabCard(card)) {
       vocabTotal += 1;
-      if (due) vocabDue += 1;
     }
   }
+  // 单词本不再把所有新词都算成「到期」：到期 = 待复习旧词 + 今日按每日目标解锁的新词。
+  const vocabToday = computeVocabToday(cards, { now: new Date(nowMs) });
+  const vocabDue = vocabToday.due + vocabToday.todayNew;
   const flashcards: DigestFlashcardSummary = {
     total: cards.length,
     due: dueCards,
