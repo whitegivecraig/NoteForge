@@ -16,6 +16,23 @@
 >
 > 上一轮：2026-12-21 09:10（第四轮，报告见 `docs/ux-review-2026-12-21-r4/`，快照 `DocumentReader e76aeeee` / `App e091a485` / `index.css 4aff7660`）。结果：12 条通过、5 条部分通过、1 条未完成；新登记 NF-019 ~ NF-027。
 
+## v2.4.0 体验收口与 r2 复验（2027-01-01）
+
+- 来源：`docs/experience-v2.4-maintree-r2-20270101/report.md`（主树 r2 走查：3 P2 + 3 P3 + 2 观察 + 平板 T1–T3）。台账自 v0.4.9（NF-079）起未再逐条登记 v2.x 项，本轮起按版本段记录。
+- 已修复（自动化验证：`tsc` 0 错 / pure 180/180 / smoke 207/207 / cargo 73 单测 + 68 集成（1 ignored）/ `check:licenses` 通过）：
+  - §4-1 **P2** 单词本「词单速览」点到非今日队列词死胡同 → `WordbookPanel` 全量词卡兜底 + 顶部「词单速览 · 不在今日队列」提示 + 可点的「再来一轮」；`qa/smoke/v12_v20.mjs` 新增回归。
+  - §4-2 **P2** 删除文档书签被同步复活 → 书签按页合并 + 删除墓碑 `deletedAt`（`userStateMerge.ts`、`readerLocal.ts`、`userStateSync.ts`）；`qa/pure/v24_user_state_merge.mjs` 覆盖墓碑优先级与双设备拉取。
+  - §4-3 **P2** 高频生词（`word-encounters`）合并不收敛 → 合并输出规范化（`sources` 去重排序、key 排序、超量裁剪）与 `focus-sessions` 确定性 tie-break。
+  - §4-5 **P3** CHANGELOG v2.4.0 写 5 个内置 RSS 源而实现为 4 个 → v2.4.0 条目改写为 ScienceDaily / Aeon / GitHub Blog / arXiv CS.AI 4 个并注明 `phys-org` 已退役。
+  - §4-6 **P3** Harness 任务删除确认 2.6 秒自动取消 → 移除定时器，确认态保持到再次确认 / 改点其他任务 / 任务移除。
+  - §4-7 观察 dev 模式 `/favicon.ico` 404 → 新增 `public/favicon.svg` + `index.html` 声明 icon。
+  - §4-8 观察 同步中心「共 N 条日志」把最大 seq 当行数 → `sync_status` 新增 `changes_total`（`SELECT COUNT(*) FROM sync_changes`），同步中心改显示实际行数。
+  - T1 **P3** 平板安装包 `versionName=2.5.0` 与应用内 2.4.0 不一致 → 本地 `tauri.properties` 重置为 2.4.0 / 2004000（gitignored）；正式 APK 由 `v2.4.0` tag 的 CI 构建，三处版本号一致。
+- 保留 / 设计取舍（未改）：
+  - §4-4 **P3** 标量型同步数据（`study_goals` 每日目标、非合并型 `sync_kv`）按时间戳静默 LWW 覆盖、不进冲突中心；列表型（`focus-sessions` / `word-encounters` / 书签）有合并逻辑 —— 属当前同步设计取舍，已写入 CHANGELOG v2.4.0「已知边界」。
+  - T2 词书筛选计数桌面 / 平板差异、T3 平板同步状态读数歧义：观察项，未定位到缺陷。
+- 边界（如实记录）：P2 / P3 修复以纯函数单测与 headless smoke 覆盖，**未在真机双设备复测**；Android 备份桥与 v16/v17 原生桥接（`MainActivity.kt` / `InkPenBox.kt` / `NativeInkActivity.kt`）仅经 `cargo check` / `cargo test` 与 smoke mock 验证，真机恢复 / 导出与跨端同步实测待在实机上补做。
+
 ## v0.4.8 云同步省流量真机验收（2026-12-27）
 
 - 范围：用户提问「怎么直接让 NOTE 上传云？」→ 说明内置 WebDAV 同步 → 用户贴出坚果云免费版权益（上传 1 GB/月、下载 3 GB/月、空间受限于上传流量）→ 确认选择「文字走坚果云 + PDF 不上云」（非台账缺陷条目，属新增能力）。

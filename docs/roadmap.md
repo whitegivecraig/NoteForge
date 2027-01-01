@@ -423,6 +423,9 @@
 - [x] **阅读器收口 #1（WebView / PC 卡顿根治 + DPR 高清 + Android 直回原生手写）**：`PdfPageItem.tsx` 改为视口窗口双向回收（离开视口自动释放 canvas / TextLayer / HandwritingCanvas，保留精确占位高度）+ 新建 `pdfRenderQueue.ts` 限制并发渲染并按 `min(dpr, 2)` 提升高分屏清晰度 + `React.memo`；`DocumentReader.tsx` 左侧手写笔栏改为悬浮覆盖不挤压 `containerWidth`、`ResizeObserver` 160ms 防抖，彻底根治切「划词↔手写」与缩放 Windows 窗口卡死 ~1 分钟；Android 划词页顶栏「手写」改为直回原生压感手写页（调用 `NoteForgeNative.openInkWithPdf` 并关闭 WebView 划词层）。
 - [x] **阅读器收口 #2（Android 平板原生 PDF 局部视口高清切片渲染）**：`AndroidManifest.xml` 开启 `largeHeap="true"`；`InkCanvasView.kt` 在整页防白屏底图之上新增视口局部高清切片层（`PdfRenderer.Page.render` 传 `Matrix` 按 1:1 屏幕物理像素矢量重绘当前可见区域）+ `Paint(FILTER_BITMAP_FLAG)` 抗锯齿，解决高分平板看教材及双指放大 2×–5× 发糊问题；`restoreViewportState()` 兼容一次性 `pending_force_page_*` 契约精准落页。
 - [x] **阅读器收口 #3（Android 原生手写 ↔ 划词无闪屏交接与页码闭环）**：`NativeInkActivity.kt` 与 `MainActivity.kt` 取消切换 Activity 抽屉动画并写入一次性强制落页契约；`DocumentPanel.tsx` / `useAndroidNativeBridge.ts` 预加载 `DocumentReader` 懒加载 chunk、严格确保 `tool: "select"` 走划词模式并用轻过渡遮罩消除「退出闪回书架再重进」的视觉割裂。
+- [x] **每日目标与用户状态跨端同步（schema v16–v17）**：`0016_sync_study_goals.sql` 新增 `study_goals`；`0017_sync_user_state.sql` 新增通用 `sync_kv`（课表 / 专注记录 / 高频生词 / RSS 源 / 学习 Web 书签 / 笔盒 / 书签 / 阅读进度 / 上次阅读教材）并把 AI 对话与笔记版本历史纳入变更捕获；前端 `studyGoalSync.ts` / `userStateSync.ts`（合并纯函数 `userStateMerge.ts`）接入 sync-v2，Android 原生手写页笔盒 / 书签 / 页码经 `MainActivity.kt` 桥双向对齐。
+- [x] **Android 完整备份 SAF 导入 / 导出**：`androidBackup.ts` + `MainActivity.kt` 经系统文件选择器实现「从文件夹恢复… / 从压缩包恢复… / 导出完整备份到…」，原生流式拷贝 / 打包 `.zip`，导入后沿用 `verify_backup` / `restore_backup` 校验与恢复流程；`qa/smoke/v24_android_backup.mjs` 回归。
+- [x] **体验复验（r2）缺陷修复**：单词本速览死胡同（全量词卡兜底 + 可点「再来一轮」）、书签删除墓碑合并、高频生词汇合收敛、Harness 删除确认不超时、同步中心日志行数 `changes_total`、dev favicon 404；自动化 tsc 0 / pure 180/180 / smoke 207/207 / cargo 73 单测 + 68 集成（1 ignored）。
 
 ## v2.5.0 产品减法与上手重构（次版本 · P0 + P1 + Harness 自动化并入 + 外语泛化 · 最高优先级）
 
