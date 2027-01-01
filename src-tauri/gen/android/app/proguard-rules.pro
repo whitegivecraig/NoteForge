@@ -95,3 +95,13 @@
 # Jackson（Tauri 依赖）在 Android 上引用了桌面 JDK 才有的 java.beans 注解
 -dontwarn java.beans.ConstructorProperties
 -dontwarn java.beans.Transient
+
+# ---------------------------------------------------------------------------
+# 6. PdfBox-Android（v2.5 原生划词：API < 35 的 PDF 文字层回退）
+# ---------------------------------------------------------------------------
+-keep class com.tom_roush.pdfbox.** { *; }
+-keep class com.tom_roush.fontbox.** { *; }
+-keep class com.tom_roush.harmony.** { *; }
+-dontwarn com.tom_roush.**
+-dontwarn org.bouncycastle.**
+-dontwarn javax.activation.**

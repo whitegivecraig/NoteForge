@@ -9,8 +9,10 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import android.view.GestureDetector
@@ -386,12 +388,63 @@ class InkCanvasView(
     textAlign = Paint.Align.CENTER
   }
 
+  // ---- Native text selection (划词) state ----
+  // 文字层按页懒加载（平台 API 35+ / PdfBox 回退），选中状态用「页内字符扁平下标」表示：
+  // anchor = 起点字符，focus = 当前拖到的字符，选区 = [min, max] 闭区间。
+  var onSelectModeChanged: ((Boolean) -> Unit)? = null
+  var onTextSelectionChanged: ((Boolean) -> Unit)? = null
+  var onTextLayerState: ((page: Int, hasText: Boolean) -> Unit)? = null
+  var selectMode: Boolean = false
+    set(value) {
+      if (field == value) return
+      field = value
+      if (value) {
+        cropMode = false
+        clearTextSelection()
+        ensurePageTextLoaded(currentVisiblePageIndex())
+        showHint("划词模式：点按选词，拖动选句")
+      } else {
+        clearTextSelection()
+      }
+      onSelectModeChanged?.invoke(value)
+      invalidate()
+    }
+  private val textCache = LruCache<Int, PdfPageText>(8)
+  private val textLoadedPages = mutableSetOf<Int>()
+  private val textLoadingPages = mutableSetOf<Int>()
+  private var selPageIndex = -1
+  private var selAnchor = -1
+  private var selFocus = -1
+  /** 0 = 无手势，1 = 拖选区间，2 = 拖起点手柄，3 = 拖终点手柄。 */
+  private var selTouchMode = 0
+  private var selDownIndex = -1
+  private var selDownX = 0f
+  private var selDownY = 0f
+  private var selMoved = false
+  private val selectTouchSlopPx: Float get() = dpToPx(8f)
+  private val selHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(110, 59, 130, 246)
+    style = Paint.Style.FILL
+  }
+  private val selHandleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.WHITE
+    style = Paint.Style.FILL
+  }
+  private val selHandleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.parseColor("#2563EB")
+    style = Paint.Style.STROKE
+    strokeWidth = 2f * density
+  }
+  private val selRectTmp = RectF()
+
   private val gestureDetector = GestureDetector(
     context,
     object : GestureDetector.SimpleOnGestureListener() {
       override fun onDown(e: MotionEvent): Boolean = true
 
       override fun onLongPress(e: MotionEvent) {
+        // 划词模式下长按用于选词，不进入框选截图。
+        if (selectMode) return
         // BOTH finger AND stylus long-press enter region screenshot/crop mode
         // (matches desktop EXE long-press clip; pinch-zoom and re-entry are excluded).
         val toolType = e.getToolType(0)
@@ -418,6 +471,8 @@ class InkCanvasView(
 
       override fun onDoubleTap(e: MotionEvent): Boolean {
         if (cropMode) return false
+        // 划词模式下双击由选区手势自行处理（选词），不触发缩放 / 工具切换。
+        if (selectMode) return false
         val toolType = e.getToolType(0)
         // Finger double-tap is always FIT_SCREEN (PDF edge-to-edge / margin toggle,
         // non-PDF 1.0f <-> doubleTapZoomFactor). The user-configured doubleTapAction
@@ -1255,6 +1310,10 @@ class InkCanvasView(
     renderTokens.clear()
     clearAllHiResTiles()
     discardHiResRequests()
+    clearTextSelection()
+    textCache.evictAll()
+    textLoadedPages.clear()
+    textLoadingPages.clear()
     pdfExecutor.shutdownNow()
     synchronized(pdfLock) {
       bitmapCache.evictAll()
@@ -1272,6 +1331,7 @@ class InkCanvasView(
   }
 
   fun setTool(tool: Tool) {
+    if (selectMode) selectMode = false
     activeTool = tool
     showHint(
       when (tool) {
@@ -1283,10 +1343,12 @@ class InkCanvasView(
   }
 
   fun setColor(color: Int) {
+    if (selectMode) selectMode = false
     activeColor = color
   }
 
   fun setStrokeWidth(width: Float) {
+    if (selectMode) selectMode = false
     activeWidth = width
   }
 
@@ -1329,7 +1391,9 @@ class InkCanvasView(
     if (pdfRenderer != null && pdfPageCount > 0) {
       scroller.forceFinished(true)
       val target = newPage.coerceIn(1, pdfPageCount)
+      clearTextSelection()
       pageNumber = target
+      if (selectMode) ensurePageTextLoaded(target - 1)
       val topY = pageTops.getOrNull(target - 1)
       if (topY == null) {
         // 版面表缺失时退回按页适配，绝不让越界下标崩在切页手势上。
@@ -1519,6 +1583,10 @@ class InkCanvasView(
     if (oneBased != lastReportedPage) {
       lastReportedPage = oneBased
       pageNumber = oneBased
+      if (selectMode) {
+        if (selPageIndex >= 0 && selPageIndex != oneBased - 1) clearTextSelection()
+        ensurePageTextLoaded(oneBased - 1)
+      }
       onPdfMetaChanged(oneBased, pdfPageCount)
     }
   }
@@ -1614,8 +1682,11 @@ class InkCanvasView(
       drawStroke(canvas, stroke)
     }
     liveStroke?.let { drawStroke(canvas, it) }
+    if (selectMode) drawTextSelection(canvas)
 
     canvas.restore()
+
+    if (selectMode) drawSelectionHandles(canvas)
 
     // Stylus hover nib cursor preview
     if (hoverCursorEnabled && hoverVisible) {
@@ -1885,6 +1956,15 @@ class InkCanvasView(
       return true
     }
 
+    // 原生划词：单指手势全部由选区逻辑消费（点按选词 / 拖动选句 / 拖手柄）；双指仍走下面的缩放平移。
+    if (selectMode) {
+      if (event.pointerCount <= 1 && !scaleDetector.isInProgress) {
+        if (handleSelectTouch(event)) return true
+      } else {
+        selTouchMode = 0
+      }
+    }
+
     scaleDetector.onTouchEvent(event)
     gestureDetector.onTouchEvent(event)
 
@@ -1918,7 +1998,7 @@ class InkCanvasView(
     // KEY FIX: When fingerMode == PAN (default!), single finger ALWAYS pans immediately —
     // you NEVER have to tap with the stylus first!
     val isFingerPan =
-      forceButtonPan || (toolType == MotionEvent.TOOL_TYPE_FINGER && (fingerMode == FingerMode.PAN || stylusDetected))
+      forceButtonPan || (toolType == MotionEvent.TOOL_TYPE_FINGER && (selectMode || fingerMode == FingerMode.PAN || stylusDetected))
 
     when (actionMasked) {
       MotionEvent.ACTION_DOWN -> {
@@ -2060,6 +2140,352 @@ class InkCanvasView(
       }
     }
     return true
+  }
+
+  // =====================================================================
+  // Native text selection (划词) — 文字层懒加载、命中测试、选区与手柄绘制
+  // =====================================================================
+
+  private fun currentVisiblePageIndex(): Int {
+    if (pdfRenderer == null || pdfPageCount <= 0) return 0
+    return (pageNumber - 1).coerceIn(0, pdfPageCount - 1)
+  }
+
+  private fun pageTextFor(pageIndex: Int): PdfPageText? {
+    if (pageIndex < 0) return null
+    return textCache.get(pageIndex)
+  }
+
+  /** 懒加载某一页的文字层：磁盘缓存 → 平台 API（35+）→ PdfBox 回退；完成后回调宿主。 */
+  private fun ensurePageTextLoaded(pageIndex: Int) {
+    val path = pdfPath
+    if (pdfRenderer == null || path.isNullOrBlank() || pageIndex < 0 || pageIndex >= pdfPageCount) return
+    if (textCache.get(pageIndex) != null || textLoadedPages.contains(pageIndex) || textLoadingPages.contains(pageIndex)) return
+    textLoadingPages.add(pageIndex)
+    val safeDoc = docId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+    try {
+      pdfExecutor.execute {
+        var result: PdfPageText? = null
+        try {
+          val cached = PdfTextExtractor.readCache(context, safeDoc, pageIndex)
+          if (cached != null) {
+            result = cached
+          } else {
+            if (Build.VERSION.SDK_INT >= 35) {
+              synchronized(pdfLock) {
+                val renderer = pdfRenderer
+                if (renderer != null) {
+                  try {
+                    renderer.openPage(pageIndex).use { page ->
+                      result = PdfTextExtractor.extractWithPlatformPage(page)
+                    }
+                  } catch (_: Exception) {
+                    result = null
+                  }
+                }
+              }
+            }
+            // 平台接口可能返回「有文字但 bounds 为空」（部分 ROM/PDF 如此），此时也回退 PdfBox 取几何坐标。
+            if (result == null || result.isEmpty) {
+              val boxResult = PdfTextExtractor.extractWithPdfBox(context, path, pageIndex)
+              if (boxResult != null && !boxResult.isEmpty) result = boxResult
+            }
+            // 只缓存非空结果：空页（扫描件）每次进入划词模式时重试，避免永久锁死为「无文字」。
+            if (result != null && !result.isEmpty) PdfTextExtractor.writeCache(context, safeDoc, pageIndex, result)
+          }
+        } catch (_: Exception) {
+          result = null
+        }
+        val loaded = result
+        post {
+          textLoadingPages.remove(pageIndex)
+          textLoadedPages.add(pageIndex)
+          if (loaded != null) textCache.put(pageIndex, loaded)
+          val hasText = loaded != null && !loaded.isEmpty
+          onTextLayerState?.invoke(pageIndex + 1, hasText)
+          if (selectMode && pageIndex == currentVisiblePageIndex()) {
+            if (!hasText) showHint("本页没有可选文字（扫描件请用框选截图）")
+            invalidate()
+          }
+        }
+      }
+    } catch (_: Exception) {
+      textLoadingPages.remove(pageIndex)
+    }
+  }
+
+  /** 屏幕坐标 → 命中的 (页下标, 字符下标)；命中不到文字返回 null。 */
+  private fun hitTestChar(sx: Float, sy: Float): Pair<Int, Int>? {
+    if (pdfRenderer == null || pdfPageCount <= 0) return null
+    val wy = screenToWorldY(sy)
+    var bestPage = -1
+    var bestDist = Float.MAX_VALUE
+    for (i in 0 until pdfPageCount) {
+      val top = pageTops.getOrNull(i) ?: break
+      val h = pageHeights.getOrNull(i) ?: break
+      val dist = when {
+        wy < top -> top - wy
+        wy > top + h -> wy - (top + h)
+        else -> 0f
+      }
+      if (dist < bestDist) {
+        bestDist = dist
+        bestPage = i
+      }
+    }
+    if (bestPage < 0) return null
+    val h = pageHeights.getOrNull(bestPage) ?: return null
+    if (bestDist > h * 0.5f) return null
+    val idx = hitTestCharOnPage(bestPage, sx, sy) ?: return null
+    return bestPage to idx
+  }
+
+  /**
+   * 页内最近字符（整页二维匹配）：垂直偏差加权 > 水平偏差。
+   * 不依赖「行分组」的正确性——同一视觉行里混排不同字号/基线的文本（如行内代码）时，
+   * 分组可能把一行拆成多段，只在单行内找 x 会把选区错误地收缩到行首。
+   */
+  private fun hitTestCharOnPage(pageIndex: Int, sx: Float, sy: Float): Int? {
+    val page = pageTextFor(pageIndex) ?: return null
+    if (page.isEmpty) return null
+    val top = pageTops.getOrNull(pageIndex) ?: return null
+    val h = pageHeights.getOrNull(pageIndex) ?: return null
+    if (h <= 0f) return null
+    val wx = screenToWorldX(sx).coerceIn(0f, pageWidthWorld)
+    val wy = (screenToWorldY(sy) - top).coerceIn(0f, h)
+    var bestIdx = -1
+    var bestScore = Float.MAX_VALUE
+    for (i in page.chars.indices) {
+      val c = page.chars[i]
+      val l = c.left * pageWidthWorld
+      val r = c.right * pageWidthWorld
+      val t = c.top * h
+      val b = c.bottom * h
+      val dx = when {
+        wx < l -> l - wx
+        wx > r -> wx - r
+        else -> 0f
+      }
+      val dy = when {
+        wy < t -> t - wy
+        wy > b -> wy - b
+        else -> 0f
+      }
+      // 垂直权重取 3：偏到相邻行时代价明显高于同行内横向偏移，但不会因字号差异漏掉同一视觉行。
+      val score = dy * 3f + dx
+      if (score < bestScore) {
+        bestScore = score
+        bestIdx = i
+      }
+    }
+    return if (bestIdx >= 0) bestIdx else null
+  }
+
+  private fun isWordChar(ch: String): Boolean {
+    if (ch.isEmpty()) return false
+    val c = ch[0]
+    return c.isLetterOrDigit() || c == '-' || c == '\''
+  }
+
+  private fun isCjkChar(ch: String): Boolean {
+    if (ch.isEmpty()) return false
+    return ch[0].code >= 0x2E80
+  }
+
+  /** 点按选词：英文/数字向两侧扩展到完整单词，中文单字成词。 */
+  private fun wordRangeAt(page: PdfPageText, index: Int): IntRange {
+    val chars = page.chars
+    if (index !in chars.indices) return index..index
+    val ch = chars[index]
+    if (isCjkChar(ch.ch) || !isWordChar(ch.ch)) return index..index
+    var s = index
+    while (s - 1 >= 0 && chars[s - 1].line == ch.line && isWordChar(chars[s - 1].ch) && !isCjkChar(chars[s - 1].ch)) s--
+    var e = index
+    while (e + 1 < chars.size && chars[e + 1].line == ch.line && isWordChar(chars[e + 1].ch) && !isCjkChar(chars[e + 1].ch)) e++
+    return s..e
+  }
+
+  private fun selectionRange(): IntRange? {
+    if (selPageIndex < 0 || selAnchor < 0 || selFocus < 0) return null
+    val page = pageTextFor(selPageIndex) ?: return null
+    if (page.isEmpty) return null
+    val a = selAnchor.coerceIn(0, page.chars.size - 1)
+    val f = selFocus.coerceIn(0, page.chars.size - 1)
+    return minOf(a, f)..maxOf(a, f)
+  }
+
+  fun hasTextSelection(): Boolean = selectionRange() != null
+
+  fun selectedText(): String {
+    val page = pageTextFor(selPageIndex) ?: return ""
+    val r = selectionRange() ?: return ""
+    return page.selectionText(r.first, r.last)
+  }
+
+  /** 选区按行合并后的归一化矩形（与桌面/WebView 高亮 geometry rects 同格式）。 */
+  fun selectedRectsNormalized(): List<RectF> {
+    val page = pageTextFor(selPageIndex) ?: return emptyList()
+    val r = selectionRange() ?: return emptyList()
+    return page.selectionRects(r.first, r.last)
+  }
+
+  fun selectedPageOneBased(): Int = selPageIndex + 1
+
+  fun clearTextSelection() {
+    val had = selPageIndex >= 0 && selAnchor >= 0 && selFocus >= 0
+    selPageIndex = -1
+    selAnchor = -1
+    selFocus = -1
+    selTouchMode = 0
+    selDownIndex = -1
+    selMoved = false
+    if (had) onTextSelectionChanged?.invoke(false)
+    invalidate()
+  }
+
+  private fun notifySelectionChanged() {
+    onTextSelectionChanged?.invoke(hasTextSelection())
+  }
+
+  /** 保存高亮后本地先行叠加显示（与桌面高亮同格式的归一化 rects），不等数据库回读。 */
+  fun addLocalHighlight(pageOneBased: Int, rectsNormalized: List<RectF>, color: Int) {
+    if (rectsNormalized.isEmpty()) return
+    val list = ArrayList<DesktopAnnotation>(desktopAnnotations.size + 1)
+    list.addAll(desktopAnnotations)
+    list.add(
+      DesktopAnnotation(
+        "local_${System.currentTimeMillis()}",
+        pageOneBased,
+        "highlight",
+        color,
+        2f,
+        emptyList(),
+        rectsNormalized.map { RectF(it) },
+      ),
+    )
+    desktopAnnotations = list
+    invalidate()
+  }
+
+  private fun handleSelectTouch(event: MotionEvent): Boolean {
+    when (event.actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        selDownX = event.x
+        selDownY = event.y
+        selMoved = false
+        val handles = selectionHandleScreenPoints()
+        if (handles != null) {
+          val r = dpToPx(26f)
+          val dStart = hypot(event.x - handles[0].x, event.y - handles[0].y)
+          val dEnd = hypot(event.x - handles[1].x, event.y - handles[1].y)
+          if (dStart <= r && dStart <= dEnd) {
+            selTouchMode = 2
+            return true
+          }
+          if (dEnd <= r) {
+            selTouchMode = 3
+            return true
+          }
+        }
+        val hit = hitTestChar(event.x, event.y)
+        if (hit == null) {
+          if (hasTextSelection()) clearTextSelection()
+          if (textCache.get(currentVisiblePageIndex()) == null) showHint("文字层加载中，请稍候…")
+          return true
+        }
+        selPageIndex = hit.first
+        selAnchor = hit.second
+        selFocus = hit.second
+        selDownIndex = hit.second
+        selTouchMode = 1
+        notifySelectionChanged()
+        invalidate()
+        return true
+      }
+      MotionEvent.ACTION_MOVE -> {
+        if (selTouchMode == 0) return true
+        if (selTouchMode == 1) {
+          if (!selMoved && hypot(event.x - selDownX, event.y - selDownY) > selectTouchSlopPx) selMoved = true
+          if (!selMoved) return true
+        }
+        val idx = hitTestCharOnPage(selPageIndex, event.x, event.y) ?: return true
+        when (selTouchMode) {
+          1 -> selFocus = idx
+          2 -> selAnchor = idx
+          3 -> selFocus = idx
+        }
+        invalidate()
+        return true
+      }
+      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+        if (selTouchMode == 0) return true
+        val mode = selTouchMode
+        selTouchMode = 0
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+          invalidate()
+          return true
+        }
+        if (mode == 1 && !selMoved) {
+          val page = pageTextFor(selPageIndex)
+          if (page != null && selDownIndex in page.chars.indices) {
+            val range = wordRangeAt(page, selDownIndex)
+            selAnchor = range.first
+            selFocus = range.last
+            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+          }
+        }
+        notifySelectionChanged()
+        invalidate()
+        return true
+      }
+    }
+    return true
+  }
+
+  /** 选区高亮（世界坐标，随页面缩放/平移）。 */
+  private fun drawTextSelection(canvas: Canvas) {
+    if (pdfRenderer == null) return
+    val page = pageTextFor(selPageIndex) ?: return
+    val range = selectionRange() ?: return
+    val top = pageTops.getOrNull(selPageIndex) ?: return
+    val h = pageHeights.getOrNull(selPageIndex) ?: return
+    val rects = page.selectionRects(range.first, range.last)
+    for (r in rects) {
+      selRectTmp.set(r.left * pageWidthWorld, top + r.top * h, r.right * pageWidthWorld, top + r.bottom * h)
+      canvas.drawRoundRect(selRectTmp, 4f, 4f, selHighlightPaint)
+    }
+  }
+
+  /** 首尾手柄的屏幕坐标（起点=首行左下，终点=末行右下）。 */
+  private fun selectionHandleScreenPoints(): Array<PointF>? {
+    if (pdfRenderer == null) return null
+    val page = pageTextFor(selPageIndex) ?: return null
+    val range = selectionRange() ?: return null
+    val top = pageTops.getOrNull(selPageIndex) ?: return null
+    val h = pageHeights.getOrNull(selPageIndex) ?: return null
+    val rects = page.selectionRects(range.first, range.last)
+    if (rects.isEmpty()) return null
+    val first = rects.first()
+    val last = rects.last()
+    val startWx = first.left * pageWidthWorld
+    val startWy = top + first.bottom * h
+    val endWx = last.right * pageWidthWorld
+    val endWy = top + last.bottom * h
+    return arrayOf(
+      PointF(startWx * scale + offsetX, startWy * scale + offsetY),
+      PointF(endWx * scale + offsetX, endWy * scale + offsetY),
+    )
+  }
+
+  private fun drawSelectionHandles(canvas: Canvas) {
+    val handles = selectionHandleScreenPoints() ?: return
+    val r = dpToPx(9f)
+    val stem = dpToPx(5f)
+    for (p in handles) {
+      canvas.drawLine(p.x, p.y - stem, p.x, p.y, selHandleStrokePaint)
+      canvas.drawCircle(p.x, p.y, r, selHandleFillPaint)
+      canvas.drawCircle(p.x, p.y, r, selHandleStrokePaint)
+    }
   }
 
   private fun appendSample(stroke: InkStroke, wx: Float, wy: Float, wp: Float) {

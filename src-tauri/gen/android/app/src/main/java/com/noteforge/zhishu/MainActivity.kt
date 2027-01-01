@@ -2473,6 +2473,16 @@ class MainActivity : TauriActivity() {
           null,
         )
       }
+      // v2.5 原生划词：高亮 / 摘录 / 收错题 / 问 AI 的动作载荷 → 前端单写入口（Rust 命令写库）。
+      val readerActionRaw = prefs.getString(NativeInkActivity.KEY_PENDING_READER_ACTION, null)
+      if (!readerActionRaw.isNullOrBlank()) {
+        prefs.edit().remove(NativeInkActivity.KEY_PENDING_READER_ACTION).apply()
+        val quotedAction = JSONObject.quote(readerActionRaw)
+        bridgeWebView?.evaluateJavascript(
+          "(function(r){ if (window.__noteforgeNativeReaderAction) { window.__noteforgeNativeReaderAction(r); } else { window.__pendingNativeReaderAction = r; } })($quotedAction);",
+          null,
+        )
+      }
       // 单写入口：将在原生手写页里用橡皮擦掉的桌面批注 ID 队列交回前端，统一走 Rust delete_annotation 写库。
       val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
       val deletedAnnosRaw = inkPrefs.getString("pending_deleted_annotations_json", null)

@@ -54,6 +54,8 @@ class NativeInkActivity : AppCompatActivity() {
     const val PREFS_INK = "noteforge_ink_prefs"
     /** v1.2.0 划词：原生手写页把「打开划词阅读器」的请求写在这里，MainActivity.onResume 读取并转交 WebView。 */
     const val KEY_PENDING_SELECT_READER = "pending_select_reader_json"
+    /** v2.5 原生划词：高亮 / 摘录 / 收错题 / 问 AI 的动作载荷，MainActivity 回传前端走单写入口。 */
+    const val KEY_PENDING_READER_ACTION = "pending_reader_action_json"
     /**
      * v2.4.x：APK 划词 WebView 的左侧笔栏（与原生手写页同一套 UI）点击笔 / 线宽 / 颜色后，
      * MainActivity.openInkWithPdfAtPagePreset 写入的一次性预置；onCreate / onNewIntent / onResume 消费后立即删除。
@@ -110,8 +112,9 @@ class NativeInkActivity : AppCompatActivity() {
     val icon: ImageView,
     val label: TextView,
   )
-  /** 左侧「划词」防连点：第一次点击触发后立即置位，避免连点写两次载荷 / finish 两次。 */
-  private var selectReaderRequested = false
+  /** v2.5 原生划词：左侧「划词」按钮（模式高亮）与底部悬浮操作条。 */
+  private var selectRailBtn: TextView? = null
+  private var selectBarView: LinearLayout? = null
 
   // Stylus barrel-button capture state (single-shot key capture from settings dialog)
   private var capturingStylusKey = false
@@ -253,6 +256,30 @@ class NativeInkActivity : AppCompatActivity() {
       cropBtn.text = if (active) "取消框选" else "框选截图"
       if (active) {
         Toast.makeText(this, "拖动框选区域，松手可交给 Harness 或截图记笔记", Toast.LENGTH_SHORT).show()
+      }
+    }
+
+    // ---- v2.5 原生划词：文字层状态与选区回调 ----
+    inkView.onSelectModeChanged = { active ->
+      refreshSelectRailButton()
+      val bar = selectBarView
+      if (bar != null) {
+        bar.visibility = if (active && inkView.hasTextSelection()) View.VISIBLE else View.GONE
+      }
+      if (active) {
+        Toast.makeText(
+          this,
+          "划词模式：点按选词、拖动选句；点左侧「划词」或任一画笔退出",
+          Toast.LENGTH_SHORT,
+        ).show()
+      }
+    }
+    inkView.onTextSelectionChanged = { hasSelection ->
+      selectBarView?.visibility = if (hasSelection) View.VISIBLE else View.GONE
+    }
+    inkView.onTextLayerState = { page, hasText ->
+      if (inkView.selectMode && !hasText) {
+        Toast.makeText(this, "第 $page 页没有可选文字（扫描件请用「框选截图」）", Toast.LENGTH_LONG).show()
       }
     }
 
@@ -448,6 +475,19 @@ class NativeInkActivity : AppCompatActivity() {
         leftMargin = dp(8)
         bottomMargin = dp(12)
       },
+    )
+
+    // ---- v2.5 原生划词：选中文字后的悬浮操作条（高亮 / 摘录 / 收错题 / 问 AI / 复制 / 取消）----
+    val selectBar = buildSelectActionBar()
+    selectBar.visibility = View.GONE
+    selectBarView = selectBar
+    canvasHolder.addView(
+      selectBar,
+      FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+      ).apply { bottomMargin = dp(16) },
     )
 
     fun jumpToPage(target: Int) {
@@ -776,8 +816,6 @@ class NativeInkActivity : AppCompatActivity() {
 
   override fun onResume() {
     super.onResume()
-    // 从 WebView 划词页切回保活的原生手写页时复位防连点标记，允许再次切回划词。
-    selectReaderRequested = false
     // 保活实例被 REORDER_TO_FRONT 拉回时 onNewIntent / onResume 均可能先到，消费一次即删，重复调用无副作用。
     consumePendingInkPreset()
   }
@@ -785,7 +823,6 @@ class NativeInkActivity : AppCompatActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    selectReaderRequested = false
     val newDocId = intent.getStringExtra(EXTRA_DOC_ID) ?: ""
     val newPdfPath = intent.getStringExtra(EXTRA_PDF_PATH)?.takeIf { it.isNotBlank() }
     val requestedPage = max(1, intent.getIntExtra(EXTRA_PAGE, currentPage))
@@ -934,7 +971,7 @@ class NativeInkActivity : AppCompatActivity() {
         ViewGroup.LayoutParams.WRAP_CONTENT,
       )
 
-      // 划词：切到 WebView 阅读器的划词模式（同一文档、同一页），可选字高亮 / 摘录 / 入生词本 / 问 AI。
+      // v2.5 原生划词：在页内切换划词模式（不再跳 WebView 阅读器），可选字高亮 / 摘录 / 收错题 / 问 AI / 复制。
       // 空白手写本（无 PDF）没有文字层，不显示该按钮。
       if (!pdfPath.isNullOrBlank()) {
         val selectBtn = TextView(context).apply {
@@ -948,8 +985,9 @@ class NativeInkActivity : AppCompatActivity() {
           layoutParams = LinearLayout.LayoutParams(dp(38), dp(36)).apply {
             bottomMargin = dp(6)
           }
-          setOnClickListener { openSelectReader() }
+          setOnClickListener { toggleSelectMode() }
         }
+        selectRailBtn = selectBtn
         addView(selectBtn)
         addView(hairline())
       }
@@ -1676,42 +1714,173 @@ class NativeInkActivity : AppCompatActivity() {
     }
 
   /**
-   * v1.2.0 划词：原生手写页没有文字层，先落盘手写笔迹，再把「打开划词阅读器」的请求
-   * 写进 SharedPreferences 并关闭本页；回到 MainActivity 后由 onResume 通过
-   * window.__noteforgeNativeOpenSelect 交给前端，以划词模式打开同一文档、同一页。
+   * v2.5 原生划词：左侧「划词」按钮在页内切换划词模式（不再跳 WebView 阅读器）。
+   * 划词模式下点按选词、拖动选句、拖手柄调整，底部弹出操作条（高亮 / 摘录 / 收错题 / 问 AI / 复制）。
    */
-  private fun openSelectReader() {
-    // 防连点：已经在退出途中时忽略后续点击（避免重复写载荷 / 重复 finish）。
-    if (selectReaderRequested) return
+  private fun toggleSelectMode() {
     if (pdfPath.isNullOrBlank()) {
       Toast.makeText(this, "当前手写本没有 PDF 文字层，无法划词", Toast.LENGTH_SHORT).show()
       return
     }
-    selectReaderRequested = true
-    if (::inkView.isInitialized) {
-      inkView.persistNow()
-    }
-    val payload = JSONObject().apply {
-      put("docId", docId)
-      put("title", docTitle)
-      put("page", currentPage)
-    }
-    // apply() 非阻塞主线程，且同进程内立即可被 MainActivity.onResume 读到。
-    getSharedPreferences(PREFS_INK, MODE_PRIVATE)
-      .edit()
-      .putString(KEY_PENDING_SELECT_READER, payload.toString())
-      .apply()
-    // 保活当前 NativeInkActivity（不调用 finish() / 不 closePdf()），直接把 MainActivity 提至前台：
-    // 下次从 WebView 划词页点「原生手写」时直接复用热实例与位图缓存，实现双向 0 重建、0 闪屏秒切。
-    val mainIntent = Intent(this, MainActivity::class.java).apply {
-      addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-    }
-    startActivity(mainIntent)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+    if (!::inkView.isInitialized) return
+    val next = !inkView.selectMode
+    if (next && inkView.cropMode) inkView.cropMode = false
+    inkView.selectMode = next
+  }
+
+  private fun refreshSelectRailButton() {
+    val btn = selectRailBtn ?: return
+    val active = ::inkView.isInitialized && inkView.selectMode
+    if (active) {
+      btn.setTextColor(Color.WHITE)
+      btn.background = pillBg(Color.parseColor("#142238"), Color.TRANSPARENT)
     } else {
-      @Suppress("DEPRECATION")
-      overridePendingTransition(0, 0)
+      btn.setTextColor(Color.parseColor("#2F4F78"))
+      btn.background = pillBg(Color.parseColor("#1A3D5D82"), Color.parseColor("#333D5D82"))
+    }
+  }
+
+  private fun buildSelectActionBar(): LinearLayout {
+    val row = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      background = GradientDrawable().apply {
+        cornerRadius = dp(24).toFloat()
+        setColor(Color.parseColor("#F7FFFFFF"))
+        setStroke(1, Color.parseColor("#1F142238"))
+      }
+      setPadding(dp(6), dp(4), dp(6), dp(4))
+      elevation = dp(8).toFloat()
+    }
+    fun addBtn(label: String, primary: Boolean = false, onClick: () -> Unit) {
+      val tv = TextView(this).apply {
+        text = label
+        textSize = 12.5f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(dp(11), dp(8), dp(11), dp(8))
+        if (primary) {
+          setTextColor(Color.WHITE)
+          background = pillBg(Color.parseColor("#142238"), Color.TRANSPARENT)
+        } else {
+          setTextColor(Color.parseColor("#142238"))
+        }
+        setOnClickListener { onClick() }
+      }
+      row.addView(tv)
+    }
+    addBtn("高亮", primary = true) { onSelectAction("highlight") }
+    addBtn("摘录") { onSelectAction("excerpt") }
+    addBtn("收错题") { onSelectAction("mistake") }
+    addBtn("问 AI") { onSelectAction("askAi") }
+    addBtn("复制") { onSelectAction("copy") }
+    addBtn("取消") { inkView.clearTextSelection() }
+    return row
+  }
+
+  private fun onSelectAction(action: String) {
+    if (!::inkView.isInitialized) return
+    val text = inkView.selectedText().trim()
+    if (text.isBlank()) {
+      Toast.makeText(this, "请先选中文字", Toast.LENGTH_SHORT).show()
+      return
+    }
+    val page = inkView.selectedPageOneBased()
+    when (action) {
+      "copy" -> {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("NoteForge", text))
+        Toast.makeText(this, "已复制 ${text.length} 字", Toast.LENGTH_SHORT).show()
+      }
+      "highlight" -> {
+        val rects = inkView.selectedRectsNormalized()
+        val payload = baseReaderAction("highlight", page, text).apply {
+          put("color", "#f59e0b")
+          val arr = JSONArray()
+          for (r in rects) {
+            arr.put(
+              JSONObject().apply {
+                put("x", round4(r.left))
+                put("y", round4(r.top))
+                put("w", round4(r.right - r.left))
+                put("h", round4(r.bottom - r.top))
+              },
+            )
+          }
+          put("rects", arr)
+        }
+        // 先本地叠加显示，不等数据库回读；写库仍走前端 → Rust 单写入口。
+        inkView.addLocalHighlight(page, rects, Color.parseColor("#f59e0b"))
+        inkView.clearTextSelection()
+        deliverReaderAction(payload, "已添加高亮批注")
+      }
+      "excerpt" -> {
+        val payload = baseReaderAction("excerpt", page, text)
+        inkView.clearTextSelection()
+        deliverReaderAction(payload, "已保存为文字摘录")
+      }
+      "mistake" -> {
+        val reasons = arrayOf("概念不清", "计算失误", "审题偏差", "记忆遗忘", "方法不会", "暂不选")
+        AlertDialog.Builder(this)
+          .setTitle("收入错题本 · 选择错因")
+          .setItems(reasons) { _, which ->
+            val reason = if (which == reasons.size - 1) "" else reasons[which]
+            val payload = baseReaderAction("mistake", page, text).apply { put("reason", reason) }
+            inkView.clearTextSelection()
+            deliverReaderAction(
+              payload,
+              if (reason.isBlank()) "已收入错题本" else "已收入错题本（错因：$reason）",
+            )
+          }
+          .setNegativeButton("取消", null)
+          .show()
+      }
+      "askAi" -> {
+        val payload = baseReaderAction("askAi", page, text)
+        inkView.clearTextSelection()
+        deliverReaderAction(payload, "已发送到 AI 助教") { returnToHostForAi() }
+      }
+    }
+  }
+
+  private fun baseReaderAction(action: String, page: Int, text: String): JSONObject =
+    JSONObject().apply {
+      put("action", action)
+      put("docId", docId)
+      put("docTitle", docTitle)
+      put("page", page)
+      put("text", text)
+    }
+
+  private fun round4(v: Float): Double = Math.round(v * 10000f) / 10000.0
+
+  /**
+   * 把划词动作写入桥接载荷并立即交给后台 WebView 的前端处理器（__noteforgeNativeReaderAction）；
+   * 未送达时保留载荷，回到主界面由 MainActivity.onResume 兜底派发。
+   */
+  private fun deliverReaderAction(payload: JSONObject, okToast: String, then: (() -> Unit)? = null) {
+    if (docId.isBlank() || docId == "default") {
+      Toast.makeText(this, "当前文档未关联书库，无法保存", Toast.LENGTH_SHORT).show()
+      return
+    }
+    val prefs = getSharedPreferences(PREFS_HARNESS_BRIDGE, MODE_PRIVATE)
+    prefs.edit().putString(KEY_PENDING_READER_ACTION, payload.toString()).apply()
+    deliverBridgeInBackground(KEY_PENDING_READER_ACTION, "__noteforgeNativeReaderAction") { delivered ->
+      if (delivered) {
+        Toast.makeText(this, okToast, Toast.LENGTH_SHORT).show()
+      } else {
+        Toast.makeText(this, "$okToast（回到主界面后自动写入）", Toast.LENGTH_LONG).show()
+      }
+      then?.invoke()
+    }
+  }
+
+  /** 问 AI 需要用户直接看到 AI 面板：把 singleTask 的主界面切回前台（划词页随任务栈收起）。 */
+  private fun returnToHostForAi() {
+    try {
+      startActivity(Intent(this, MainActivity::class.java))
+    } catch (_: Exception) {
+      Toast.makeText(this, "已发送到 AI 助教，请返回主界面查看", Toast.LENGTH_LONG).show()
     }
   }
 

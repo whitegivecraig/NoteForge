@@ -50,6 +50,8 @@ export interface UseAndroidNativeBridgeOptions {
   handleHarnessChanged: () => void;
   handleOpenHomeCourse: (courseId: string) => void;
   openHarness: (tab?: "queue") => void;
+  /** v2.5 原生划词「问 AI」：把选区提问种子交给 AI 助教并切到 AI 页签。 */
+  askAiWithPrompt?: (prompt: string) => void;
   showToast: (
     kind: "success" | "error" | "info",
     message: string,
@@ -92,6 +94,7 @@ export function useAndroidNativeBridge({
   handleHarnessChanged,
   handleOpenHomeCourse,
   openHarness,
+  askAiWithPrompt,
   showToast,
 }: UseAndroidNativeBridgeOptions) {
   useEffect(() => {
@@ -261,6 +264,125 @@ export function useAndroidNativeBridge({
     selectedCourseId,
     handleReaderDataChanged,
     showToast,
+  ]);
+
+  // v2.5 原生划词（PDF 文字层在 Kotlin 侧选取）：高亮 / 摘录 / 收错题 / 问 AI → 单写入口（Rust 命令写库）。
+  useEffect(() => {
+    if (!tauriRuntime || booting || bootError) return;
+    const win = window as unknown as {
+      __noteforgeNativeReaderAction?: (raw: string) => void;
+      __pendingNativeReaderAction?: string;
+    };
+    const handleNativeReaderAction = (raw: string) => {
+      void (async () => {
+        try {
+          const payload = JSON.parse(raw) as {
+            action?: string;
+            docId?: string | null;
+            docTitle?: string | null;
+            page?: number | null;
+            text?: string | null;
+            reason?: string | null;
+            color?: string | null;
+            rects?: Array<{ x: number; y: number; w: number; h: number }>;
+          };
+          const action = (payload.action ?? "").trim();
+          const text = (payload.text ?? "").trim();
+          const docId = (payload.docId ?? "").trim();
+          const page =
+            typeof payload.page === "number" && payload.page > 0 ? Math.floor(payload.page) : 1;
+          if (!text) throw new Error("缺少选中文字");
+          let doc: DocumentItem | undefined = docId
+            ? documents.find((item) => item.id === docId)
+            : undefined;
+          if (docId && !doc) {
+            try {
+              const list = await api.listDocuments(null);
+              doc = list.find((item) => item.id === docId);
+            } catch {
+              // 文档列表取不到时仍允许高亮/摘录写入（只要 docId 存在）。
+            }
+          }
+          if (action === "highlight") {
+            if (!docId) throw new Error("当前文档未关联书库");
+            const rects = Array.isArray(payload.rects) ? payload.rects : [];
+            await api.createAnnotation({
+              documentId: docId,
+              pageNumber: page,
+              annoType: "highlight",
+              color: (payload.color ?? "").trim() || "#f59e0b",
+              geometryJson: JSON.stringify({ rects, text }),
+              comment: text.slice(0, 120),
+            });
+            handleReaderDataChanged();
+            showToast("success", "已添加高亮批注");
+            return;
+          }
+          if (action === "excerpt") {
+            if (!docId) throw new Error("当前文档未关联书库");
+            await api.createExcerpt({
+              documentId: docId,
+              pageNumber: page,
+              excerptType: "text",
+              contentText: text,
+            });
+            handleReaderDataChanged();
+            showToast("success", "已保存摘录");
+            return;
+          }
+          if (action === "mistake") {
+            const courseId = doc?.courseId ?? selectedCourseId;
+            if (!courseId) throw new Error("还没有课程，请先创建一门课程");
+            const reason = normalizeMistakeReason(payload.reason);
+            const draft = buildMistakeNoteDraft({
+              stemMd: text,
+              docLink: docId ? `doc:${docId}#${page}` : undefined,
+              reason,
+            });
+            await api.createNote({
+              courseId,
+              title: draft.title,
+              contentMd: draft.contentMd,
+              noteType: draft.noteType,
+              tags: draft.tags,
+              ...(docId && doc ? { documentId: docId } : {}),
+            });
+            handleReaderDataChanged();
+            showToast("success", `已收入错题本${reason ? `（错因：${reason}）` : ""}`);
+            return;
+          }
+          if (action === "askAi") {
+            const title = (payload.docTitle ?? "").trim() || doc?.title || "文档";
+            askAiWithPrompt?.(
+              `我在阅读《${title}》第 ${page} 页时选中了下面这段内容，请结合上下文帮我讲解：\n「${text}」`,
+            );
+            return;
+          }
+        } catch (error) {
+          showToast("error", `划词保存失败：${errorMessage(error)}`);
+        }
+      })();
+    };
+    win.__noteforgeNativeReaderAction = handleNativeReaderAction;
+    if (win.__pendingNativeReaderAction) {
+      const pending = win.__pendingNativeReaderAction;
+      delete win.__pendingNativeReaderAction;
+      handleNativeReaderAction(pending);
+    }
+    return () => {
+      if (win.__noteforgeNativeReaderAction === handleNativeReaderAction) {
+        delete win.__noteforgeNativeReaderAction;
+      }
+    };
+  }, [
+    tauriRuntime,
+    booting,
+    bootError,
+    documents,
+    selectedCourseId,
+    handleReaderDataChanged,
+    showToast,
+    askAiWithPrompt,
   ]);
 
   // Android 原生手写页左侧「划词」回传

@@ -202,6 +202,12 @@ export default function App() {
   /** v2.0 Batch 1：知识地图「发起费曼抽查」带入 AiPanel 提问框的结构化草稿。 */
   // v2.0 Batch 2：知识地图 / 笔记触发的「发起费曼抽查」种子 → AiPanel 自动切到「费曼考官」页签。
   const [feynmanSeed, setFeynmanSeed] = useState<FeynmanSeed | null>(null);
+  /** v2.5 原生划词「问 AI」：Android 原生选区提问种子 → AiPanel 提问框。 */
+  const [aiPromptSeed, setAiPromptSeed] = useState<{ text: string; nonce: number } | null>(null);
+  const askAiWithPrompt = useCallback((prompt: string) => {
+    setAiPromptSeed((prev) => ({ text: prompt, nonce: (prev?.nonce ?? 0) + 1 }));
+    setActiveTab("ai");
+  }, []);
   const [sidebarOverlay, setSidebarOverlay] = useState<boolean>(() => sidebarShouldOverlay());
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !sidebarShouldOverlay());
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -1217,6 +1223,7 @@ export default function App() {
     handleHarnessChanged,
     handleOpenHomeCourse,
     openHarness,
+    askAiWithPrompt,
     showToast,
   });
 
@@ -3251,6 +3258,7 @@ export default function App() {
                       platform={info?.platform}
                       refreshKey={aiRefreshKey}
                       feynmanSeed={feynmanSeed}
+                      promptSeed={aiPromptSeed}
                       notes={notes}
                       flashcards={allFlashcards}
                       documents={documents}
@@ -3381,6 +3389,7 @@ export default function App() {
                 platform={info?.platform}
                 refreshKey={aiRefreshKey}
                 feynmanSeed={feynmanSeed}
+                promptSeed={aiPromptSeed}
                 notes={notes}
                 flashcards={allFlashcards}
                 documents={documents}
