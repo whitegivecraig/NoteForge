@@ -2,6 +2,14 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v2.4.1（2027-01-01）— 错题「暂不选」错因与 PDF 误映射省略号修复（补丁版）
+
+- **「收错题 → 暂不选」不再被写成「错因：概念不清」**：`src/lib/mistake.ts` 新增 `normalizeMistakeReason()`（空白或「暂不选」统一返回空串，其余 `trim`），`buildMistakeNoteDraft()` 空错因时不生成 `错因：…` 标签；`src/hooks/useAndroidNativeBridge.ts` 的 Android 框选截图与学习 Web 网课截图两处收错题、`src/components/DocumentReader.tsx` 的框选截图与划词收错题、`src/components/WebHubPanel.tsx` 的网课截图收错题均改用该函数，删除原来的 `|| MISTAKE_REASONS[0]` 回退；Toast 在无错因时不再拼「（错因：…）」。
+- **PDF 误映射省略号归一化**：`src/lib/pdfText.ts` 的 `CHAR_REPLACEMENTS` 新增 `U+1001BA → …`（保留既有 `U+A3AC → ，`），`sanitizePdfText` 改为先替换已知映射、再丢弃未知 PUA/控制字符（否则 `U+1001BA` 会先被丢弃）；`buildPdfCleanText` 同样在丢弃判断前查映射并落图，摘录/错题/高亮/页内查找不再把省略号丢成方框或截断。
+- **测试**：`qa/pure/v1_core.mjs` 新增 2 条 v2.4.1 断言（PDF 清洗私有区逗号与省略号、错因规范化与无错因草稿不生成标签）；`qa/pure/env.mjs` 导出 `normalizeMistakeReason`。
+- **校验**：`npx tsc -p tsconfig.json --noEmit` 0 错；`npm run qa` pure **182/182**（原 180/180 + 新增 2 条）、smoke **207/207**；`cargo test --offline` **73** 单测 + **68** 集成（1 ignored）；`npm run check:licenses` 通过；`cargo check --offline` 同步刷新 `src-tauri/Cargo.lock` 版本为 2.4.1。
+- **范围说明**：仅修复体验走查中仍适用于当前 `main` 的两处问题（错因兜底、PDF 误映射省略号）；2.5 原生 PDF 划词专属问题（单指翻页、PdfBox 回退行尾丢字、文字层 LRU 驱逐等）不在本补丁范围；本轮未重新打三端安装包。
+
 ## v2.4.0（2027-01-01）— 体验收口：精读同步、同步加固、词书打磨与阅读器三项收口（次版本）
 
 - **英文精读跨端同步（schema v12）**：新增 `reading_articles` / `reading_translations` 落库并接入 `sync-v2` 与 `SyncBundle`，电脑端 AI 译文缓存可同步到手机 / 平板复用；补齐 RSS 与网页剪藏封面。

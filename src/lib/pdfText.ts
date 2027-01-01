@@ -19,17 +19,25 @@ const DROP_SINGLE_RE = new RegExp(`^[${DROP_RANGES}]$`, "u");
 /** Code points that subset fonts use for ASCII / CJK punctuation. */
 const CHAR_REPLACEMENTS: Record<string, string> = {
   "\uA3AC": "，",
+  "\u{1001BA}": "…",
 };
 
+const CHAR_REPLACEMENT_RE = new RegExp(
+  `[${Object.keys(CHAR_REPLACEMENTS)
+    .map((ch) => `\\u{${(ch.codePointAt(0) ?? 0).toString(16)}}`)
+    .join("")}]`,
+  "gu",
+);
+
 /**
- * Cleans raw PDF text for searching and snippet display: drops Private Use
- * Area glyphs, zero-width / control characters and replacement characters,
- * restores known mis-mapped punctuation, and collapses whitespace runs.
+ * Cleans raw PDF text for searching and snippet display: restores known
+ * mis-mapped punctuation, drops Private Use Area glyphs, zero-width / control
+ * characters and replacement characters, and collapses whitespace runs.
  */
 export function sanitizePdfText(raw: string): string {
   return raw
+    .replace(CHAR_REPLACEMENT_RE, (ch) => CHAR_REPLACEMENTS[ch] ?? ch)
     .replace(DROP_GLOBAL_RE, "")
-    .replace(/[\uA3AC]/gu, (ch) => CHAR_REPLACEMENTS[ch] ?? ch)
     .replace(/\s+/gu, " ")
     .trim();
 }
@@ -69,6 +77,16 @@ export function buildPdfCleanText(nodes: Text[]): PdfCleanText {
       const ch = raw.slice(i, i + unit);
       const offset = i;
       i += unit;
+      const replaced = CHAR_REPLACEMENTS[ch];
+      if (replaced !== undefined) {
+        if (pendingSpace) {
+          chars.push(pendingSpace);
+          text += " ";
+          pendingSpace = null;
+        }
+        push(replaced.toLowerCase(), { node, offset, length: unit });
+        continue;
+      }
       if (DROP_SINGLE_RE.test(ch)) continue;
       if (/\s/u.test(ch)) {
         if (!pendingSpace) pendingSpace = { node, offset, length: unit };
@@ -79,9 +97,7 @@ export function buildPdfCleanText(nodes: Text[]): PdfCleanText {
         text += " ";
         pendingSpace = null;
       }
-      const replaced = CHAR_REPLACEMENTS[ch] ?? ch;
-      const lower = replaced.toLowerCase();
-      push(lower, { node, offset, length: unit });
+      push(ch.toLowerCase(), { node, offset, length: unit });
     }
   }
   return { text, chars };

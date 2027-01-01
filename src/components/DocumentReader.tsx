@@ -61,7 +61,7 @@ import {
   isSelectableTextDocument,
 } from "../lib/handwritingIndex";
 import { pushBackHandler } from "../lib/backStack";
-import { MISTAKE_REASONS, buildMistakeNoteDraft } from "../lib/mistake";
+import { MISTAKE_REASONS, buildMistakeNoteDraft, normalizeMistakeReason } from "../lib/mistake";
 import { useIsPhoneLayout } from "../lib/useMediaQuery";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -1603,10 +1603,11 @@ export function DocumentReader({
       const snap = selectionSnapshotRef.current;
       const matches = snap && snap.text === selectedText;
       const targetPage = matches ? snap.pageNumber : pageNumber;
+      const reason = normalizeMistakeReason(selectionMistakeReason);
       const draft = buildMistakeNoteDraft({
         stemMd: selectedText.trim(),
         docLink: `doc:${document.id}#${targetPage}`,
-        reason: selectionMistakeReason,
+        reason,
       });
       await api.createNote({
         courseId: document.courseId,
@@ -1621,10 +1622,12 @@ export function DocumentReader({
       setSelectedText("");
       setSelectionMistakeOpen(false);
       setSelectionNotice(
-        `已收入错题本（错因：${selectionMistakeReason}，原文 P.${targetPage}）`,
+        reason
+          ? `已收入错题本（错因：${reason}，原文 P.${targetPage}）`
+          : `已收入错题本（原文 P.${targetPage}）`,
       );
       onDataChanged?.();
-      onToast?.("success", `已收入错题本（错因：${selectionMistakeReason}）`);
+      onToast?.("success", reason ? `已收入错题本（错因：${reason}）` : "已收入错题本");
     } catch (err) {
       const message = errorDetail(err);
       setError(`收入错题本失败：${message}`);
@@ -2221,7 +2224,7 @@ export function DocumentReader({
         ? `> 图内文字（OCR）：${condensed.length > 1200 ? `${condensed.slice(0, 1200)}…` : condensed}`
         : "";
       const stemMd = ocrBlock ? `${imageMd}\n\n${ocrBlock}` : imageMd;
-      const reason = clipMistakeReason || MISTAKE_REASONS[0];
+      const reason = normalizeMistakeReason(clipMistakeReason);
       const draft = buildMistakeNoteDraft({
         title: `${document.title.slice(0, 24)} · p.${pageNum} 错题`,
         stemMd,
@@ -2251,13 +2254,14 @@ export function DocumentReader({
           // The excerpt text is a search convenience; the note already has it.
         }
       }
+      const reasonSuffix = reason ? `（错因：${reason}）` : "";
       setSelectionNotice(
-        `已收入错题本：第 ${pageNum} 页截图 + 1 张重刷闪卡（错因：${reason}）`,
+        `已收入错题本：第 ${pageNum} 页截图 + 1 张重刷闪卡${reasonSuffix}`,
       );
       onDataChanged?.();
       onToast?.(
         "success",
-        `已收入错题本（错因：${reason}），并生成 1 张重刷闪卡`,
+        `已收入错题本${reasonSuffix}，并生成 1 张重刷闪卡`,
       );
     } catch (err) {
       const message = errorDetail(err);

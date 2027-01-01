@@ -16,6 +16,13 @@ export const MISTAKE_REASONS = [
   "方法不会",
 ] as const;
 
+/** Normalizes a mistake reason from UI / native payloads: blank or "暂不选" means no reason tag. */
+export function normalizeMistakeReason(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  return trimmed === "暂不选" ? "" : trimmed;
+}
+
 export type MistakeReason = (typeof MISTAKE_REASONS)[number];
 
 export function mistakeReasonTag(reason: string): string {
@@ -231,7 +238,7 @@ export interface MistakeNoteDraft {
 export function buildMistakeNoteDraft(input: MistakeNoteDraftInput): MistakeNoteDraft {
   const stem = (input.stemMd ?? "").trim();
   const solution = (input.solutionMd ?? "").trim();
-  const reason = (input.reason ?? "").trim();
+  const reason = normalizeMistakeReason(input.reason);
   const rawLink = (input.docLink ?? "").trim();
   const docLink = rawLink
     ? rawLink.startsWith("[[")

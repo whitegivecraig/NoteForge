@@ -1,7 +1,7 @@
 import { useEffect, type Dispatch, type SetStateAction } from "react";
 import { api, type Course, type DocumentItem } from "../lib/api";
 import { errorMessage } from "../lib/format";
-import { MISTAKE_REASONS, buildMistakeNoteDraft } from "../lib/mistake";
+import { buildMistakeNoteDraft, normalizeMistakeReason } from "../lib/mistake";
 import { isVocabCourse } from "../lib/vocab";
 import { parseWebCapturePayload } from "../lib/webHub";
 import { markOnboardingDone } from "../lib/onboarding";
@@ -191,7 +191,7 @@ export function useAndroidNativeBridge({
           }
           const markdown = `![${title}](noteforge-clip://${fileName})${ocrBlock}`;
           if (asMistake) {
-            const reason = (payload.mistakeReason ?? "").trim() || MISTAKE_REASONS[0];
+            const reason = normalizeMistakeReason(payload.mistakeReason);
             const draft = buildMistakeNoteDraft({
               title,
               stemMd: markdown,
@@ -218,7 +218,7 @@ export function useAndroidNativeBridge({
             handleReaderDataChanged();
             showToast(
               "success",
-              `截图已收入错题本（错因：${reason}），并生成 FSRS 重刷闪卡`,
+              `截图已收入错题本${reason ? `（错因：${reason}）` : ""}，并生成 FSRS 重刷闪卡`,
             );
             return;
           }
@@ -440,7 +440,7 @@ export function useAndroidNativeBridge({
               return;
             }
             if (action === "mistake") {
-              const reason = (payload.reason ?? "").trim() || MISTAKE_REASONS[0];
+              const reason = normalizeMistakeReason(payload.reason);
               const draft = buildMistakeNoteDraft({ title, stemMd, reason });
               const note = await api.createNote({
                 courseId: course.id,
@@ -460,7 +460,7 @@ export function useAndroidNativeBridge({
               handleReaderDataChanged();
               showToast(
                 "success",
-                `网课截图已收入「${course.name}」错题本（错因：${reason}），并生成重刷闪卡`,
+                `网课截图已收入「${course.name}」错题本${reason ? `（错因：${reason}）` : ""}，并生成重刷闪卡`,
                 { label: "去查看", onClick: () => handleOpenHomeCourse(course.id) },
               );
               return;

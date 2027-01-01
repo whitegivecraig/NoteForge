@@ -9,7 +9,7 @@ import {
 import type { Course } from "../lib/api";
 import { api } from "../lib/api";
 import { errorMessage } from "../lib/format";
-import { MISTAKE_REASONS, buildMistakeNoteDraft } from "../lib/mistake";
+import { MISTAKE_REASONS, buildMistakeNoteDraft, normalizeMistakeReason } from "../lib/mistake";
 import { extractReadableMarkdownFromHtml } from "../lib/webClipper";
 import {
   WEB_CATEGORY_META,
@@ -411,7 +411,7 @@ export function WebHubPanel({
       }
 
       if (clipMode === "mistake") {
-        const reason = clipReason || MISTAKE_REASONS[0];
+        const reason = normalizeMistakeReason(clipReason);
         const draft = buildMistakeNoteDraft({ title, stemMd, reason });
         const note = await api.createNote({
           courseId: course.id,
@@ -429,7 +429,10 @@ export function WebHubPanel({
           tags: draft.tags,
         });
         setClipStatus(`已收入「${course.name}」错题本，并自动生成 1 张重刷闪卡`);
-        onToast?.("success", `已收入错题本（错因：${reason}），并生成 1 张重刷闪卡`);
+        onToast?.(
+          "success",
+          `已收入错题本${reason ? `（错因：${reason}）` : ""}，并生成 1 张重刷闪卡`,
+        );
         onDataChanged?.();
         setClip(null);
         setClipNote("");
