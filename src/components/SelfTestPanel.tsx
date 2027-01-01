@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   api,
   type BackupEntry,
+  type BackupResult,
   type BackupVerifyReport,
   type DocumentItem,
   type LanSyncInfo,
@@ -10,6 +11,12 @@ import {
   type SelfTestReport,
 } from "../lib/api";
 import { errorDetail, errorMessage, formatBytes } from "../lib/format";
+import {
+  exportBackupToFile,
+  hasNativeBackupBridge,
+  pickBackupArchive,
+  pickBackupFolder,
+} from "../lib/androidBackup";
 import { runCloudSyncNow, runLanSyncNow } from "../lib/webdavSync";
 import { buildLanQrPayload, qrSvgPath } from "../lib/qrCode";
 import { diagnoseLanPairing, type LanSelfCheckResult } from "../lib/lanDiagnose";
@@ -37,7 +44,7 @@ import {
 /* ------------------------------------------------------------------------- */
 
 interface BackupExportPanelProps {
-  onBackup?: () => Promise<void>;
+  onBackup?: () => Promise<BackupResult | null | void>;
   onListBackups?: () => Promise<BackupEntry[]>;
   onRestoreBackup?: (fileName: string) => Promise<void>;
   onVerifyBackup?: (fileName: string) => Promise<BackupVerifyReport>;
@@ -50,9 +57,12 @@ interface BackupExportPanelProps {
   restoring?: boolean;
   exporting?: boolean;
   syncing?: boolean;
+  /** 当前平台（`android` 时启用 SAF 完整备份导入 / 导出）。 */
+  platform?: string;
 }
 
 type VerifyState = { status: "running" | "ok" | "fail"; text: string };
+type BackupTransferBusy = null | "import-folder" | "import-zip" | "export";
 
 export function BackupExportPanel({
   onBackup,
@@ -68,6 +78,7 @@ export function BackupExportPanel({
   restoring = false,
   exporting = false,
   syncing = false,
+  platform,
 }: BackupExportPanelProps) {
   const syncFileInputRef = useRef<HTMLInputElement | null>(null);
   const [backupsOpen, setBackupsOpen] = useState(false);
@@ -79,6 +90,12 @@ export function BackupExportPanel({
   const [prunePlan, setPrunePlan] = useState<PruneReport | null>(null);
   const [pruneBusy, setPruneBusy] = useState(false);
   const [pruneError, setPruneError] = useState<string | null>(null);
+  const [transferBusy, setTransferBusy] = useState<BackupTransferBusy>(null);
+  const [transferNotice, setTransferNotice] = useState<{
+    kind: "info" | "ok" | "error";
+    text: string;
+  } | null>(null);
+  const nativeBackupReady = platform === "android" && hasNativeBackupBridge();
 
   const refreshBackups = async () => {
     if (!onListBackups) return;
@@ -175,6 +192,91 @@ export function BackupExportPanel({
     const file = input.files?.[0];
     if (file && onImportSync) void onImportSync(file);
     input.value = "";
+  };
+
+  const finishImportedBackup = async (fileName: string) => {
+    setBackupsOpen(true);
+    setVerifyStates({});
+    setConfirmFile(null);
+    setPrunePlan(null);
+    setPruneError(null);
+    await refreshBackups();
+    setConfirmFile(fileName);
+    setTransferNotice({
+      kind: "ok",
+      text: `已把备份 ${fileName} 导入本地备份列表并开始校验，请核对下方列表后点「确认覆盖恢复」。`,
+    });
+    void handleVerify(fileName);
+  };
+
+  const handlePickBackup = async (mode: "folder" | "zip") => {
+    if (transferBusy || restoring || backingUp) return;
+    setTransferBusy(mode === "folder" ? "import-folder" : "import-zip");
+    setTransferNotice({
+      kind: "info",
+      text:
+        mode === "folder"
+          ? "请在系统选择器中选择 noteforge-backup-… 文件夹（也可直接选择存放备份的 backups 文件夹）…"
+          : "请在系统选择器中选择备份 .zip 压缩包…",
+    });
+    try {
+      const picked = mode === "folder" ? await pickBackupFolder() : await pickBackupArchive();
+      if (picked.cancelled) {
+        setTransferNotice(null);
+        return;
+      }
+      if (!picked.ok || !picked.fileName) throw new Error(picked.error || "读取备份失败");
+      await finishImportedBackup(picked.fileName);
+    } catch (error) {
+      setTransferNotice({ kind: "error", text: `导入完整备份失败：${errorMessage(error)}` });
+    } finally {
+      setTransferBusy(null);
+    }
+  };
+
+  const handleExportBundleToFile = async (fileName: string) => {
+    if (transferBusy || restoring) return;
+    setTransferBusy("export");
+    setTransferNotice({ kind: "info", text: `正在导出 ${fileName} 为压缩包…` });
+    try {
+      const out = await exportBackupToFile(fileName);
+      if (out.cancelled) {
+        setTransferNotice({ kind: "info", text: "已取消导出" });
+        return;
+      }
+      setTransferNotice({ kind: "ok", text: `已导出到 ${out.filename}（${fileName}）` });
+    } catch (error) {
+      setTransferNotice({ kind: "error", text: `导出完整备份失败：${errorMessage(error)}` });
+    } finally {
+      setTransferBusy(null);
+    }
+  };
+
+  const handleExportFreshBackup = async () => {
+    if (transferBusy || backingUp || restoring || !onBackup) return;
+    setTransferBusy("export");
+    setTransferNotice({ kind: "info", text: "正在生成新的完整备份…" });
+    try {
+      const result = await onBackup();
+      if (!result || !result.path) throw new Error("创建完整备份失败");
+      const fileName = result.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+      if (!fileName) throw new Error("无法确定刚创建的备份名称");
+      if (onListBackups && backupsOpen) await refreshBackups();
+      setTransferNotice({ kind: "info", text: "请选择保存位置（.zip）…" });
+      const out = await exportBackupToFile(fileName);
+      if (out.cancelled) {
+        setTransferNotice({
+          kind: "info",
+          text: "已取消导出（新备份仍保存在本地备份列表里，可在列表中再次导出）",
+        });
+        return;
+      }
+      setTransferNotice({ kind: "ok", text: `已导出到 ${out.filename}` });
+    } catch (error) {
+      setTransferNotice({ kind: "error", text: `导出完整备份失败：${errorMessage(error)}` });
+    } finally {
+      setTransferBusy(null);
+    }
   };
 
   const describeEntry = (b: BackupEntry): string => {
@@ -319,6 +421,67 @@ export function BackupExportPanel({
             </>
           )}
         </div>
+
+        {nativeBackupReady && (
+          <div
+            data-testid="android-backup-transfer"
+            className="mt-2.5 rounded-xl border border-ink-900/10 bg-paper-50/80 px-2.5 py-2"
+          >
+            <p className="text-meta leading-relaxed text-ink-500">
+              Android 端完整备份默认保存在应用私有目录。可用系统文件选择器把 Download
+              等位置的{" "}
+              <code className="rounded bg-ink-900/[0.06] px-1 font-mono text-meta">
+                noteforge-backup-*
+              </code>{" "}
+              文件夹或 .zip 压缩包导入恢复，也可把完整备份导出为 .zip 保存到任意位置。
+            </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="backup-import-folder"
+                disabled={transferBusy !== null || restoring || backingUp}
+                onClick={() => void handlePickBackup("folder")}
+                className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] disabled:opacity-60"
+              >
+                {transferBusy === "import-folder" ? "读取中…" : "从文件夹恢复…"}
+              </button>
+              <button
+                type="button"
+                data-testid="backup-import-zip"
+                disabled={transferBusy !== null || restoring || backingUp}
+                onClick={() => void handlePickBackup("zip")}
+                className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] disabled:opacity-60"
+              >
+                {transferBusy === "import-zip" ? "读取中…" : "从压缩包恢复…"}
+              </button>
+              {onBackup && (
+                <button
+                  type="button"
+                  data-testid="backup-export-fresh"
+                  disabled={transferBusy !== null || restoring || backingUp}
+                  onClick={() => void handleExportFreshBackup()}
+                  className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 text-meta font-semibold text-ink-700 transition hover:bg-ink-900/[0.04] disabled:opacity-60"
+                >
+                  {transferBusy === "export" ? "导出中…" : "导出完整备份到…"}
+                </button>
+              )}
+            </div>
+            {transferNotice && (
+              <p
+                data-testid="backup-transfer-notice"
+                className={
+                  transferNotice.kind === "error"
+                    ? "mt-1.5 text-meta text-vermilion-600"
+                    : transferNotice.kind === "ok"
+                      ? "mt-1.5 text-meta text-emerald-700"
+                      : "mt-1.5 text-meta text-ink-400"
+                }
+              >
+                {transferNotice.text}
+              </p>
+            )}
+          </div>
+        )}
 
         {backupsOpen && onRestoreBackup && (
           <div className="mt-3 rounded-xl border border-ink-900/10 bg-paper-50/80 p-3">
@@ -470,12 +633,14 @@ export function BackupExportPanel({
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
+                            data-testid={`backup-confirm-${b.fileName}`}
                             disabled={restoring}
                             onClick={() => {
                               void onRestoreBackup(b.fileName)
                                 .then(() => {
                                   setConfirmFile(null);
                                   setBackupsOpen(false);
+                                  setTransferNotice(null);
                                 })
                                 .catch(() => {
                                   // error toast is surfaced by the parent handler
@@ -504,6 +669,17 @@ export function BackupExportPanel({
                               className="rounded border border-ink-900/15 px-2 py-1 text-meta font-semibold text-ink-700 hover:bg-ink-900/[0.04] disabled:opacity-60"
                             >
                               {verify?.status === "running" ? "校验中…" : "校验"}
+                            </button>
+                          )}
+                          {nativeBackupReady && b.kind === "bundle" && (
+                            <button
+                              type="button"
+                              data-testid={`backup-export-${b.fileName}`}
+                              disabled={transferBusy !== null || restoring || backingUp}
+                              onClick={() => void handleExportBundleToFile(b.fileName)}
+                              className="rounded border border-ink-900/15 px-2 py-1 text-meta font-semibold text-ink-700 hover:bg-ink-900/[0.04] disabled:opacity-60"
+                            >
+                              {transferBusy === "export" ? "导出中…" : "导出到…"}
                             </button>
                           )}
                           <button

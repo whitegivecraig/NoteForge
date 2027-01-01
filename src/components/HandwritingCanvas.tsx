@@ -39,7 +39,7 @@ const PEN_COLORS = [
 const LINE_WIDTHS = [2, 4, 8] as const;
 
 export type DrawMode = "pen" | "highlighter" | "eraser";
-export type LineWidth = (typeof LINE_WIDTHS)[number];
+export type LineWidth = number;
 
 const HIGHLIGHTER_SCALE = 2.5;
 const MIN_POINT_DISTANCE = 0.0022;
@@ -342,16 +342,25 @@ export function HandwritingCanvas({
   }, [readonlyStrokes, drawables, cssWidth, cssHeight]);
 
   // Keep the backing store in sync with the CSS size / device pixel ratio.
+  // 当页面非手写模式且没有任何笔迹时，释放 backing store（0×0），避免窗口缩放/分屏时
+  // 为 7 个空白驻留页反复分配超大透明 2D canvas 显存。
+  const hasAnyStrokes =
+    drawables.length > 0 || (readonlyStrokes !== undefined && readonlyStrokes.length > 0);
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    if (!enabled && !hasAnyStrokes) {
+      if (canvas.width !== 0) canvas.width = 0;
+      if (canvas.height !== 0) canvas.height = 0;
+      return;
+    }
     const dpr = window.devicePixelRatio || 1;
     const targetWidth = Math.max(1, Math.round(cssWidth * dpr));
     const targetHeight = Math.max(1, Math.round(cssHeight * dpr));
     if (canvas.width !== targetWidth) canvas.width = targetWidth;
     if (canvas.height !== targetHeight) canvas.height = targetHeight;
     redraw();
-  }, [cssWidth, cssHeight, redraw]);
+  }, [cssWidth, cssHeight, enabled, hasAnyStrokes, redraw]);
 
   // Drop locally pending strokes once the parent echoes them back.
   useEffect(() => {

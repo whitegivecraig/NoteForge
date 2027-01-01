@@ -40,3 +40,8 @@ Thumbs.db
 docs/ux-review-*/
 docs/verify-*/
 docs/screenshots/
+docs/experience-*/
+
+# Local installer outputs and tablet verification screenshots
+builds/
+.tablet_*.png

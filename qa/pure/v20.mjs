@@ -149,6 +149,16 @@ check("v2.0 Batch 1 知识地图：四色掌握度判定（weak / learning / mas
   assert.equal(c2.nodes[0].id, "doc:d9");
   assert.equal(c2.nodes[0].mastery, "unlearned");
   assert.equal(c2.stats.coverageRate, 0);
+  // 空教材（无摘录、无关联笔记/错题、无闪卡）不进入知识地图
+  const emptyDocGraph = buildCourseKnowledgeGraph({
+    courseId: "c3",
+    documents: [{ id: "d10", courseId: "c3", title: "空教材", filePath: "", fileType: "pdf", pageCount: 5 }],
+    excerpts: [],
+    notes: [],
+    flashcards: [],
+  });
+  assert.equal(emptyDocGraph.nodes.length, 0);
+  assert.equal(emptyDocGraph.edges.length, 0);
 });
 
 check("v2.0 Batch 1 知识地图：主题聚合（≥2 次普通标签，排除 错因：/vocab）与自动建边", () => {
@@ -420,14 +430,9 @@ check("v2.0 Batch 2 费曼考官：pickCourseWeakTopics 复用知识地图自动
     assert.ok(!item.contextSummary.includes("NaN"));
   }
 
-  // 其他课程：只有一份「只划未学」教材（未传 excerpts 时按学习中兜底）仍会给出 1 条可抽查建议
-  const c2 = pickCourseWeakTopics({ courseId: "c2", ...fixture });
-  assert.equal(c2.length, 1);
-  assert.equal(c2[0].topic, "其他课程教材");
-  assert.ok(c2[0].reason.includes("巩固中") || c2[0].reason.includes("只划未学"));
-  assert.ok(c2[0].contextSummary.includes("主题：其他课程教材"));
-  assert.ok(c2[0].contextSummary.includes("资料摘要"));
-  assert.ok(!c2[0].contextSummary.includes("undefined"));
+  // 其他课程：唯一教材无摘录 / 笔记 / 闪卡 → 知识地图过滤空教材后不再产出可抽查建议（与知识地图同口径）
+  const c2 = pickCourseWeakTopics({ courseId: "c2", ...fixture, excerpts: [] });
+  assert.equal(c2.length, 0);
 
   // 全部课程（courseId = null）也能稳定给出 Top 5；空输入不报错
   const all = pickCourseWeakTopics({ courseId: null, ...fixture });
@@ -946,10 +951,11 @@ check("v2.0 Batch 3 每日外刊 RSS：兼容 Atom（entry / link alternate / up
 });
 
 check("v2.0 Batch 3 每日外刊 RSS：默认源无付费墙预置、旧内置源自动迁移、持久化、自定义校验与合并去重", () => {
-  assert.equal(DEFAULT_RSS_FEEDS.length, 5);
+  assert.equal(DEFAULT_RSS_FEEDS.length, 4);
   assert.ok(DEFAULT_RSS_FEEDS.every((feed) => feed.directInCn === true));
   assert.ok(DEFAULT_RSS_FEEDS.every((feed) => /^https?:\/\//.test(feed.url)));
   assert.ok(DEFAULT_RSS_FEEDS.every((feed) => feed.enabled && feed.builtIn));
+  assert.ok(!DEFAULT_RSS_FEEDS.some((feed) => feed.id === "phys-org"));
   assert.ok(DEFAULT_RSS_FEEDS.some((feed) => feed.id === "sciencedaily-top"));
   assert.ok(DEFAULT_RSS_FEEDS.some((feed) => feed.id === "aeon-essays" && feed.category === "learning"));
   assert.ok(DEFAULT_RSS_FEEDS.some((feed) => feed.id === "github-blog" && feed.category === "tech"));
@@ -962,11 +968,11 @@ check("v2.0 Batch 3 每日外刊 RSS：默认源无付费墙预置、旧内置�
   };
   const initial = loadRssFeeds(store);
   assert.equal(initial.length, DEFAULT_RSS_FEEDS.length);
-  const disabled = initial.map((feed) => (feed.id === "phys-org" ? { ...feed, enabled: false } : feed));
+  const disabled = initial.map((feed) => (feed.id === "aeon-essays" ? { ...feed, enabled: false } : feed));
   assert.equal(saveRssFeeds(disabled, store), true);
   const loaded = loadRssFeeds(store);
-  assert.equal(loaded.find((feed) => feed.id === "phys-org").enabled, false);
-  assert.ok(store.getItem(RSS_FEEDS_STORAGE_KEY).includes("phys-org"));
+  assert.equal(loaded.find((feed) => feed.id === "aeon-essays").enabled, false);
+  assert.ok(store.getItem(RSS_FEEDS_STORAGE_KEY).includes("aeon-essays"));
 
   // 历史存储自动迁移：移除失效旧 builtIn 源、升级 arXiv 地址并保留用户开关与自定义源
   store.setItem(
@@ -974,13 +980,14 @@ check("v2.0 Batch 3 每日外刊 RSS：默认源无付费墙预置、旧内置�
     JSON.stringify([
       { id: "china-daily-world", name: "China Daily", url: "https://www.chinadaily.com.cn/rss/world_rss.xml", category: "news", enabled: true, builtIn: true },
       { id: "voa-learning-english", name: "VOA", url: "https://learningenglish.voanews.com/api/zmgqoe$yyoi", category: "learning", enabled: true, builtIn: true },
+      { id: "phys-org", name: "Phys.org", url: "https://phys.org/rss-feed/", category: "news", enabled: true, builtIn: true },
       { id: "arxiv-cs-ai", name: "arXiv", url: "https://export.arxiv.org/rss/cs.AI", category: "tech", enabled: false, builtIn: true },
       { id: "custom-mine", name: "My Feed", url: "https://my.example.org/rss.xml", category: "tech", enabled: true, builtIn: false },
     ]),
   );
   const migrated = loadRssFeeds(store);
   assert.equal(migrated.length, DEFAULT_RSS_FEEDS.length + 1);
-  assert.ok(!migrated.some((feed) => feed.id === "china-daily-world" || feed.id === "voa-learning-english"));
+  assert.ok(!migrated.some((feed) => feed.id === "china-daily-world" || feed.id === "voa-learning-english" || feed.id === "phys-org"));
   const migratedArxiv = migrated.find((feed) => feed.id === "arxiv-cs-ai");
   assert.ok(migratedArxiv && migratedArxiv.url.includes("export.arxiv.org/api/query") && migratedArxiv.enabled === false);
   assert.ok(migrated.some((feed) => feed.id === "custom-mine"));
@@ -997,7 +1004,7 @@ check("v2.0 Batch 3 每日外刊 RSS：默认源无付费墙预置、旧内置�
   assert.equal(added.source.name, "example.com");
   assert.equal(added.source.category, "news");
   assert.equal(added.feeds.length, initial.length + 1);
-  assert.equal(resetRssFeeds().length, 5);
+  assert.equal(resetRssFeeds().length, DEFAULT_RSS_FEEDS.length);
   assert.ok(resetRssFeeds().every((feed) => feed.enabled));
 
   const merged = mergeRssFeedItems([

@@ -52,6 +52,13 @@ interface NativeInkBridge {
   isAvailable?: () => boolean;
   openInk?: (docId: string, title: string, pageNumber: number) => void;
   openInkWithPdf?: (docId: string, title: string, pageNumber: number, pdfPath: string) => void;
+  /** v2.4.0：显式强制落页（如从 WebView 划词页切回 / 搜索跳页），区别于从书架恢复上次阅读位置。 */
+  openInkWithPdfAtPage?: (
+    docId: string,
+    title: string,
+    pageNumber: number,
+    pdfPath: string,
+  ) => void;
   pickAndImportFile?: (courseId: string) => void;
   getPdfThumbnail?: (filePath: string) => string;
 }
@@ -60,11 +67,22 @@ function getNativeBridge(): NativeInkBridge | undefined {
   return (window as unknown as { NoteForgeNative?: NativeInkBridge }).NoteForgeNative;
 }
 
-function openNativeInkIfAvailable(doc: DocumentItem, pageNumber = 1): boolean {
+function openNativeInkIfAvailable(doc: DocumentItem, pageNumber = 1, forcePage = false): boolean {
   const bridge = getNativeBridge();
   const isPdf = doc.fileType === "pdf" || /\.pdf$/i.test(doc.filePath);
   if (isPdf && bridge?.openInkWithPdf) {
-    bridge.openInkWithPdf(doc.id, doc.title, pageNumber, doc.filePath);
+    // 预热 WebView 阅读器懒加载 chunk（pdf.js ≈ 500 kB）：在原生手写页点「划词」切回时
+    // 直接命中已下载/已解析的模块，不再等二次加载解析。
+    void import("./DocumentReader").catch(() => {
+      // 预热失败不影响进入原生手写；之后正式打开阅读器时还会再加载一次。
+    });
+    // 从书架打开（无显式页码）走普通入口：恢复上次缩放与滚动位置，不被重置到第 1 页。
+    // 显式跳页（搜索命中 / 摘录跳转）才走强制落页入口，且旧壳没有该方法时退回普通入口。
+    if (forcePage && bridge.openInkWithPdfAtPage) {
+      bridge.openInkWithPdfAtPage(doc.id, doc.title, pageNumber, doc.filePath);
+    } else {
+      bridge.openInkWithPdf(doc.id, doc.title, pageNumber, doc.filePath);
+    }
     return true;
   }
   if (!isPdf && bridge?.openInk) {
@@ -114,6 +132,28 @@ export interface ReaderRequest {
   /** "select"：绕过原生手写，直接以划词模式打开 WebView 阅读器（APK 左侧笔列表「划词」）。 */
   tool?: "select" | "ink";
   nonce: number;
+}
+
+/**
+ * 模块级记忆：App 消费 readerRequest 后不会清空它，而 DocumentPanel 切换 Tab 会卸载重挂。
+ * 记住最后处理过的请求对象（引用），避免重挂时把同一请求（尤其是 tool === "select"）再触发一次。
+ */
+let lastHandledReaderRequest: ReaderRequest | null = null;
+
+/** Android 原生手写页点「划词」切回时的全屏轻过渡遮罩：纸张底色盖住底层书架，直到阅读器就绪。 */
+function SelectReaderOverlay({ page }: { page: number }) {
+  const safePage = Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+  return (
+    <div
+      data-testid="select-reader-overlay"
+      role="status"
+      aria-live="polite"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-2.5 bg-paper-100 text-xs font-semibold text-ink-500"
+    >
+      <LoaderIcon className="h-5 w-5 animate-spin text-ink-400" />
+      <span>正在打开划词视图 · 第 {safePage} 页…</span>
+    </div>
+  );
 }
 
 interface DocumentPanelProps {
@@ -222,7 +262,10 @@ export function DocumentPanel({
   const [readerInitialPage, setReaderInitialPage] = useState<number | undefined>(undefined);
   const [readerInitialTool, setReaderInitialTool] = useState<"select" | "ink" | undefined>(undefined);
   const [readerInstanceKey, setReaderInstanceKey] = useState(0);
-  const handledReaderNonceRef = useRef(0);
+  const handledReaderRequestRef = useRef<ReaderRequest | null>(lastHandledReaderRequest);
+  /** 跨课程回查文档期间的划词遮罩（目标文档不在当前课程列表时保持显示）。 */
+  const [selectOpening, setSelectOpening] = useState<{ page: number } | null>(null);
+  const selectLookupSeqRef = useRef(0);
   const readerWasOpenRef = useRef(false);
 
   // Split mode keeps the reader inline so the sidebar stays visible; only a
@@ -235,9 +278,15 @@ export function DocumentPanel({
   }, [activeReaderDoc, splitMode, onReaderOpenChange]);
 
   const openReader = (doc: DocumentItem, initialPage?: number, initialTool?: "select" | "ink") => {
+    // 同一文档已热驻留在 WebView 划词阅读器时（如 Android 原生手写 ↔ 划词反复切换），
+    // 不递增 readerInstanceKey 避免卸载重读整本 PDF，直接更新页码秒跳。
+    const reuseWarmSelect =
+      initialTool === "select" && activeReaderDocRef.current?.id === doc.id;
     setReaderInitialPage(initialPage);
     setReaderInitialTool(initialTool);
-    setReaderInstanceKey((key) => key + 1);
+    if (!reuseWarmSelect) {
+      setReaderInstanceKey((key) => key + 1);
+    }
     setActiveReaderDoc(doc);
   };
 
@@ -250,7 +299,8 @@ export function DocumentPanel({
     rememberLastReadDoc(doc.courseId, doc.id);
     const isPdf = doc.fileType === "pdf" || /\.pdf$/i.test(doc.filePath);
     const isScratch = doc.filePath.startsWith("scratch://");
-    if ((isScratch || isPdf) && openNativeInkIfAvailable(doc, initialPage ?? 1)) return;
+    const explicitPage = typeof initialPage === "number" && initialPage > 0;
+    if ((isScratch || isPdf) && openNativeInkIfAvailable(doc, initialPage ?? 1, explicitPage)) return;
     openReader(doc, initialPage);
   };
 
@@ -271,32 +321,46 @@ export function DocumentPanel({
 
   // Workspace search → "其他命中" lands in the documents tab before this
   // course's documents finish loading, so wait until the target doc is present.
+  // Android 原生手写页左侧「划词」回传（tool === "select"）则在当前课程列表命中时直接进
+  // WebView 阅读器的划词模式；跨课程时全量回查一次，全程覆盖遮罩不露底层书架。
+  // 该分支绝不经过 handleOpenDoc / openDoc，避免被 openNativeInkIfAvailable 弹回原生手写。
   useEffect(() => {
     const req = readerRequest;
-    if (!req || handledReaderNonceRef.current === req.nonce) return;
+    if (!req || handledReaderRequestRef.current === req) return;
+    const markHandled = () => {
+      handledReaderRequestRef.current = req;
+      lastHandledReaderRequest = req;
+    };
     const doc = documents.find((item) => item.id === req.docId);
-    if (!doc) {
-      if (req.tool === "select") {
-        // Android 划词请求可能来自其他课程筛选：当前列表里找不到时全量查一次。
-        handledReaderNonceRef.current = req.nonce;
-        void api
-          .listDocuments(null)
-          .then((list) => {
-            const found = list.find((item) => item.id === req.docId);
-            if (found) openReader(found, req.page ?? undefined, "select");
-          })
-          .catch(() => {
-            // 文档已被删除或加载失败：保持书架不动。
-          });
-      }
-      return;
-    }
-    handledReaderNonceRef.current = req.nonce;
     if (req.tool === "select") {
-      // APK 原生手写页左侧「划词」：直接进 WebView 阅读器的划词模式（不跳回原生手写）。
-      openReader(doc, req.page ?? undefined, "select");
+      markHandled();
+      if (doc) {
+        // 作废可能仍在途的旧回查（避免旧结果反客为主覆盖本次打开）。
+        selectLookupSeqRef.current += 1;
+        setSelectOpening(null);
+        openReader(doc, req.page ?? undefined, "select");
+        return;
+      }
+      // 划词请求可能来自其他课程筛选：当前列表里找不到时全量查一次，期间保持遮罩。
+      const lookupSeq = ++selectLookupSeqRef.current;
+      setSelectOpening({ page: req.page ?? 1 });
+      void api
+        .listDocuments(null)
+        .then((list) => {
+          if (selectLookupSeqRef.current !== lookupSeq) return;
+          const found = list.find((item) => item.id === req.docId);
+          if (found) openReader(found, req.page ?? undefined, "select");
+        })
+        .catch(() => {
+          // 文档已被删除或加载失败：撤掉遮罩，保持书架不动。
+        })
+        .finally(() => {
+          if (selectLookupSeqRef.current === lookupSeq) setSelectOpening(null);
+        });
       return;
     }
+    if (!doc) return;
+    markHandled();
     void handleOpenDoc(doc, req.page ?? undefined);
   }, [readerRequest, documents]);
   const [formOpen, setFormOpen] = useState(false);
@@ -694,14 +758,29 @@ export function DocumentPanel({
   );
   const hiddenHarnessCount = excerptItems.length - visibleExcerpts.length;
 
+  // 划词请求已到达、effect 还没跑完（或跨课程回查中）的短瞬间：直接挂全屏纸张遮罩，
+  // 从第一帧就盖住底层书架，消除「退回书架再重进」的视觉跳闪。
+  const pendingSelectReq =
+    readerRequest &&
+    readerRequest.tool === "select" &&
+    handledReaderRequestRef.current !== readerRequest
+      ? readerRequest
+      : null;
+  const selectOverlayPage = selectOpening?.page ?? pendingSelectReq?.page ?? 1;
+  const showSelectOverlay = Boolean(selectOpening || pendingSelectReq);
+
   if (activeReaderDoc) {
     return (
       <Suspense
         fallback={
-          <div className="card flex min-h-[240px] items-center justify-center gap-2 p-6 text-xs text-ink-400">
-            <LoaderIcon className="h-4 w-4 animate-spin" />
-            正在打开阅读器…
-          </div>
+          readerInitialTool === "select" ? (
+            <SelectReaderOverlay page={readerInitialPage ?? 1} />
+          ) : (
+            <div className="card flex min-h-[240px] items-center justify-center gap-2 p-6 text-xs text-ink-400">
+              <LoaderIcon className="h-4 w-4 animate-spin" />
+              正在打开阅读器…
+            </div>
+          )
         }
       >
         <DocumentReader
@@ -734,6 +813,7 @@ export function DocumentPanel({
 
   return (
     <section className="card p-4 sm:p-5" aria-label="电子书、文档阅读与手写批注">
+      {showSelectOverlay && <SelectReaderOverlay page={selectOverlayPage} />}
       <div className="flex flex-wrap items-center justify-between gap-2" data-testid="documents-header">
         <div
           role="tablist"

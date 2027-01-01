@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -76,11 +77,34 @@ class InkCanvasView(
     val rects: List<RectF>,
   )
 
-  private val prefs = context.getSharedPreferences("noteforge_ink_prefs", Context.MODE_PRIVATE)
+  /**
+   * Layer 2 of the two-layer PDF renderer: a viewport-local hi-res tile.
+   * - Covers only the intersection of the visible screen area (outset 15% on each
+   *   side) with one page, rendered at 1:1 screen pixels so zoomed formulas stay crisp.
+   * - [worldRect] is the exact world-space rectangle this tile maps onto, so onDraw
+   *   overlays it on the base bitmap with pixel-perfect registration; during a pinch
+   *   gesture the old tile still tracks [worldRect] without misalignment, and the
+   *   gesture-settled pass seamlessly swaps in a tile rendered at the new zoom.
+   */
+  private data class HiResTile(
+    val pageIndex: Int,
+    val worldRect: RectF,
+    val scaleAtRender: Float,
+    val bitmap: Bitmap,
+  )
+
+  /** In-flight viewport tile request (UI-thread bookkeeping only). */
+  private data class HiResRequest(
+    val token: Int,
+    val clip: RectF,
+    val scale: Float,
+  )
+
+  private val prefs = context.getSharedPreferences(PREFS_INK, Context.MODE_PRIVATE)
 
   private var activeTool: Tool = Tool.PEN
   private var activeColor: Int = Color.parseColor("#142238")
-  private var activeWidth: Float = 4.5f
+  private var activeWidth: Float = 4f
 
   // --- User-configurable settings (all persisted immediately) ---
   var fingerMode: FingerMode = readEnum("finger_mode", FingerMode.PAN)
@@ -200,20 +224,42 @@ class InkCanvasView(
   private val defaultAspect = 1.414f
   private val pageRectTmp = RectF()
   private val pendingPages = mutableSetOf<Int>()
-  // Pages are rendered at ~1:1 screen pixels (a tablet needs ~1800–2600px wide
-  // instead of the old fixed 1280px long side), so the cache is budgeted by real
-  // bitmap bytes against the heap instead of a fixed page count.
+  // Two-layer PDF rendering budget:
+  // - Layer 1 (bitmapCache): whole-page base bitmap used as the zero-white-flash
+  //   backdrop while panning/pinching. It only needs fit-to-width 1:1 clarity (never
+  //   scaled up to 5000px for zoom), so a single page may take up to 1/3 of the cache
+  //   budget. With android:largeHeap="true" the heap is typically >= 512 MB, giving a
+  //   ~42 MB per-page cap — enough for fitWidth 1:1 on high-res tablets.
+  // - Layer 2 (hiResTiles): viewport-local tiles rendered on demand at the current
+  //   zoom, each hard-capped at ~6M px (~24 MB ARGB_8888) and at most 2 pages alive.
   private val bitmapCacheBudgetBytes: Int = run {
     val maxHeap = Runtime.getRuntime().maxMemory()
-    (maxHeap / 5L).coerceIn(24L * 1024 * 1024, 112L * 1024 * 1024).toInt()
+    (maxHeap / 4L).coerceIn(24L * 1024 * 1024, 160L * 1024 * 1024).toInt()
   }
-  private val maxPageBitmapBytes: Int = (bitmapCacheBudgetBytes / 6).coerceAtLeast(6 * 1024 * 1024)
+  private val maxPageBitmapBytes: Int = (bitmapCacheBudgetBytes / 3).coerceAtLeast(10 * 1024 * 1024)
+  /** Max pixels (not bytes) for one viewport tile; 6M px * 4 B ≈ 24 MB, scaled down on small heaps. */
+  private val maxHiResTilePixels: Int = {
+    val maxHeap = Runtime.getRuntime().maxMemory()
+    (maxHeap / 64L).coerceIn(1_500_000L, 6_000_000L).toInt()
+  }()
   private val bitmapCache = object : LruCache<Int, Bitmap>(bitmapCacheBudgetBytes) {
     override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
   }
   private val renderTokens = mutableMapOf<Int, Int>()
   private var nextRenderToken = 0
   private val hiResRefreshRunnable = Runnable { refreshVisiblePdfResolution() }
+
+  // Layer 2 state. UI-thread confined: onDraw / refresh / post callbacks / closePdf all
+  // run on the main thread, so a tile is replaced only after the new bitmap is ready and
+  // the old one is recycled at that moment — onDraw can never observe a recycled bitmap.
+  private val hiResTiles = mutableMapOf<Int, HiResTile>()
+  private val hiResTileStamps = mutableMapOf<Int, Long>()
+  private var hiResTileClock = 0L
+  private val hiResPending = mutableMapOf<Int, HiResRequest>()
+  private val hiResRequestToken = mutableMapOf<Int, Int>()
+  private var nextHiResToken = 0
+  /** True after an OverScroller fling started, until computeScroll() observes it finished. */
+  private var flingActive = false
 
   // Stylus & gesture state
   private var stylusDetected = false
@@ -264,6 +310,8 @@ class InkCanvasView(
     color = Color.WHITE
     style = Paint.Style.FILL
   }
+  /** Shared paint for every PDF bitmap draw (base page + hi-res viewport tile). */
+  private val pdfBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
   private val pathTmp = Path()
 
   private var doubleTapConsumed = false
@@ -454,6 +502,7 @@ class InkCanvasView(
           -200000,
           200000,
         )
+        flingActive = !scroller.isFinished
         postInvalidateOnAnimation()
         return true
       }
@@ -490,6 +539,11 @@ class InkCanvasView(
         updateReportedPage()
         invalidate()
         return true
+      }
+
+      override fun onScaleEnd(detector: ScaleGestureDetector) {
+        // Pinch settled: after a short debounce re-render the visible slice at the new zoom.
+        schedulePdfResolutionRefresh(140L)
       }
     },
   )
@@ -570,6 +624,7 @@ class InkCanvasView(
   override fun computeScroll() {
     super.computeScroll()
     if (scroller.computeScrollOffset()) {
+      flingActive = true
       val currX = scroller.currX
       val currY = scroller.currY
       val dx = (currX - lastFlingX).toFloat()
@@ -581,6 +636,10 @@ class InkCanvasView(
       offsetY += dy
       updateReportedPage()
       postInvalidateOnAnimation()
+    } else if (flingActive) {
+      // Inertial fling just came to rest: refresh the zoomed viewport slice.
+      flingActive = false
+      schedulePdfResolutionRefresh(140L)
     }
   }
 
@@ -705,6 +764,9 @@ class InkCanvasView(
       pageHeights[i] = max(1f, heights[i])
     }
     rebuildPageTopsWithAnchor(anchorIdx, oldTop)
+    // Every page's world geometry may have shifted: drop hi-res tiles mapped to old tops.
+    clearAllHiResTiles()
+    discardHiResRequests()
     updateReportedPage()
     invalidate()
   }
@@ -721,10 +783,12 @@ class InkCanvasView(
     scale = computeFitScale()
     offsetX = (width - pageWidthWorld * scale) / 2f
     val targetIdx = (pageNumber - 1).coerceIn(0, max(0, pdfPageCount - 1))
-    val topY = if (pageTops.isNotEmpty()) pageTops[targetIdx] else 0f
+    val topY = pageTops.getOrNull(targetIdx) ?: 0f
     offsetY = 20f - topY * scale
     initialFitDone = true
     onScaleChanged(scale)
+    // Fit-to-width: drop zoom tiles and (re)ensure the whole-page base bitmaps.
+    schedulePdfResolutionRefresh(140L)
   }
 
   /**
@@ -760,11 +824,61 @@ class InkCanvasView(
       .apply()
   }
 
+  /**
+   * One-shot contract with the parallel "jump from the reading page" task: the caller
+   * writes `pending_force_page_doc` (docId) + `pending_force_page_num` (1-based page)
+   * into noteforge_ink_prefs before NativeInkActivity opens. Consumed exactly once.
+   */
+  private fun consumePendingForcePage(): Int? {
+    val forceDoc = prefs.getString(KEY_PENDING_FORCE_PAGE_DOC, null) ?: return null
+    val forceNum = prefs.getInt(KEY_PENDING_FORCE_PAGE_NUM, 0)
+    if (forceDoc != docId || forceNum <= 0) return null
+    prefs.edit()
+      .remove(KEY_PENDING_FORCE_PAGE_DOC)
+      .remove(KEY_PENDING_FORCE_PAGE_NUM)
+      .apply()
+    return forceNum
+  }
+
   private fun restoreViewportState(): Boolean {
-    if (!prefs.contains(viewportKey("scale"))) return false
+    val forcedPage = consumePendingForcePage()
+    if (!prefs.contains(viewportKey("scale"))) {
+      // No saved viewport yet: if a forced page was requested, the caller's
+      // fitPdfToWidth() will position that (updated) pageNumber.
+      if (forcedPage != null) {
+        pageNumber = if (pdfPageCount > 0) forcedPage.coerceIn(1, pdfPageCount) else forcedPage
+        lastReportedPage = pageNumber
+        if (pdfPageCount > 0) onPdfMetaChanged(pageNumber, pdfPageCount)
+      }
+      return false
+    }
     scale = prefs.getFloat(viewportKey("scale"), 1.0f).coerceIn(0.25f, 5.0f)
     offsetX = prefs.getFloat(viewportKey("ox"), 0f)
     offsetY = prefs.getFloat(viewportKey("oy"), 0f)
+    if (forcedPage != null) {
+      // Keep the user's scale / offsetX, but jump to the requested page instead of
+      // the stale vp_*_page saved before leaving for the reading page.
+      val target = if (pdfPageCount > 0) forcedPage.coerceIn(1, pdfPageCount) else forcedPage
+      pageNumber = target
+      lastReportedPage = target
+      val forcedTop = pageTops.getOrNull(target - 1)
+      if (forcedTop != null) {
+        offsetY = 20f - forcedTop * scale
+      } else if (pdfRenderer != null) {
+        // 版面表尚未建立（例如 PDF 首次打开异常后恢复）：退回按页重新适配，避免沿用旧文档的 offsetY。
+        fitPdfToWidth()
+        return true
+      }
+      initialFitDone = true
+      onScaleChanged(scale)
+      if (pdfPageCount > 0) {
+        onPdfMetaChanged(target, pdfPageCount)
+      } else {
+        loadStrokes()
+      }
+      schedulePdfResolutionRefresh(140L)
+      return true
+    }
     val savedPage = prefs.getInt(viewportKey("page"), pageNumber)
     pageNumber = if (pdfPageCount > 0) savedPage.coerceIn(1, pdfPageCount) else max(1, savedPage)
     lastReportedPage = pageNumber
@@ -775,6 +889,7 @@ class InkCanvasView(
     } else {
       loadStrokes()
     }
+    schedulePdfResolutionRefresh(140L)
     return true
   }
 
@@ -786,26 +901,26 @@ class InkCanvasView(
       } else if (pdfRenderer == null && !initialFitDone) {
         initialFitDone = true
       }
+      schedulePdfResolutionRefresh(140L)
       invalidate()
     } else if (w > 0 && oldw > 0 && w != oldw) {
       // Rotation / split-screen resize: displayed page width changed, re-sharpen visible pages.
-      schedulePdfResolutionRefresh(120L)
+      schedulePdfResolutionRefresh(140L)
     }
   }
 
   /**
-   * Bitmap width (px) needed so a page shows 1:1 on screen at the current zoom.
-   * Never drops below the fit-to-width size (so zooming out keeps pages sharp),
-   * and never exceeds what one page may take out of the bitmap cache budget.
+   * Layer 1: target width (px) of the whole-page base bitmap, used as the zero-white-flash
+   * backdrop for panning/pinching. It only needs fit-to-width 1:1 clarity (zoomed
+   * sharpness comes from Layer 2 viewport tiles), so it never scales up with zoom and is
+   * capped by the per-page cache budget.
    */
   private fun desiredBitmapWidth(index: Int): Int {
     if (width <= 0) return 1280
-    val displayed = ceil(pageWidthWorld * scale).toInt()
     val fitWidth = ceil(width * pdfFitMarginRatio).toInt()
-    val want = max(displayed, fitWidth)
     val aspect = (pageHeights.getOrNull(index) ?: (pageWidthWorld * defaultAspect)) / pageWidthWorld
     val maxByMemory = floor(sqrt(maxPageBitmapBytes / (4.0 * max(0.2, aspect.toDouble())))).toInt()
-    return want.coerceIn(64, maxByMemory.coerceAtLeast(64))
+    return fitWidth.coerceIn(64, maxByMemory.coerceAtLeast(64))
   }
 
   /** Cheap first paint for tablets/landscape: old 1280px long-side preview before the crisp pass. */
@@ -815,11 +930,14 @@ class InkCanvasView(
   }
 
   /**
-   * Re-renders visible pages that are still displayed from a lower-resolution
-   * bitmap (after pinch/double-tap zoom, rotation or a restored zoom level).
-   * Runs debounced so gestures never queue a render per frame.
+   * Debounced (140ms) refresh of what the visible pages actually need:
+   * 1) the whole-page base bitmap at fit-to-width 1:1, and
+   * 2) a viewport-local hi-res tile whenever the page is displayed wider than its base
+   *    bitmap (zoomed in / high-density screen).
+   * Runs on gesture end (pinch / pan / fling), rotation and first layout so gestures
+   * never queue a render per frame.
    */
-  private fun schedulePdfResolutionRefresh(delayMs: Long = 180L) {
+  private fun schedulePdfResolutionRefresh(delayMs: Long = 140L) {
     if (pdfRenderer == null) return
     removeCallbacks(hiResRefreshRunnable)
     postDelayed(hiResRefreshRunnable, delayMs)
@@ -830,22 +948,234 @@ class InkCanvasView(
     if (pageTops.size < pdfPageCount || pageHeights.size < pdfPageCount) return
     val visibleTop = screenToWorldY(0f) - 400f
     val visibleBottom = screenToWorldY(height.toFloat()) + 400f
-    var requested = false
+    val visiblePages = mutableSetOf<Int>()
     for (i in 0 until pdfPageCount) {
       val top = pageTops[i]
       val bottom = top + pageHeights[i]
       if (bottom < visibleTop) continue
       if (top > visibleBottom) break
+      visiblePages.add(i)
       val cached = bitmapCache.get(i)
       val want = desiredBitmapWidth(i)
-      val needsUpgrade = cached == null || cached.isRecycled || want > cached.width * 1.06f + 16
-      if (!needsUpgrade) continue
-      val pending = synchronized(pendingPages) { pendingPages.contains(i) }
-      if (pending) continue
-      requestRenderPageAsync(i, want)
-      requested = true
+      val needsBaseUpgrade = cached == null || cached.isRecycled || want > cached.width * 1.06f + 16
+      if (needsBaseUpgrade) {
+        val pending = synchronized(pendingPages) { pendingPages.contains(i) }
+        if (!pending) requestRenderPageAsync(i, want)
+        // Wait for the base bitmap before computing its viewport tile.
+        continue
+      }
+      // Base bitmap is present, not recycled and at fit-to-width resolution.
+      updateHiResTileForPage(i, cached)
     }
-    if (requested) invalidate()
+    // Release tiles of pages that scrolled out of view (max 2 active pages kept).
+    val stalePages = hiResTiles.keys.filter { it !in visiblePages }
+    if (stalePages.isNotEmpty()) {
+      for (idx in stalePages) clearHiResTile(idx)
+      invalidate()
+    }
+  }
+
+  /**
+   * Layer 2 decision for one visible page: keep the current tile if it still covers
+   * the viewport at a sufficient pixel density, drop it when zoomed back to/below the
+   * base bitmap, otherwise request a fresh async render.
+   */
+  private fun updateHiResTileForPage(pageIndex: Int, baseBmp: Bitmap) {
+    val displayedWidth = pageWidthWorld * scale
+    val needsHiRes = width > 0 && height > 0 && displayedWidth > baseBmp.width * 1.08f
+    if (!needsHiRes) {
+      clearHiResTile(pageIndex)
+      return
+    }
+    val clip = computeHiResClipWorld(pageIndex) ?: run {
+      clearHiResTile(pageIndex)
+      return
+    }
+    val existing = hiResTiles[pageIndex]
+    if (existing != null && !existing.bitmap.isRecycled &&
+      existing.scaleAtRender >= scale * 0.96f &&
+      rectCovers(existing.worldRect, clip)
+    ) {
+      return
+    }
+    val pending = hiResPending[pageIndex]
+    if (pending != null && pending.token == hiResRequestToken[pageIndex] &&
+      pending.scale >= scale * 0.96f &&
+      rectCovers(pending.clip, clip)
+    ) {
+      return
+    }
+    requestHiResTileAsync(pageIndex, clip, scale)
+  }
+
+  /**
+   * World-space rect to render for page [pageIndex]: current viewport outset by 15% on
+   * every side (so small pen drags / flings never reveal a soft edge), clipped to the
+   * page's own bounds [0, pageTops[i], pageWidthWorld, pageTops[i] + pageHeights[i]].
+   */
+  private fun computeHiResClipWorld(pageIndex: Int): RectF? {
+    if (pageIndex < 0 || pageIndex >= pageTops.size || pageIndex >= pageHeights.size) return null
+    val pageTop = pageTops[pageIndex]
+    val pageBottom = pageTop + pageHeights[pageIndex]
+    val viewLeft = screenToWorldX(0f)
+    val viewTop = screenToWorldY(0f)
+    val viewRight = screenToWorldX(width.toFloat())
+    val viewBottom = screenToWorldY(height.toFloat())
+    if (viewRight <= viewLeft || viewBottom <= viewTop) return null
+    val marginX = (viewRight - viewLeft) * 0.15f
+    val marginY = (viewBottom - viewTop) * 0.15f
+    val left = max(0f, viewLeft - marginX)
+    val top = max(pageTop, viewTop - marginY)
+    val right = minOf(pageWidthWorld, viewRight + marginX)
+    val bottom = minOf(pageBottom, viewBottom + marginY)
+    if (right - left < 1f || bottom - top < 1f) return null
+    return RectF(left, top, right, bottom)
+  }
+
+  private fun rectCovers(outer: RectF, inner: RectF): Boolean =
+    outer.left <= inner.left + 1f &&
+      outer.top <= inner.top + 1f &&
+      outer.right >= inner.right - 1f &&
+      outer.bottom >= inner.bottom - 1f
+
+  /**
+   * Renders one viewport-local hi-res tile on the background executor under pdfLock.
+   *
+   * Coordinate mapping (must stay the exact inverse of onDraw drawing the tile bitmap
+   * into [HiResTile.worldRect] under canvas scale = [requestedScale]):
+   *   pdf (u, v)
+   *     -> world  wx = u * pageWidthWorld / pdfW
+   *               wy = pageTop + v * pageHeight / pdfH
+   *     -> tile   px = (wx - clip.left) * tileW / clipW
+   *               py = (wy - clip.top)  * tileH / clipH
+   * so the tile overlays the base bitmap and ink layer pixel-for-pixel with no ghosting.
+   */
+  private fun requestHiResTileAsync(pageIndex: Int, clip: RectF, requestedScale: Float) {
+    if (pdfRenderer == null || pageIndex < 0 || pageIndex >= pageTops.size || pageIndex >= pageHeights.size) return
+    if (width <= 0 || height <= 0) return
+    val pageTop = pageTops[pageIndex]
+    val pageHeight = pageHeights[pageIndex]
+    val clipW = max(1f, clip.width())
+    val clipH = max(1f, clip.height())
+    var tileW = ceil(clipW * requestedScale).toInt().coerceAtLeast(1)
+    var tileH = ceil(clipH * requestedScale).toInt().coerceAtLeast(1)
+    // Proportional clamp: longest side <= 1.4x the larger viewport side and total pixels
+    // <= maxHiResTilePixels (~6M px / ~24 MB). Still ~1:1 at 3x-5x zoom on common tablets.
+    val maxSide = ceil(max(width, height) * 1.4f).toInt().coerceAtLeast(1)
+    val longest = max(tileW, tileH)
+    var factor = 1f
+    if (longest > maxSide) factor = minOf(factor, maxSide / longest.toFloat())
+    val pixels = tileW.toDouble() * tileH.toDouble()
+    if (pixels > maxHiResTilePixels) {
+      factor = minOf(factor, sqrt(maxHiResTilePixels / pixels).toFloat())
+    }
+    if (factor < 1f) {
+      tileW = max(1, (tileW * factor).toInt())
+      tileH = max(1, (tileH * factor).toInt())
+    }
+    val tileClip = RectF(clip)
+    nextHiResToken += 1
+    val token = nextHiResToken
+    hiResRequestToken[pageIndex] = token
+    hiResPending[pageIndex] = HiResRequest(token, RectF(tileClip), requestedScale)
+    pdfExecutor.execute {
+      var rendered: Bitmap? = null
+      try {
+        synchronized(pdfLock) {
+          val renderer = pdfRenderer
+          if (renderer != null && pageIndex < renderer.pageCount) {
+            renderer.openPage(pageIndex).use { page ->
+              val pdfW = max(1, page.width).toFloat()
+              val pdfH = max(1, page.height).toFloat()
+              val tileScaleX = tileW / clipW
+              val tileScaleY = tileH / clipH
+              val matrix = Matrix()
+              matrix.setScale(
+                (pageWidthWorld / pdfW) * tileScaleX,
+                (pageHeight / pdfH) * tileScaleY,
+              )
+              // Translate so clip.left / clip.top land on tile pixel (0, 0).
+              matrix.postTranslate(
+                -tileClip.left * tileScaleX,
+                (pageTop - tileClip.top) * tileScaleY,
+              )
+              val bmp = Bitmap.createBitmap(tileW, tileH, Bitmap.Config.ARGB_8888)
+              bmp.eraseColor(Color.WHITE)
+              // RENDER_MODE_FOR_PRINT honors the Matrix at full target resolution with proper
+              // glyph anti-aliasing (RENDER_MODE_FOR_DISPLAY targets unscaled 1:1 previews and
+              // softens thin formula strokes once zoomed); same mode as the base layer so the
+              // tile seamlessly matches the base page's ink density.
+              page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+              rendered = bmp
+            }
+          }
+        }
+      } catch (_: OutOfMemoryError) {
+        // Tile allocation is hard-capped, but degrade gracefully (base bitmap still shows).
+        rendered?.recycle()
+        rendered = null
+      } catch (_: Exception) {
+        rendered?.recycle()
+        rendered = null
+      }
+      val bmp = rendered
+      post {
+        // UI thread from here: safe to install / recycle tiles.
+        if (hiResPending[pageIndex]?.token == token) hiResPending.remove(pageIndex)
+        if (bmp == null || bmp.isRecycled) return@post
+        val superseded = hiResRequestToken[pageIndex] != token
+        val layoutChanged = pdfRenderer == null ||
+          pageIndex >= pageTops.size || pageIndex >= pageHeights.size ||
+          abs(pageTops[pageIndex] - pageTop) > 0.5f ||
+          abs(pageHeights[pageIndex] - pageHeight) > 0.5f
+        if (superseded || layoutChanged) {
+          bmp.recycle()
+          return@post
+        }
+        // Swap in the new tile first, then recycle the old one — onDraw (main thread)
+        // only ever sees whole bitmaps, never a recycled one.
+        val old = hiResTiles.put(pageIndex, HiResTile(pageIndex, tileClip, requestedScale, bmp))
+        hiResTileStamps[pageIndex] = ++hiResTileClock
+        if (old != null && !old.bitmap.isRecycled) old.bitmap.recycle()
+        trimHiResTiles(keepPage = pageIndex)
+        invalidate()
+        // Viewport may have moved while this render was queued: let the debounced refresh
+        // decide whether this tile still covers the screen.
+        schedulePdfResolutionRefresh(60L)
+      }
+    }
+  }
+
+  /** UI thread only: keep at most MAX_HI_RES_TILE_PAGES tiles, dropping the oldest others. */
+  private fun trimHiResTiles(keepPage: Int) {
+    while (hiResTiles.size > MAX_HI_RES_TILE_PAGES) {
+      val victim = hiResTiles.keys
+        .filter { it != keepPage }
+        .minByOrNull { hiResTileStamps[it] ?: 0L } ?: break
+      clearHiResTile(victim)
+    }
+  }
+
+  /** UI thread only: removes one page's tile and recycles its bitmap (no draw references it). */
+  private fun clearHiResTile(pageIndex: Int) {
+    val tile = hiResTiles.remove(pageIndex) ?: return
+    hiResTileStamps.remove(pageIndex)
+    if (!tile.bitmap.isRecycled) tile.bitmap.recycle()
+  }
+
+  /** UI thread only: drops every tile (page switch / layout fix / closePdf). */
+  private fun clearAllHiResTiles() {
+    for (tile in hiResTiles.values) {
+      if (!tile.bitmap.isRecycled) tile.bitmap.recycle()
+    }
+    hiResTiles.clear()
+    hiResTileStamps.clear()
+  }
+
+  /** Invalidate in-flight tile renders; their results will be recycled when posted back. */
+  private fun discardHiResRequests() {
+    hiResPending.clear()
+    hiResRequestToken.clear()
   }
 
   private fun requestRenderPageAsync(index: Int, targetWidth: Int) {
@@ -882,6 +1212,10 @@ class InkCanvasView(
       } catch (_: Exception) {
         rendered?.recycle()
         rendered = null
+      } catch (_: OutOfMemoryError) {
+        // 底图也按内存预算封顶；极端情况下 OOM 也要降级为空占位而不是让 Activity 崩溃。
+        rendered?.recycle()
+        rendered = null
       }
       val bmp = rendered
       post {
@@ -902,6 +1236,9 @@ class InkCanvasView(
           val (anchorIdx, oldTop) = currentAnchor()
           pageHeights[index] = actualH
           rebuildPageTopsWithAnchor(anchorIdx, oldTop)
+          // Page geometry moved: viewport tiles mapped to the old geometry are stale.
+          clearAllHiResTiles()
+          discardHiResRequests()
           updateReportedPage()
         }
         bitmapCache.put(index, bmp)
@@ -913,8 +1250,11 @@ class InkCanvasView(
   fun closePdf() {
     zoomAnimator?.cancel()
     scroller.forceFinished(true)
+    flingActive = false
     removeCallbacks(hiResRefreshRunnable)
     renderTokens.clear()
+    clearAllHiResTiles()
+    discardHiResRequests()
     pdfExecutor.shutdownNow()
     synchronized(pdfLock) {
       bitmapCache.evictAll()
@@ -990,9 +1330,16 @@ class InkCanvasView(
       scroller.forceFinished(true)
       val target = newPage.coerceIn(1, pdfPageCount)
       pageNumber = target
-      val topY = pageTops[target - 1]
+      val topY = pageTops.getOrNull(target - 1)
+      if (topY == null) {
+        // 版面表缺失时退回按页适配，绝不让越界下标崩在切页手势上。
+        fitPdfToWidth()
+        invalidate()
+        return
+      }
       offsetY = 20f - topY * scale
       updateReportedPage()
+      schedulePdfResolutionRefresh(140L)
       invalidate()
       return
     }
@@ -1195,8 +1542,9 @@ class InkCanvasView(
       val visibleTop = screenToWorldY(0f) - 400f
       val visibleBottom = screenToWorldY(height.toFloat()) + 400f
       for (i in 0 until pdfPageCount) {
-        val top = pageTops[i]
-        val bottom = top + pageHeights[i]
+        val top = pageTops.getOrNull(i) ?: break
+        val height = pageHeights.getOrNull(i) ?: break
+        val bottom = top + height
         if (bottom < visibleTop) continue
         if (top > visibleBottom) break
         pageRectTmp.set(0f, top, pageWidthWorld, bottom)
@@ -1214,8 +1562,10 @@ class InkCanvasView(
         if (bmp != null && !bmp.isRecycled) {
           val bmpAspect = bmp.height.toFloat() / max(1, bmp.width).toFloat()
           val rectAspect = pageRectTmp.height() / max(1f, pageRectTmp.width())
+          var baseCoversFullPage = true
           if (abs(bmpAspect - rectAspect) > 0.05f) {
             // Safeguard: never stretch a page bitmap if layout height lags behind.
+            baseCoversFullPage = false
             val fit = minOf(
               pageRectTmp.width() / max(1, bmp.width).toFloat(),
               pageRectTmp.height() / max(1, bmp.height).toFloat(),
@@ -1225,15 +1575,23 @@ class InkCanvasView(
             val left = pageRectTmp.left + (pageRectTmp.width() - drawW) / 2f
             val topFit = pageRectTmp.top + (pageRectTmp.height() - drawH) / 2f
             hintRectTmp.set(left, topFit, left + drawW, topFit + drawH)
-            canvas.drawBitmap(bmp, null, hintRectTmp, null)
+            canvas.drawBitmap(bmp, null, hintRectTmp, pdfBitmapPaint)
           } else {
-            canvas.drawBitmap(bmp, null, pageRectTmp, null)
+            canvas.drawBitmap(bmp, null, pageRectTmp, pdfBitmapPaint)
           }
-          // Zoomed in / rotated past the cached bitmap's resolution: upgrade after the gesture settles.
-          val want = desiredBitmapWidth(i)
-          if (want > bmp.width * 1.12f + 24) {
-            val pending = synchronized(pendingPages) { pendingPages.contains(i) }
-            if (!pending) schedulePdfResolutionRefresh()
+          // Layer 2: viewport-local hi-res tile overlaid on the base bitmap. Its worldRect
+          // is in world coordinates, so it stays glued to the page during pinch/pan, and
+          // desktop annotations + ink are drawn afterwards (always on top of the PDF).
+          if (baseCoversFullPage) {
+            val tile = hiResTiles[i]
+            if (tile != null && !tile.bitmap.isRecycled) {
+              canvas.drawBitmap(tile.bitmap, null, tile.worldRect, pdfBitmapPaint)
+            }
+          }
+          // Displayed wider than the base bitmap (zoomed in / high-density screen):
+          // after the gesture settles the debounced pass renders a fresh viewport tile.
+          if (pageWidthWorld * scale > bmp.width * 1.08f) {
+            schedulePdfResolutionRefresh(140L)
           }
         } else {
           val want = desiredBitmapWidth(i)
@@ -1246,7 +1604,7 @@ class InkCanvasView(
             requestRenderPageAsync(i, want)
           }
         }
-        drawDesktopAnnotationsForPage(canvas, i + 1, top, pageHeights[i])
+        drawDesktopAnnotationsForPage(canvas, i + 1, top, height)
       }
     } else {
       drawDesktopAnnotationsForPage(canvas, pageNumber, 0f, pageWidthWorld * defaultAspect)
@@ -1675,7 +2033,11 @@ class InkCanvasView(
           panHorizontalUnlocked = false
           // Keep the parked horizontal position (no re-centering); only double-tap /
           // fitPdfToWidth() re-centers the page. Persist the viewport for next open.
-          if (pdfRenderer != null) saveViewportState()
+          if (pdfRenderer != null) {
+            saveViewportState()
+            // Pan settled: refresh the zoomed viewport slice after a short debounce.
+            schedulePdfResolutionRefresh(140L)
+          }
           return true
         }
         if (effectiveTool == Tool.ERASER) {
@@ -1898,6 +2260,11 @@ class InkCanvasView(
    * in read-only mode so desktop handwriting & highlights overlay cleanly on the
    * Android native PDF canvas without mutating either format.
    */
+  /** 热复用场景（从 WebView 划词页切回原生手写）重新加载桌面/划词侧新增的高亮与批注。 */
+  fun reloadDesktopAnnotations() {
+    loadDesktopAnnotationsAsync()
+  }
+
   private fun loadDesktopAnnotationsAsync() {
     if (docId.isBlank()) return
     pdfExecutor.execute {
@@ -2030,5 +2397,15 @@ class InkCanvasView(
         }
       }
     }
+  }
+
+  companion object {
+    /** Shared with NativeInkActivity / MainActivity so the three Activities never drift. */
+    const val PREFS_INK = "noteforge_ink_prefs"
+    /** One-shot page-jump contract written by MainActivity.openInkWithPdfAtPage (reader → native ink). */
+    const val KEY_PENDING_FORCE_PAGE_DOC = "pending_force_page_doc"
+    const val KEY_PENDING_FORCE_PAGE_NUM = "pending_force_page_num"
+    /** At most 2 pages hold a hi-res viewport tile at once (~24 MB each worst case). */
+    private const val MAX_HI_RES_TILE_PAGES = 2
   }
 }

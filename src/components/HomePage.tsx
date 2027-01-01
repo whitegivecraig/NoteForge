@@ -229,7 +229,19 @@ export function HomePage({
   onToast,
 }: HomePageProps) {
   const nowMs = now ?? Date.now();
-  const webShortcuts = useMemo(() => loadWebBookmarks().slice(0, 6), []);
+  const [webHubSyncTick, setWebHubSyncTick] = useState(0);
+  useEffect(() => {
+    const onUserStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ ids?: string[] }>).detail;
+      const ids = detail?.ids;
+      if (Array.isArray(ids) && ids.includes("web-hub")) {
+        setWebHubSyncTick((n) => n + 1);
+      }
+    };
+    window.addEventListener("nf-user-state-changed", onUserStateChanged);
+    return () => window.removeEventListener("nf-user-state-changed", onUserStateChanged);
+  }, []);
+  const webShortcuts = useMemo(() => loadWebBookmarks().slice(0, 6), [webHubSyncTick]);
 
   // 行内绑定面板：当前展开的时段 id / 是否正在保存
   const [bindingSlotId, setBindingSlotId] = useState<string | null>(null);
@@ -1751,10 +1763,13 @@ export function HomePage({
                   {vocabToday.due}
                 </p>
               </div>
-              <div className="min-w-0">
-                <p className="truncate text-meta text-ink-400">新词</p>
+              <div
+                className="min-w-0"
+                title={`词库还有 ${vocabToday.newWords} 个新词没背，按每日目标（${vocabToday.dailyGoal} 词）逐日解锁`}
+              >
+                <p className="truncate text-meta text-ink-400">今日新词</p>
                 <p className="font-mono text-body font-bold leading-tight text-ink-900">
-                  {vocabToday.newWords}
+                  {vocabToday.todayNew}
                 </p>
               </div>
               <div className="min-w-0">
@@ -1778,7 +1793,7 @@ export function HomePage({
                     setActiveChip(chip.key);
                     onStartVocab();
                   }}
-                  title="进入单词本开始背词"
+                  title="进入英语学习：背单词与英文精读"
                   className={`chip border transition ${
                     active
                       ? "border-emerald-600/30 bg-emerald-600/10 text-emerald-800"
@@ -1800,14 +1815,14 @@ export function HomePage({
               className="btn-primary w-full !min-h-[44px] !px-3 !py-2 text-body"
             >
               <PlayIcon className="h-4 w-4" />
-              开始背单词
+              进入英语学习
             </button>
             <p className="mt-1.5 text-center text-meta text-ink-400">
               {vocabToday.remaining > 0
                 ? `今日还差 ${vocabToday.remaining} 词达标`
-                : vocabToday.todayPlan > 0
-                  ? "今日计划已完成，可继续加练"
-                  : "还没有单词卡，先去闪卡页导入单词"}
+                : vocabToday.total === 0
+                  ? "还没有单词卡，先去闪卡页导入单词"
+                  : "今日计划已完成，明天继续解锁新词"}
             </p>
           </div>
         </section>

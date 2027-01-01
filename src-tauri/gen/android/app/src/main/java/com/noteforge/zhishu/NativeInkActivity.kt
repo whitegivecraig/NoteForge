@@ -1,10 +1,13 @@
 package com.noteforge.zhishu
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.util.TypedValue
@@ -13,10 +16,13 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -28,10 +34,10 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
  * Fullscreen native Kotlin handwriting activity (TouchNotes-style shell).
@@ -48,6 +54,13 @@ class NativeInkActivity : AppCompatActivity() {
     const val PREFS_INK = "noteforge_ink_prefs"
     /** v1.2.0 划词：原生手写页把「打开划词阅读器」的请求写在这里，MainActivity.onResume 读取并转交 WebView。 */
     const val KEY_PENDING_SELECT_READER = "pending_select_reader_json"
+    /**
+     * v2.4.x：APK 划词 WebView 的左侧笔栏（与原生手写页同一套 UI）点击笔 / 线宽 / 颜色后，
+     * MainActivity.openInkWithPdfAtPagePreset 写入的一次性预置；onCreate / onNewIntent / onResume 消费后立即删除。
+     */
+    const val KEY_PENDING_TOOL = "pending_ink_tool"
+    const val KEY_PENDING_COLOR = "pending_ink_color"
+    const val KEY_PENDING_WIDTH = "pending_ink_width"
     private const val PREFS_HARNESS_BRIDGE = "noteforge_harness_bridge"
     private const val KEY_CUSTOM_STYLUS_KEYCODE = "custom_stylus_keycode"
     private const val KEY_CUSTOM_STYLUS_SCANCODE = "custom_stylus_scancode"
@@ -75,6 +88,8 @@ class NativeInkActivity : AppCompatActivity() {
 
   private lateinit var inkView: InkCanvasView
   private var refreshRailFn: ((InkCanvasView.Tool) -> Unit)? = null
+  /** 划词页笔栏预设落到原生手写页：只覆盖传入的非空项（工具 / 颜色 / 线宽），其余保持当前选择。 */
+  private var applyRailSelectionFn: ((InkCanvasView.Tool?, Int?, Float?) -> Unit)? = null
   private var currentPage = 1
   private var totalPages = 0
   private var docId: String = "default"
@@ -83,6 +98,20 @@ class NativeInkActivity : AppCompatActivity() {
   private var railUndoBtn: TextView? = null
   private var railRedoBtn: TextView? = null
   private var railClearBtn: TextView? = null
+  // v2.4.x 笔盒：左栏当前选中的工具 / 颜色 / 线宽（跨文档记住上次用笔，笔盒选中与高亮都读这里）。
+  private var railTool: InkCanvasView.Tool = InkCanvasView.Tool.PEN
+  private var railColor: Int = Color.parseColor("#142238")
+  private var railWidth: Float = 4f
+  private var railRefresh: (() -> Unit)? = null
+
+  private class ToolRailButton(
+    val tool: InkCanvasView.Tool,
+    val root: LinearLayout,
+    val icon: ImageView,
+    val label: TextView,
+  )
+  /** 左侧「划词」防连点：第一次点击触发后立即置位，避免连点写两次载荷 / finish 两次。 */
+  private var selectReaderRequested = false
 
   // Stylus barrel-button capture state (single-shot key capture from settings dialog)
   private var capturingStylusKey = false
@@ -96,7 +125,8 @@ class NativeInkActivity : AppCompatActivity() {
     Color.parseColor("#3D5D82"),
     Color.parseColor("#F59E0B"),
   )
-  private val penWidths = listOf(2.5f, 4.5f, 8.5f)
+  // 与 WebView 阅读器左侧笔栏（线宽 2 / 4 / 8）及划词页笔栏预置对齐。
+  private val penWidths = listOf(2f, 4f, 8f)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     val paperColor = Color.parseColor("#F4F0E8")
@@ -105,6 +135,12 @@ class NativeInkActivity : AppCompatActivity() {
       navigationBarStyle = SystemBarStyle.light(paperColor, paperColor),
     )
     super.onCreate(savedInstanceState)
+
+    // Android 14+ 打开本页不播默认转场动画：从 WebView 划词页切回原生手写时无跳闪。
+    // （API 34 的 overrideActivityTransition 需在栈顶的 Activity 自己声明才会生效。）
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+    }
 
     docId = intent.getStringExtra(EXTRA_DOC_ID) ?: "default"
     val title = intent.getStringExtra(EXTRA_TITLE) ?: "手写演算本"
@@ -123,26 +159,6 @@ class NativeInkActivity : AppCompatActivity() {
       )
       view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
       WindowInsetsCompat.CONSUMED
-    }
-
-    val zoomLabel = TextView(this).apply {
-      text = "100%"
-      textSize = 12f
-      setTextColor(Color.parseColor("#334155"))
-      typeface = Typeface.MONOSPACE
-      setPadding(dp(10), dp(4), dp(10), dp(4))
-      background = pillBg(Color.WHITE, Color.parseColor("#1A142238"))
-      setOnClickListener { inkView.resetView() }
-    }
-
-    val pageLabel = TextView(this).apply {
-      text = "第 $currentPage 页"
-      textSize = 12f
-      typeface = Typeface.DEFAULT_BOLD
-      setTextColor(Color.parseColor("#334155"))
-      setPadding(dp(8), dp(4), dp(8), dp(4))
-      background = pillBg(Color.WHITE, Color.parseColor("#1A142238"))
-      setOnClickListener { showJumpPageDialog() }
     }
 
     val undoBtn = iconTextBtn("↶", "撤销") { inkView.undo() }
@@ -168,14 +184,14 @@ class NativeInkActivity : AppCompatActivity() {
       visibility = View.GONE
     }
 
+    // v2.4.x：顶栏不再显示缩放百分比与页码胶囊；页码与书签统一收进左下角折叠控件。
+    var refreshPageControls: (() -> Unit)? = null
     inkView = InkCanvasView(
       context = this,
       docId = docId,
       pageNumber = currentPage,
       pdfPath = pdfPath,
-      onScaleChanged = { scale ->
-        zoomLabel.text = "${(scale * 100f).roundToInt()}%"
-      },
+      onScaleChanged = { /* 缩放百分比不再显示 */ },
       onHistoryChanged = { canUndo, canRedo ->
         undoBtn.alpha = if (canUndo) 1f else 0.35f
         redoBtn.alpha = if (canRedo) 1f else 0.35f
@@ -191,9 +207,11 @@ class NativeInkActivity : AppCompatActivity() {
         palmBadge.text = "防误触已开启"
       },
       onPdfMetaChanged = { curPage, count ->
+        val prevPage = currentPage
         currentPage = curPage
         totalPages = count
-        pageLabel.text = "$currentPage / $totalPages"
+        if (curPage != prevPage) saveNativeReadingPage(curPage)
+        refreshPageControls?.invoke()
       },
     )
 
@@ -279,27 +297,6 @@ class NativeInkActivity : AppCompatActivity() {
       }
       actionsRow.addView(palmBadge)
       actionsRow.addView(spacer(dp(6)))
-      actionsRow.addView(zoomLabel)
-      actionsRow.addView(spacer(dp(6)))
-
-      val prevPageBtn = smallNavBtn("‹") {
-        if (currentPage > 1) {
-          currentPage -= 1
-          pageLabel.text = if (totalPages > 0) "$currentPage / $totalPages" else "第 $currentPage 页"
-          inkView.switchPage(currentPage)
-        }
-      }
-      val nextPageBtn = smallNavBtn("›") {
-        if (totalPages == 0 || currentPage < totalPages) {
-          currentPage += 1
-          pageLabel.text = if (totalPages > 0) "$currentPage / $totalPages" else "第 $currentPage 页"
-          inkView.switchPage(currentPage)
-        }
-      }
-      actionsRow.addView(prevPageBtn)
-      actionsRow.addView(pageLabel)
-      actionsRow.addView(nextPageBtn)
-      actionsRow.addView(spacer(dp(6)))
       actionsRow.addView(undoBtn)
       actionsRow.addView(redoBtn)
       actionsRow.addView(spacer(dp(4)))
@@ -356,6 +353,303 @@ class NativeInkActivity : AppCompatActivity() {
       )
     }
 
+    // ---- v2.4.x：左下角「页码 · 书签」折叠控件（与 APK 划词 WebView 阅读器同款）----
+    // 平时折叠为一个胶囊按钮贴在画布左下角，点击才展开页码跳转与书签入口。
+    var trayOpen = false
+    var bookmarks: MutableList<Int> = loadNativeBookmarks()
+
+    val trayToggle = TextView(this).apply {
+      textSize = 12f
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+      setPadding(dp(14), 0, dp(14), 0)
+      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
+      elevation = dp(4).toFloat()
+    }
+
+    val pagerRow = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      background = pillBg(Color.WHITE, Color.parseColor("#1A142238"))
+      setPadding(dp(2), dp(1), dp(2), dp(1))
+    }
+    val prevPageBtn = smallNavBtn("‹") {}
+    prevPageBtn.contentDescription = "上一页"
+    val pageInput = EditText(this).apply {
+      inputType = InputType.TYPE_CLASS_NUMBER
+      textSize = 12f
+      typeface = Typeface.MONOSPACE
+      setTextColor(Color.parseColor("#334155"))
+      gravity = Gravity.CENTER
+      background = null
+      setPadding(0, 0, 0, 0)
+      layoutParams = LinearLayout.LayoutParams(dp(40), dp(26))
+      isSingleLine = true
+      imeOptions = EditorInfo.IME_ACTION_DONE
+      setSelectAllOnFocus(true)
+    }
+    val totalPagesLabel = TextView(this).apply {
+      textSize = 12f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor("#334155"))
+      setPadding(dp(2), 0, dp(2), 0)
+    }
+    val nextPageBtn = smallNavBtn("›") {}
+    nextPageBtn.contentDescription = "下一页"
+    pagerRow.addView(prevPageBtn)
+    pagerRow.addView(pageInput)
+    pagerRow.addView(totalPagesLabel)
+    pagerRow.addView(nextPageBtn)
+
+    val bookmarkBtn = TextView(this).apply {
+      textSize = 12f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor("#334155"))
+      gravity = Gravity.CENTER
+      background = pillBg(Color.WHITE, Color.parseColor("#1A142238"))
+    }
+
+    val trayPanel = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      visibility = View.GONE
+      background = GradientDrawable().apply {
+        cornerRadius = dp(12).toFloat()
+        setColor(Color.parseColor("#FAF7F0"))
+        setStroke(1, Color.parseColor("#1A142238"))
+      }
+      setPadding(dp(8), dp(8), dp(8), dp(8))
+      elevation = dp(4).toFloat()
+    }
+    trayPanel.addView(
+      pagerRow,
+      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)).apply { bottomMargin = dp(6) },
+    )
+    trayPanel.addView(
+      bookmarkBtn,
+      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)),
+    )
+
+    val trayColumn = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.START
+    }
+    trayColumn.addView(
+      trayPanel,
+      LinearLayout.LayoutParams(dp(164), ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) },
+    )
+    trayColumn.addView(trayToggle)
+    canvasHolder.addView(
+      trayColumn,
+      FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        Gravity.BOTTOM or Gravity.START,
+      ).apply {
+        leftMargin = dp(8)
+        bottomMargin = dp(12)
+      },
+    )
+
+    fun jumpToPage(target: Int) {
+      val maxPage = if (totalPages > 0) totalPages else max(1, target)
+      val page = target.coerceIn(1, maxPage)
+      currentPage = page
+      inkView.switchPage(page)
+      saveNativeReadingPage(page)
+      refreshPageControls?.invoke()
+    }
+
+    fun refreshBookmarkBtn() {
+      bookmarkBtn.text = if (bookmarks.isNotEmpty()) "书签 ${bookmarks.size}" else "书签"
+    }
+
+    fun refreshTrayToggle() {
+      if (trayOpen) {
+        trayToggle.text = "页码 · 书签 ▾"
+        trayToggle.setTextColor(Color.WHITE)
+        trayToggle.background = capsuleBg(Color.parseColor("#142238"), Color.TRANSPARENT)
+      } else {
+        trayToggle.text = "页码 · 书签 ▴"
+        trayToggle.setTextColor(Color.parseColor("#334155"))
+        trayToggle.background = capsuleBg(Color.parseColor("#F7FFFFFF"), Color.parseColor("#1F142238"))
+      }
+    }
+
+    var applyingPageInput = false
+    fun applyPageInput() {
+      if (applyingPageInput) return
+      applyingPageInput = true
+      try {
+        val raw = pageInput.text.toString().trim().toIntOrNull()
+        if (raw == null) {
+          pageInput.setText(currentPage.toString())
+          return
+        }
+        val target = if (totalPages > 0) raw.coerceIn(1, totalPages) else max(1, raw)
+        pageInput.setText(target.toString())
+        if (target != currentPage) jumpToPage(target)
+        pageInput.clearFocus()
+        try {
+          val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+          imm.hideSoftInputFromWindow(pageInput.windowToken, 0)
+        } catch (_: Exception) {
+        }
+      } finally {
+        applyingPageInput = false
+      }
+    }
+
+    fun setTrayOpen(open: Boolean) {
+      trayOpen = open
+      trayPanel.visibility = if (open) View.VISIBLE else View.GONE
+      refreshTrayToggle()
+      if (!open) pageInput.clearFocus()
+    }
+
+    fun refreshPageState() {
+      val total = totalPages
+      pagerRow.visibility = if (total > 1) View.VISIBLE else View.GONE
+      totalPagesLabel.text = "/ $total"
+      pageInput.setText(currentPage.toString())
+      val hasPrev = currentPage > 1
+      prevPageBtn.isEnabled = hasPrev
+      prevPageBtn.alpha = if (hasPrev) 1f else 0.35f
+      val hasNext = total > 0 && currentPage < total
+      nextPageBtn.isEnabled = hasNext
+      nextPageBtn.alpha = if (hasNext) 1f else 0.35f
+    }
+
+    fun showBookmarksDialog() {
+      var dialog: AlertDialog? = null
+      val content = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(8), dp(20), dp(4))
+      }
+      val toggleBtn = TextView(this).apply {
+        textSize = 12.5f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        background = pillBg(Color.parseColor("#142238"), Color.TRANSPARENT)
+        setPadding(dp(8), dp(9), dp(8), dp(9))
+      }
+      val hint = TextView(this).apply {
+        textSize = 12f
+        setTextColor(Color.parseColor("#64748B"))
+        setPadding(0, dp(10), 0, dp(6))
+      }
+      val rowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+      fun jumpFromDialog(page: Int) {
+        dialog?.dismiss()
+        setTrayOpen(false)
+        jumpToPage(page)
+      }
+
+      fun render() {
+        val cur = currentPage
+        val hasCur = bookmarks.contains(cur)
+        toggleBtn.text = if (hasCur) "移除第 $cur 页书签" else "给第 $cur 页加书签"
+        rowsBox.removeAllViews()
+        if (bookmarks.isEmpty()) {
+          hint.text = "还没有书签"
+        } else {
+          hint.text = "点页码跳转"
+          for (p in bookmarks.toList()) {
+            val row = LinearLayout(this).apply {
+              orientation = LinearLayout.HORIZONTAL
+              gravity = Gravity.CENTER_VERTICAL
+              layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+              ).apply { bottomMargin = dp(6) }
+            }
+            val pageView = TextView(this).apply {
+              text = "第 $p 页"
+              textSize = 12.5f
+              typeface = Typeface.DEFAULT_BOLD
+              setTextColor(Color.parseColor("#334155"))
+              gravity = Gravity.CENTER
+              background = pillBg(Color.WHITE, Color.parseColor("#1A142238"))
+              setPadding(dp(8), dp(8), dp(8), dp(8))
+              layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+              setOnClickListener { jumpFromDialog(p) }
+            }
+            val removeView = TextView(this).apply {
+              text = "移除"
+              textSize = 12f
+              setTextColor(Color.parseColor("#A8422D"))
+              gravity = Gravity.CENTER
+              setPadding(dp(10), dp(8), dp(10), dp(8))
+              setOnClickListener {
+                bookmarks.remove(p)
+                saveNativeBookmarks(bookmarks)
+                refreshBookmarkBtn()
+                render()
+              }
+            }
+            row.addView(pageView)
+            row.addView(removeView)
+            rowsBox.addView(row)
+          }
+        }
+      }
+
+      toggleBtn.setOnClickListener {
+        val cur = currentPage
+        if (bookmarks.contains(cur)) {
+          bookmarks.remove(cur)
+        } else {
+          bookmarks.add(cur)
+          bookmarks.sort()
+        }
+        saveNativeBookmarks(bookmarks)
+        refreshBookmarkBtn()
+        render()
+      }
+      content.addView(toggleBtn)
+      content.addView(hint)
+      content.addView(
+        ScrollView(this).apply {
+          addView(
+            rowsBox,
+            FrameLayout.LayoutParams(
+              ViewGroup.LayoutParams.MATCH_PARENT,
+              ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+          )
+        },
+      )
+      render()
+      dialog = AlertDialog.Builder(this)
+        .setTitle("书签")
+        .setView(content)
+        .setNegativeButton("关闭", null)
+        .show()
+    }
+
+    trayToggle.setOnClickListener { setTrayOpen(!trayOpen) }
+    prevPageBtn.setOnClickListener { jumpToPage(currentPage - 1) }
+    nextPageBtn.setOnClickListener { jumpToPage(currentPage + 1) }
+    pageInput.setOnEditorActionListener { _, actionId, _ ->
+      if (actionId == EditorInfo.IME_ACTION_DONE) {
+        applyPageInput()
+        true
+      } else {
+        false
+      }
+    }
+    pageInput.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) applyPageInput() }
+    bookmarkBtn.setOnClickListener {
+      setTrayOpen(false)
+      showBookmarksDialog()
+    }
+
+    refreshBookmarkBtn()
+    refreshTrayToggle()
+    refreshPageControls = { refreshPageState() }
+    refreshPageState()
+
     body.addView(rail)
     body.addView(railDivider)
     body.addView(canvasHolder)
@@ -364,6 +658,8 @@ class NativeInkActivity : AppCompatActivity() {
     root.addView(divider)
     root.addView(body)
     setContentView(root)
+    // v2.4.x：从划词页左侧笔栏点笔 / 线宽 / 颜色回跳时，应用一次性预置（普通进入时为空，无副作用）。
+    consumePendingInkPreset()
   }
 
   /**
@@ -478,6 +774,57 @@ class NativeInkActivity : AppCompatActivity() {
     dialog.show()
   }
 
+  override fun onResume() {
+    super.onResume()
+    // 从 WebView 划词页切回保活的原生手写页时复位防连点标记，允许再次切回划词。
+    selectReaderRequested = false
+    // 保活实例被 REORDER_TO_FRONT 拉回时 onNewIntent / onResume 均可能先到，消费一次即删，重复调用无副作用。
+    consumePendingInkPreset()
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    selectReaderRequested = false
+    val newDocId = intent.getStringExtra(EXTRA_DOC_ID) ?: ""
+    val newPdfPath = intent.getStringExtra(EXTRA_PDF_PATH)?.takeIf { it.isNotBlank() }
+    val requestedPage = max(1, intent.getIntExtra(EXTRA_PAGE, currentPage))
+
+    // 同一文档保活命中：不重建视图树、不重新打开 PdfRenderer，仅按强制落页契约切页并刷新划词高亮。
+    if (newDocId == docId && newPdfPath == pdfPath && ::inkView.isInitialized) {
+      val prefs = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+      val forceDoc = prefs.getString(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC, null)
+      val forceNum = prefs.getInt(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM, 0)
+      if (forceDoc == docId && forceNum > 0) {
+        prefs.edit()
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC)
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM)
+          .apply()
+        inkView.switchPage(forceNum)
+      } else if (requestedPage != currentPage && intent.hasExtra(EXTRA_PAGE)) {
+        // 仅在有显式页码且不同于当前页时同步
+        inkView.switchPage(requestedPage)
+      }
+      inkView.reloadDesktopAnnotations()
+      // 划词页左侧笔栏带预置回跳（笔 / 线宽 / 颜色）：先同步原生页选中态与实际画笔。
+      consumePendingInkPreset()
+      return
+    }
+
+    // 切换了另一本不同文档：安全销毁当前实例并按新文档重新启动。
+    val reopen = Intent(intent).apply {
+      flags = flags and Intent.FLAG_ACTIVITY_REORDER_TO_FRONT.inv()
+    }
+    finish()
+    startActivity(reopen)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+    } else {
+      @Suppress("DEPRECATION")
+      overridePendingTransition(0, 0)
+    }
+  }
+
   override fun onPause() {
     super.onPause()
     if (::inkView.isInitialized) {
@@ -495,30 +842,43 @@ class NativeInkActivity : AppCompatActivity() {
 
   /**
    * 左侧笔栏（48dp 竖栏），与 WebView 阅读器的「手写工具栏」同一套顺序与样式：
-   * 「划词」→ 笔 / 荧 / 擦 → 线宽 → 颜色 → 撤销 / 重做 / 清空。
+   * 「划词」→ 钢笔 / 荧光笔 / 橡皮擦（AI 图标 + 释义文字）→ 笔盒 → 线宽 → 颜色 → 撤销 / 重做 / 清空。
    * 外面包一层 ScrollView：手机横屏等短屏也能上下滑动点到全部控件。
    */
   private fun buildToolRail(): ScrollView {
-    var selectedTool = InkCanvasView.Tool.PEN
-    var selectedColor = penColors[0]
-    var selectedWidth = penWidths[1]
+    val prefs = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+    // v2.4.x 笔盒：恢复上次用笔（跨文档共享）；首次进入为 钢笔 / 墨黑 / 4。
+    val lastPen = InkPenBox.loadLast(prefs)
+    railTool = lastPen?.tool ?: InkCanvasView.Tool.PEN
+    railColor = lastPen?.let { InkPenBox.hexToColor(it.color) } ?: penColors[0]
+    railWidth = lastPen?.width ?: penWidths[1]
+    if (railTool != InkCanvasView.Tool.PEN) {
+      inkView.setTool(railTool)
+    }
+    inkView.setColor(railColor)
+    inkView.setStrokeWidth(railWidth)
 
-    val toolViews = mutableListOf<Pair<InkCanvasView.Tool, TextView>>()
+    val toolViews = mutableListOf<ToolRailButton>()
     val widthViews = mutableListOf<Pair<Float, View>>()
     val colorViews = mutableListOf<Pair<Int, View>>()
 
     fun refreshRail() {
-      for ((tool, view) in toolViews) {
-        val active = tool == selectedTool
-        view.background = if (active) {
+      for (item in toolViews) {
+        val active = item.tool == railTool
+        item.root.background = if (active) {
           pillBg(Color.parseColor("#142238"), Color.TRANSPARENT)
         } else {
           null
         }
-        view.setTextColor(if (active) Color.WHITE else Color.parseColor("#475569"))
+        if (active) {
+          item.icon.setColorFilter(Color.WHITE)
+        } else {
+          item.icon.clearColorFilter()
+        }
+        item.label.setTextColor(if (active) Color.WHITE else Color.parseColor("#64748B"))
       }
       for ((w, view) in widthViews) {
-        val active = w == selectedWidth
+        val active = kotlin.math.abs(w - railWidth) < 0.01f
         view.background = if (active) {
           pillBg(Color.WHITE, Color.parseColor("#33142238"))
         } else {
@@ -526,7 +886,7 @@ class NativeInkActivity : AppCompatActivity() {
         }
       }
       for ((c, view) in colorViews) {
-        val active = c == selectedColor
+        val active = c == railColor
         view.background = GradientDrawable().apply {
           shape = GradientDrawable.OVAL
           setColor(c)
@@ -534,9 +894,33 @@ class NativeInkActivity : AppCompatActivity() {
         }
       }
     }
+    railRefresh = { refreshRail() }
 
     refreshRailFn = { tool ->
-      selectedTool = tool
+      railTool = tool
+      persistRailSelection()
+      refreshRail()
+    }
+
+    // v2.4.x：划词 WebView 左侧笔栏与原生页同一套 UI；点笔 / 笔盒里的笔 / 线宽 / 颜色时经 bridge 带预置回跳，
+    // 这里按预置同步原生页的选中态与实际画笔（只应用非空项，保持其余选择不变）。
+    applyRailSelectionFn = { tool, color, width ->
+      if (tool != null && tool != railTool) {
+        railTool = tool
+        inkView.setTool(tool)
+      }
+      if (color != null) {
+        railColor = color
+        inkView.setColor(color)
+      }
+      if (width != null) {
+        val normalized = InkPenBox.normalizeWidth(width)
+        if (normalized != null) {
+          railWidth = normalized
+          inkView.setStrokeWidth(normalized)
+        }
+      }
+      persistRailSelection()
       refreshRail()
     }
 
@@ -570,28 +954,81 @@ class NativeInkActivity : AppCompatActivity() {
         addView(hairline())
       }
 
+      // v2.4.x：用 AI 生成的线稿图标 + 小字释义替换原来简陋的「笔 / 荧 / 擦」单字按钮。
       val tools = listOf(
-        InkCanvasView.Tool.PEN to "笔",
-        InkCanvasView.Tool.HIGHLIGHTER to "荧",
-        InkCanvasView.Tool.ERASER to "擦",
+        Triple(InkCanvasView.Tool.PEN, "钢笔", R.drawable.ic_penbox_pen),
+        Triple(InkCanvasView.Tool.HIGHLIGHTER, "荧光笔", R.drawable.ic_penbox_highlighter),
+        Triple(InkCanvasView.Tool.ERASER, "橡皮擦", R.drawable.ic_penbox_eraser),
       )
-      for ((tool, label) in tools) {
-        val btn = TextView(context).apply {
+      for ((tool, label, iconRes) in tools) {
+        val icon = ImageView(context).apply {
+          setImageResource(iconRes)
+          scaleType = ImageView.ScaleType.FIT_CENTER
+          layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+          importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val labelView = TextView(context).apply {
           text = label
-          textSize = 13f
+          textSize = 9f
           typeface = Typeface.DEFAULT_BOLD
           gravity = Gravity.CENTER
-          layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-            bottomMargin = dp(6)
+          includeFontPadding = false
+          setTextColor(Color.parseColor("#64748B"))
+          importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val btn = LinearLayout(context).apply {
+          orientation = LinearLayout.VERTICAL
+          gravity = Gravity.CENTER
+          contentDescription = label
+          isClickable = true
+          isFocusable = true
+          layoutParams = LinearLayout.LayoutParams(dp(40), dp(44)).apply {
+            bottomMargin = dp(5)
           }
+          addView(icon)
+          addView(labelView)
           setOnClickListener {
-            selectedTool = tool
+            railTool = tool
             inkView.setTool(tool)
+            persistRailSelection()
             refreshRail()
           }
         }
-        toolViews.add(tool to btn)
+        toolViews.add(ToolRailButton(tool, btn, icon, labelView))
         addView(btn)
+      }
+
+      // 笔盒入口：打开的文具盒图标 + 「笔盒」小字，点开可选用 / 自定义收藏笔。
+      run {
+        val boxIcon = ImageView(context).apply {
+          setImageResource(R.drawable.ic_penbox_box)
+          scaleType = ImageView.ScaleType.FIT_CENTER
+          layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+          importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val boxLabel = TextView(context).apply {
+          text = "笔盒"
+          textSize = 9f
+          typeface = Typeface.DEFAULT_BOLD
+          gravity = Gravity.CENTER
+          includeFontPadding = false
+          setTextColor(Color.parseColor("#64748B"))
+          importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val boxBtn = LinearLayout(context).apply {
+          orientation = LinearLayout.VERTICAL
+          gravity = Gravity.CENTER
+          contentDescription = "笔盒"
+          isClickable = true
+          isFocusable = true
+          layoutParams = LinearLayout.LayoutParams(dp(40), dp(44)).apply {
+            bottomMargin = dp(5)
+          }
+          addView(boxIcon)
+          addView(boxLabel)
+          setOnClickListener { showPenBoxDialog() }
+        }
+        addView(boxBtn)
       }
 
       addView(hairline())
@@ -611,8 +1048,9 @@ class NativeInkActivity : AppCompatActivity() {
           }
           addView(dot)
           setOnClickListener {
-            selectedWidth = w
+            railWidth = w
             inkView.setStrokeWidth(w)
+            persistRailSelection()
             refreshRail()
           }
         }
@@ -628,8 +1066,9 @@ class NativeInkActivity : AppCompatActivity() {
             bottomMargin = dp(10)
           }
           setOnClickListener {
-            selectedColor = c
+            railColor = c
             inkView.setColor(c)
+            persistRailSelection()
             refreshRail()
           }
         }
@@ -668,6 +1107,558 @@ class NativeInkActivity : AppCompatActivity() {
     }
   }
 
+  /** v2.4.x 笔盒：把当前选中的工具 / 颜色 / 线宽记为上次用笔（跨文档共享）。 */
+  private fun persistRailSelection() {
+    InkPenBox.saveLast(getSharedPreferences(PREFS_INK, MODE_PRIVATE), railTool, railColor, railWidth)
+  }
+
+  private fun widthLabel(w: Float): String =
+    if (kotlin.math.abs(w - kotlin.math.round(w)) < 0.05f) w.toInt().toString() else w.toString()
+
+  /** 选用一支笔盒里的笔：同步画笔与左栏高亮，并记住为上次用笔。 */
+  private fun applyInkPen(pen: InkPen) {
+    val color = InkPenBox.hexToColor(pen.color) ?: railColor
+    railTool = pen.tool
+    railColor = color
+    railWidth = pen.width
+    inkView.setTool(pen.tool)
+    inkView.setColor(color)
+    inkView.setStrokeWidth(pen.width)
+    persistRailSelection()
+    railRefresh?.invoke()
+    Toast.makeText(this, "已选用「${pen.name}」", Toast.LENGTH_SHORT).show()
+  }
+
+  /** 笔盒内的一支笔的笔迹预览（按工具 / 颜色 / 线宽画一条居中的短横线）。 */
+  private fun penPreviewView(pen: InkPen): FrameLayout {
+    val color = InkPenBox.hexToColor(pen.color) ?: Color.parseColor("#142238")
+    val strokeDp = when (pen.tool) {
+      InkCanvasView.Tool.HIGHLIGHTER -> (pen.width * 1.6f).coerceIn(3f, 15f)
+      InkCanvasView.Tool.ERASER -> 3f
+      else -> (pen.width * 1.2f).coerceIn(1.5f, 12f)
+    }
+    val thickness = dp(strokeDp)
+    val lineColor = when (pen.tool) {
+      InkCanvasView.Tool.HIGHLIGHTER -> Color.argb(150, Color.red(color), Color.green(color), Color.blue(color))
+      InkCanvasView.Tool.ERASER -> Color.parseColor("#94A3B8")
+      else -> color
+    }
+    return FrameLayout(this).apply {
+      layoutParams = LinearLayout.LayoutParams(dp(40), dp(22))
+      addView(
+        View(context).apply {
+          layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            thickness,
+            Gravity.CENTER,
+          ).apply {
+            marginStart = dp(3)
+            marginEnd = dp(3)
+          }
+          background = GradientDrawable().apply {
+            cornerRadius = thickness / 2f
+            setColor(lineColor)
+          }
+        },
+      )
+    }
+  }
+
+  /** 笔盒面板：列出收藏笔，点选即用；✎ 进入自定义编辑；底部可新建或收藏当前笔。 */
+  private fun showPenBoxDialog() {
+    val prefs = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+    var dialog: AlertDialog? = null
+    var pens: MutableList<InkPen> = InkPenBox.load(prefs)
+
+    val content = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(16), dp(8), dp(16), dp(4))
+    }
+    val listBox = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(0, dp(2), 0, dp(2))
+    }
+    val emptyHint = TextView(this).apply {
+      text = "笔盒是空的。点下方「＋ 新建笔」或「收藏当前笔」添加常用笔。"
+      textSize = 12f
+      setTextColor(Color.parseColor("#64748B"))
+      setPadding(dp(4), dp(16), dp(4), dp(16))
+    }
+    val footerHint = TextView(this).apply {
+      textSize = 11f
+      setTextColor(Color.parseColor("#64748B"))
+      setPadding(dp(2), dp(4), dp(2), dp(2))
+    }
+
+    val scroll = ScrollView(this).apply {
+      isVerticalScrollBarEnabled = false
+      layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        if (pens.size > 6) dp(360) else ViewGroup.LayoutParams.WRAP_CONTENT,
+      )
+      addView(listBox)
+    }
+
+    fun render() {
+      listBox.removeAllViews()
+      if (pens.isEmpty()) {
+        listBox.addView(emptyHint)
+      }
+      val activePen = InkPenBox.findMatching(pens, railTool, railColor, railWidth)
+      for (pen in pens) {
+        val active = activePen?.id == pen.id
+        val row = LinearLayout(this).apply {
+          orientation = LinearLayout.HORIZONTAL
+          gravity = Gravity.CENTER_VERTICAL
+          isClickable = true
+          background = if (active) {
+            pillBg(Color.WHITE, Color.parseColor("#33142238"))
+          } else {
+            pillBg(Color.TRANSPARENT, Color.TRANSPARENT)
+          }
+          setPadding(dp(8), dp(6), dp(2), dp(6))
+          layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+          ).apply { bottomMargin = dp(4) }
+        }
+        row.addView(penPreviewView(pen))
+        val textCol = LinearLayout(this).apply {
+          orientation = LinearLayout.VERTICAL
+          layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(8)
+          }
+        }
+        textCol.addView(
+          TextView(this).apply {
+            text = pen.name
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#142238"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+          },
+        )
+        textCol.addView(
+          TextView(this).apply {
+            text = "${pen.toolLabel} · 线宽 ${widthLabel(pen.width)} · ${pen.color}"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#64748B"))
+            maxLines = 1
+          },
+        )
+        row.addView(textCol)
+        if (active) {
+          row.addView(
+            TextView(this).apply {
+              text = "✓"
+              textSize = 13f
+              typeface = Typeface.DEFAULT_BOLD
+              setTextColor(Color.parseColor("#2F4F78"))
+              setPadding(dp(4), 0, dp(4), 0)
+            },
+          )
+        }
+        val editBtn = TextView(this).apply {
+          text = "✎"
+          contentDescription = "编辑 ${pen.name}"
+          textSize = 16f
+          gravity = Gravity.CENTER
+          setTextColor(Color.parseColor("#64748B"))
+          setPadding(dp(10), dp(6), dp(10), dp(6))
+          setOnClickListener {
+            dialog?.dismiss()
+            showPenEditorDialog(pen) { showPenBoxDialog() }
+          }
+        }
+        row.addView(editBtn)
+        row.setOnClickListener {
+          applyInkPen(pen)
+          dialog?.dismiss()
+        }
+        listBox.addView(row)
+      }
+      footerHint.text = if (pens.size >= InkPenBox.MAX_PENS) {
+        "笔盒已满（${pens.size}/${InkPenBox.MAX_PENS}），可点 ✎ 删除不用的笔。笔盒跨文档共享，划词页同步读取。"
+      } else {
+        "点选即用；点 ✎ 可自定义名称 / 工具 / 颜色 / 线宽。笔盒跨文档共享，划词页同步读取。"
+      }
+    }
+
+    content.addView(scroll)
+    val actions = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(0, dp(6), 0, dp(2))
+    }
+    val newBtn = TextView(this).apply {
+      text = "＋ 新建笔"
+      textSize = 12.5f
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+      setTextColor(Color.WHITE)
+      background = pillBg(Color.parseColor("#142238"), Color.TRANSPARENT)
+      layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
+      setOnClickListener {
+        dialog?.dismiss()
+        showPenEditorDialog(null) { showPenBoxDialog() }
+      }
+    }
+    val collectBtn = TextView(this).apply {
+      text = "收藏当前笔"
+      contentDescription = "把当前选中的工具、颜色、线宽收进笔盒"
+      textSize = 12.5f
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+      setTextColor(Color.parseColor("#334155"))
+      background = pillBg(Color.WHITE, Color.parseColor("#22142238"))
+      layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+      setOnClickListener {
+        pens = InkPenBox.load(prefs)
+        if (pens.size >= InkPenBox.MAX_PENS) {
+          Toast.makeText(this@NativeInkActivity, "笔盒最多 ${InkPenBox.MAX_PENS} 支，请先删除不用的笔", Toast.LENGTH_SHORT).show()
+          return@setOnClickListener
+        }
+        val existing = InkPenBox.findMatching(pens, railTool, railColor, railWidth)
+        if (existing != null) {
+          Toast.makeText(this@NativeInkActivity, "当前笔已在笔盒中：「${existing.name}」", Toast.LENGTH_SHORT).show()
+          return@setOnClickListener
+        }
+        val pen = InkPen(
+          id = "pen-${System.currentTimeMillis()}",
+          name = "${InkPenBox.toolLabel(railTool)} ${widthLabel(railWidth)}",
+          tool = railTool,
+          color = InkPenBox.intToHex(railColor),
+          width = InkPenBox.normalizeWidth(railWidth) ?: railWidth,
+        )
+        pens = (pens + pen).toMutableList()
+        InkPenBox.save(prefs, pens)
+        render()
+        Toast.makeText(this@NativeInkActivity, "已收藏当前笔：${pen.name}", Toast.LENGTH_SHORT).show()
+      }
+    }
+    actions.addView(newBtn)
+    actions.addView(collectBtn)
+    content.addView(actions)
+    content.addView(footerHint)
+
+    dialog = AlertDialog.Builder(this)
+      .setTitle("笔盒")
+      .setView(content)
+      .setNegativeButton("关闭", null)
+      .show()
+    render()
+  }
+
+  /** 笔盒的笔编辑对话框：名称、工具、颜色（预设色板 + 自定义色值）与线宽全部可改。 */
+  private fun showPenEditorDialog(existing: InkPen?, onDone: (() -> Unit)? = null) {
+    val prefs = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+    var tool = existing?.tool ?: railTool
+    var colorHex = existing?.color ?: InkPenBox.intToHex(railColor)
+    var width = existing?.width ?: (InkPenBox.normalizeWidth(railWidth) ?: 4f)
+
+    val content = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(18), dp(8), dp(18), dp(4))
+    }
+
+    fun sectionLabel(title: String): TextView = TextView(this).apply {
+      text = title
+      textSize = 11.5f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor("#64748B"))
+      setPadding(0, dp(10), 0, dp(4))
+    }
+
+    val nameInput = EditText(this).apply {
+      hint = "例如：${InkPenBox.toolLabel(tool)} ${widthLabel(width)}"
+      setText(existing?.name ?: "")
+      textSize = 14f
+      setTextColor(Color.parseColor("#142238"))
+      setHintTextColor(Color.parseColor("#94A3B8"))
+      isSingleLine = true
+      filters = arrayOf(android.text.InputFilter.LengthFilter(16))
+      setPadding(dp(10), dp(8), dp(10), dp(8))
+      background = pillBg(Color.WHITE, Color.parseColor("#22142238"))
+    }
+    content.addView(sectionLabel("名称"))
+    content.addView(nameInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+    // 工具选择：三枚带释义的胶囊
+    content.addView(sectionLabel("工具"))
+    val toolRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+    val toolChips = mutableListOf<Pair<InkCanvasView.Tool, TextView>>()
+    val toolChoices = listOf(
+      InkCanvasView.Tool.PEN to "钢笔",
+      InkCanvasView.Tool.HIGHLIGHTER to "荧光笔",
+      InkCanvasView.Tool.ERASER to "橡皮擦",
+    )
+    fun refreshToolChips() {
+      for ((t, v) in toolChips) {
+        val on = t == tool
+        v.background = pillBg(
+          if (on) Color.parseColor("#142238") else Color.WHITE,
+          if (on) Color.TRANSPARENT else Color.parseColor("#22142238"),
+        )
+        v.setTextColor(if (on) Color.WHITE else Color.parseColor("#475569"))
+      }
+    }
+    for ((t, label) in toolChoices) {
+      val chip = TextView(this).apply {
+        text = label
+        textSize = 12f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(dp(6), dp(8), dp(6), dp(8))
+        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
+        setOnClickListener {
+          tool = t
+          refreshToolChips()
+        }
+      }
+      toolChips.add(t to chip)
+      toolRow.addView(chip)
+    }
+    content.addView(toolRow)
+    refreshToolChips()
+
+    // 颜色：预设色板 + 自定义色值输入
+    content.addView(sectionLabel("颜色"))
+    val swatchRow = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+    val swatchBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+    val swatchViews = mutableListOf<Pair<String, View>>()
+    val hexInput = EditText(this).apply {
+      setText(colorHex)
+      textSize = 12.5f
+      typeface = Typeface.MONOSPACE
+      setTextColor(Color.parseColor("#334155"))
+      hint = "#RRGGBB"
+      setHintTextColor(Color.parseColor("#94A3B8"))
+      isSingleLine = true
+      filters = arrayOf(android.text.InputFilter.LengthFilter(7))
+      setPadding(dp(8), dp(6), dp(8), dp(6))
+      background = pillBg(Color.WHITE, Color.parseColor("#22142238"))
+    }
+    fun refreshSwatches() {
+      for ((hex, view) in swatchViews) {
+        val on = hex == colorHex
+        view.background = GradientDrawable().apply {
+          shape = GradientDrawable.OVAL
+          setColor(InkPenBox.hexToColor(hex) ?: Color.BLACK)
+          setStroke(if (on) dp(3) else dp(1), if (on) Color.parseColor("#142238") else Color.parseColor("#22000000"))
+        }
+      }
+    }
+    var updatingHex = false
+    for (hex in InkPenBox.COLORS) {
+      val swatch = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+          marginEnd = dp(8)
+          topMargin = dp(4)
+          bottomMargin = dp(4)
+        }
+        setOnClickListener {
+          colorHex = hex
+          updatingHex = true
+          hexInput.setText(hex)
+          hexInput.setSelection(hexInput.text.length)
+          updatingHex = false
+          refreshSwatches()
+        }
+      }
+      swatchViews.add(hex to swatch)
+      swatchBox.addView(swatch)
+    }
+    swatchRow.addView(swatchBox)
+    content.addView(swatchRow)
+    content.addView(
+      hexInput,
+      LinearLayout.LayoutParams(dp(120), ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) },
+    )
+    hexInput.addTextChangedListener(object : android.text.TextWatcher {
+      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+      override fun afterTextChanged(s: android.text.Editable?) {
+        if (updatingHex) return
+        val normalized = InkPenBox.normalizeHex(s?.toString())
+        if (normalized != null) {
+          colorHex = normalized
+          refreshSwatches()
+        }
+      }
+    })
+    refreshSwatches()
+
+    // 线宽：预设档位 + 自定义数值（保留已有自定义值）
+    content.addView(sectionLabel("线宽（${widthLabel(width)}）"))
+    val widthRow = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+    val widthBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+    val widthChips = mutableListOf<Pair<Float, TextView>>()
+    val widthChoices = (InkPenBox.WIDTHS + listOf(width)).map { InkPenBox.normalizeWidth(it) ?: it }.distinct().sorted()
+    val widthTitle = content.getChildAt(content.childCount - 1) as TextView
+    fun refreshWidthChips() {
+      for ((w, v) in widthChips) {
+        val on = kotlin.math.abs(w - width) < 0.01f
+        v.background = pillBg(
+          if (on) Color.parseColor("#142238") else Color.WHITE,
+          if (on) Color.TRANSPARENT else Color.parseColor("#22142238"),
+        )
+        v.setTextColor(if (on) Color.WHITE else Color.parseColor("#475569"))
+      }
+      widthTitle.text = "线宽（${widthLabel(width)}）"
+    }
+    for (w in widthChoices) {
+      val chip = TextView(this).apply {
+        text = widthLabel(w)
+        textSize = 11.5f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+          marginEnd = dp(6)
+        }
+        setOnClickListener {
+          width = w
+          refreshWidthChips()
+        }
+      }
+      widthChips.add(w to chip)
+      widthBox.addView(chip)
+    }
+    widthRow.addView(widthBox)
+    content.addView(widthRow)
+    refreshWidthChips()
+
+    // 底部操作按钮
+    val btnRow = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(0, dp(14), 0, dp(4))
+    }
+    val deleteBtn = TextView(this).apply {
+      text = "删除"
+      textSize = 12.5f
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+      setTextColor(Color.parseColor("#A8422D"))
+      background = pillBg(Color.WHITE, Color.parseColor("#55A8422D"))
+      setPadding(dp(14), dp(8), dp(14), dp(8))
+      visibility = if (existing != null) View.VISIBLE else View.GONE
+    }
+    val cancelBtn = TextView(this).apply {
+      text = "取消"
+      textSize = 12.5f
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+      setTextColor(Color.parseColor("#475569"))
+      background = pillBg(Color.WHITE, Color.parseColor("#22142238"))
+      setPadding(dp(14), dp(8), dp(14), dp(8))
+      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        marginStart = dp(8)
+      }
+    }
+    val saveBtn = TextView(this).apply {
+      text = "保存"
+      textSize = 12.5f
+      typeface = Typeface.DEFAULT_BOLD
+      gravity = Gravity.CENTER
+      setTextColor(Color.WHITE)
+      background = pillBg(Color.parseColor("#142238"), Color.TRANSPARENT)
+      setPadding(dp(18), dp(8), dp(18), dp(8))
+      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        marginStart = dp(8)
+      }
+    }
+    btnRow.addView(deleteBtn)
+    btnRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+    btnRow.addView(cancelBtn)
+    btnRow.addView(saveBtn)
+    content.addView(btnRow)
+
+    val dialog = AlertDialog.Builder(this)
+      .setTitle(if (existing == null) "新建笔" else "编辑笔")
+      .setView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(content) })
+      .create()
+
+    cancelBtn.setOnClickListener { dialog.dismiss() }
+    deleteBtn.setOnClickListener {
+      if (existing == null) return@setOnClickListener
+      val list = InkPenBox.load(prefs).filterNot { it.id == existing.id }.toMutableList()
+      InkPenBox.save(prefs, list)
+      Toast.makeText(this, "已删除「${existing.name}」", Toast.LENGTH_SHORT).show()
+      dialog.dismiss()
+      onDone?.invoke()
+    }
+    saveBtn.setOnClickListener {
+      val name = nameInput.text.toString().trim().ifBlank {
+        "${InkPenBox.toolLabel(tool)} ${widthLabel(width)}"
+      }.take(16)
+      val hex = InkPenBox.normalizeHex(hexInput.text.toString())
+      if (hex == null) {
+        Toast.makeText(this, "颜色格式应为 #RRGGBB，例如 #142238", Toast.LENGTH_SHORT).show()
+        return@setOnClickListener
+      }
+      val normalizedWidth = InkPenBox.normalizeWidth(width)
+      if (normalizedWidth == null) {
+        Toast.makeText(this, "线宽需在 1–16 之间", Toast.LENGTH_SHORT).show()
+        return@setOnClickListener
+      }
+      val list = InkPenBox.load(prefs).toMutableList()
+      if (existing != null) {
+        val idx = list.indexOfFirst { it.id == existing.id }
+        val updated = InkPen(existing.id, name, tool, hex, normalizedWidth)
+        if (idx >= 0) list[idx] = updated else list.add(updated)
+      } else {
+        if (list.size >= InkPenBox.MAX_PENS) {
+          Toast.makeText(this, "笔盒最多 ${InkPenBox.MAX_PENS} 支，请先删除不用的笔", Toast.LENGTH_SHORT).show()
+          return@setOnClickListener
+        }
+        list.add(InkPen("pen-${System.currentTimeMillis()}", name, tool, hex, normalizedWidth))
+      }
+      InkPenBox.save(prefs, list)
+      Toast.makeText(this, "已保存「$name」", Toast.LENGTH_SHORT).show()
+      dialog.dismiss()
+      onDone?.invoke()
+    }
+    dialog.show()
+  }
+
+  /**
+   * v2.4.x：消费划词 WebView 左侧笔栏（与原生手写页同款 UI）带过来的一次性工具预置。
+   * 预置由 MainActivity.openInkWithPdfAtPagePreset 写入；这里读取后立即删除，普通进入 / 无预置时直接返回。
+   */
+  private fun consumePendingInkPreset() {
+    val prefs = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+    val hasTool = prefs.contains(KEY_PENDING_TOOL)
+    val hasColor = prefs.contains(KEY_PENDING_COLOR)
+    val hasWidth = prefs.contains(KEY_PENDING_WIDTH)
+    if (!hasTool && !hasColor && !hasWidth) return
+    val toolName = prefs.getString(KEY_PENDING_TOOL, null)
+    val colorHex = prefs.getString(KEY_PENDING_COLOR, null)
+    val width = if (hasWidth) prefs.getFloat(KEY_PENDING_WIDTH, -1f) else -1f
+    prefs.edit()
+      .remove(KEY_PENDING_TOOL)
+      .remove(KEY_PENDING_COLOR)
+      .remove(KEY_PENDING_WIDTH)
+      .apply()
+    val tool = when (toolName?.lowercase()) {
+      "pen" -> InkCanvasView.Tool.PEN
+      "highlighter" -> InkCanvasView.Tool.HIGHLIGHTER
+      "eraser" -> InkCanvasView.Tool.ERASER
+      else -> null
+    }
+    val color = colorHex
+      ?.takeIf { it.isNotBlank() }
+      ?.let {
+        try {
+          Color.parseColor(it)
+        } catch (_: Exception) {
+          null
+        }
+      }
+    applyRailSelectionFn?.invoke(tool, color, if (width > 0f) width else null)
+  }
+
   /** 左侧笔栏底部的撤销 / 重做 / 清空小按钮（32dp，初始置灰，有笔迹后点亮）。 */
   private fun railActionBtn(label: String, desc: String, onClick: () -> Unit): TextView =
     TextView(this).apply {
@@ -690,10 +1681,13 @@ class NativeInkActivity : AppCompatActivity() {
    * window.__noteforgeNativeOpenSelect 交给前端，以划词模式打开同一文档、同一页。
    */
   private fun openSelectReader() {
+    // 防连点：已经在退出途中时忽略后续点击（避免重复写载荷 / 重复 finish）。
+    if (selectReaderRequested) return
     if (pdfPath.isNullOrBlank()) {
       Toast.makeText(this, "当前手写本没有 PDF 文字层，无法划词", Toast.LENGTH_SHORT).show()
       return
     }
+    selectReaderRequested = true
     if (::inkView.isInitialized) {
       inkView.persistNow()
     }
@@ -702,11 +1696,23 @@ class NativeInkActivity : AppCompatActivity() {
       put("title", docTitle)
       put("page", currentPage)
     }
+    // apply() 非阻塞主线程，且同进程内立即可被 MainActivity.onResume 读到。
     getSharedPreferences(PREFS_INK, MODE_PRIVATE)
       .edit()
       .putString(KEY_PENDING_SELECT_READER, payload.toString())
       .apply()
-    finish()
+    // 保活当前 NativeInkActivity（不调用 finish() / 不 closePdf()），直接把 MainActivity 提至前台：
+    // 下次从 WebView 划词页点「原生手写」时直接复用热实例与位图缓存，实现双向 0 重建、0 闪屏秒切。
+    val mainIntent = Intent(this, MainActivity::class.java).apply {
+      addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
+    startActivity(mainIntent)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+    } else {
+      @Suppress("DEPRECATION")
+      overridePendingTransition(0, 0)
+    }
   }
 
   private fun showJumpPageDialog() {
@@ -989,7 +1995,31 @@ class NativeInkActivity : AppCompatActivity() {
       .show()
   }
 
-  /** Saves the cropped region as a local excerpt clip (or a structured mistake note) and queues it for the main UI. */
+  /**
+   * 把刚写进 SharedPreferences 的桥接载荷立即交给后台 MainActivity WebView 的前端处理器写入。
+   * 成功时原生阅读页留在原地不退出；失败（主界面已销毁/处理器未就绪）时回调 false，
+   * 由调用方保留载荷并 finish()，回到主界面后走 onResume 兜底派发。
+   */
+  private fun deliverBridgeInBackground(prefKey: String, globalFn: String, onDone: (Boolean) -> Unit) {
+    val host = MainActivity.instance
+    if (host == null || host.isDestroyed) {
+      onDone(false)
+      return
+    }
+    host.runOnUiThread {
+      try {
+        host.dispatchPendingBridgeNow(prefKey, globalFn) { ok -> onDone(ok) }
+      } catch (_: Exception) {
+        onDone(false)
+      }
+    }
+  }
+
+  /**
+   * Saves the cropped region as a local excerpt clip (or a structured mistake note), hands it to the
+   * background WebView bridge immediately and stays on the current page (only falls back to finish()
+   * when the main WebView cannot receive it).
+   */
   private fun saveRegionClipNote(
     bmp: Bitmap,
     asMistake: Boolean = false,
@@ -1032,16 +2062,31 @@ class NativeInkActivity : AppCompatActivity() {
         .putString("pending_clip_note_json", payload.toString())
         .apply()
       runOnUiThread {
-        Toast.makeText(
-          this,
-          if (asMistake) {
-            "截图已保存为错题，回到主界面后自动收入错题本"
+        deliverBridgeInBackground("pending_clip_note_json", "__noteforgeNativeClipNote") { delivered ->
+          if (delivered) {
+            val okText = if (asMistake) {
+              if (mistakeReason.isNotBlank()) {
+                "截图已收入错题本（错因：$mistakeReason），并生成重刷闪卡"
+              } else {
+                "截图已收入错题本，并生成重刷闪卡"
+              }
+            } else {
+              "已保存截图笔记（留在当前页）"
+            }
+            Toast.makeText(this, okText, Toast.LENGTH_LONG).show()
           } else {
-            "截图已保存为摘录，回到主界面后自动加入笔记"
-          },
-          Toast.LENGTH_LONG,
-        ).show()
-        finish()
+            Toast.makeText(
+              this,
+              if (asMistake) {
+                "截图已保存为错题，回到主界面后自动收入错题本"
+              } else {
+                "截图已保存为摘录，回到主界面后自动加入笔记"
+              },
+              Toast.LENGTH_LONG,
+            ).show()
+            finish()
+          }
+        }
       }
     }.start()
   }
@@ -1169,8 +2214,14 @@ class NativeInkActivity : AppCompatActivity() {
             .putString("pending_task_json", payload.toString())
             .apply()
           runOnUiThread {
-            Toast.makeText(this, "截图已生成，回到主界面后自动送入 Harness 队列", Toast.LENGTH_LONG).show()
-            finish()
+            deliverBridgeInBackground("pending_task_json", "__noteforgeNativeHarnessTask") { delivered ->
+              if (delivered) {
+                Toast.makeText(this, "截图已送入 Harness 队列（留在当前页）", Toast.LENGTH_LONG).show()
+              } else {
+                Toast.makeText(this, "截图已生成，回到主界面后自动送入 Harness 队列", Toast.LENGTH_LONG).show()
+                finish()
+              }
+            }
           }
         }.start()
       }
@@ -1205,6 +2256,55 @@ class NativeInkActivity : AppCompatActivity() {
       setColor(fill)
       if (stroke != Color.TRANSPARENT) setStroke(1, stroke)
     }
+
+  /** 全圆角胶囊背景：左下角「页码 · 书签」折叠按钮用。 */
+  private fun capsuleBg(fill: Int, stroke: Int): GradientDrawable =
+    GradientDrawable().apply {
+      cornerRadius = dp(20).toFloat()
+      setColor(fill)
+      if (stroke != Color.TRANSPARENT) setStroke(1, stroke)
+    }
+
+  /** 原生手写页书签（按文档保存页码列表，存 SharedPreferences，独立于 WebView 划词页书签）。 */
+  private fun nativeBookmarksKey(): String = "native_bookmarks_$docId"
+
+  private fun loadNativeBookmarks(): MutableList<Int> {
+    val raw = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+      .getString(nativeBookmarksKey(), null) ?: return mutableListOf()
+    return try {
+      val arr = JSONArray(raw)
+      val out = sortedSetOf<Int>()
+      for (i in 0 until arr.length()) {
+        val p = arr.optInt(i, 0)
+        if (p > 0) out.add(p)
+      }
+      out.toMutableList()
+    } catch (_: Exception) {
+      mutableListOf()
+    }
+  }
+
+  private fun saveNativeBookmarks(list: List<Int>) {
+    val arr = JSONArray()
+    for (p in list) arr.put(p)
+    getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+      .edit()
+      .putString(nativeBookmarksKey(), arr.toString())
+      .putLong("${nativeBookmarksKey()}_updated_at", System.currentTimeMillis())
+      .apply()
+  }
+
+  /** 原生手写页当前页码（带时间戳，供划词 WebView / 跨端同步读取与回写）。 */
+  private fun saveNativeReadingPage(page: Int) {
+    val normalized = max(1, page)
+    val prefs = getSharedPreferences(PREFS_INK, MODE_PRIVATE)
+    val key = "native_reader_page_$docId"
+    val stamp = System.currentTimeMillis()
+    prefs.edit()
+      .putString(key, normalized.toString())
+      .putLong("${key}_updated_at", stamp)
+      .apply()
+  }
 
   private fun hairline(): View =
     View(this).apply {

@@ -1,7 +1,7 @@
 import { pureEnv } from "./env.mjs";
 
 export async function runV1Vocab() {
-  const { VOCAB_NOW, vocabIso, DAY, vocabCard, vocabFakeStore, assert, readFileSync, existsSync, stripTypeScriptTypes, buildPreviewMarkdown, previewMarkdown, unescapeMarkdownInline, RICH_TEXT_INLINE_TOKENS, checks, check, checkAsync, aiAnswerNoteTitle, distillAiFlashcardAnswer, isLocalModelEndpoint, sanitizePdfText, cleanTextForSpeech, isTtsAvailable, normalizeSpeechLang, pickVoice, resolveSpeechLang, speakText, splitSpeechChunks, stopSpeaking, daysUntilDue, describeDeadline, formatDeadlineDate, localDateKey, sortDeadlines, FOCUS_ACTIVE_TIMER_STORAGE_KEY, FOCUS_SESSION_MAX_RECORDS, FOCUS_SESSIONS_STORAGE_KEY, POMODORO_PRESET_MINUTES, appendFocusSession, buildFocusRecord, buildTodayActionItems, computeFocusSummary, focusElapsedSec, focusRemainingSec, formatFocusClock, formatFocusDuration, idleFocusTimer, isPomodoroComplete, loadFocusActiveTimer, loadFocusSessions, normalizeFocusActiveTimer, saveFocusActiveTimer, saveFocusSessions, dismissReminderForDay, normalizeReminderSettings, normalizeReminderTime, shouldShowReminder, buildMistakeNoteDraft, filterMistakeNotes, mistakeMastery, mistakeReasonOf, mistakeReasonTag, splitMistakeContent, splitMistakeTags, toggleMistakeReason, DEFAULT_WEB_BOOKMARKS, WEB_CATEGORY_META, WEB_HUB_STORAGE_KEY, deleteWebBookmark, filterWebBookmarks, loadWebBookmarks, normalizeWebUrl, parseWebCapturePayload, resetDefaultBookmarks, saveWebBookmarks, upsertWebBookmark, extractReadableMarkdownFromHtml, LAST_AUTO_WEEK_STORAGE_KEY, LATEST_DIGEST_STORAGE_KEY, WEEKLY_AUTO_REFRESH_STORAGE_KEY, buildExamSprintPrompt, buildLearningDigest, buildWeeklyReportPrompt, generateLocalExamSprintPlan, generateLocalWeeklyReport, getLastAutoWeekKey, isWeeklyAutoRefreshEnabled, loadLatestDigest, saveLatestDigest, setLastAutoWeekKey, setWeeklyAutoRefreshEnabled, shouldAutoRefreshWeeklyDigest, weekKeyOf, cleanDraftBody, draftFlashcardFromExcerpt, draftFlashcardFromNote, firstSentence, normalizeThemeMode, resolveThemeMode, installPdfRuntimePolyfills, backHandlerCount, pushBackHandler, resetBackHandlers, runBackHandlers, DEFAULT_PERIODS, PERIOD_PRESETS, applyPeriodPreset, createDefaultTimetableConfig, exportTimetableToIcs, getCurrentSemesterWeek, getNextClassToday, getTodaySlots, hhmmToMinutes, isSlotActiveInWeek, isValidPeriodSequence, minutesToHhmm, normalizeHhmm, normalizePeriods, parseAiTimetableJson, parseHtmlTimetable, parseIcsTimetable, parseWakeUpOrCsvTimetable, computeStudyStats, buildMcpHttpBlocks, countOpenHarnessTasks, describeHarnessCompletion, harnessTaskSignature, parseDocWikilink, KNOWLEDGE_MASTERY_META, buildCourseKnowledgeGraph, buildFeynmanSeedFromNode, extractWikilinks, filterKnowledgeNodes, layoutKnowledgeGraph, FEYNMAN_HISTORY_LIMIT, FEYNMAN_HISTORY_STORAGE_KEY, FEYNMAN_MODE_META, appendFeynmanHistory, buildFeynmanReviewNote, buildFeynmanSystemPrompt, buildFeynmanTopicContext, buildFreeWebFeynmanPrompt, loadFeynmanHistory, normalizeFeynmanHistory, parseFeynmanGapsFromReply, pickCourseWeakTopics, saveFeynmanHistory, argbIntToCssColor, mapContinuousNativeInkToPages, mapScratchNativeInkToPage, parseNativeInkPayload, collectHandwritingPages, isAndroidPenOnlyEnv, isSelectableTextDocument, pdfjsAssetPaths, pdfjsDocumentOptions, isLegacyHarnessCaptureText, LEGACY_HARNESS_CAPTION_PREFIX, NOTE_TEMPLATES, getNoteTemplate, DOUBLE_CONFIRM_WINDOW_MS, nextConfirmState, FONT_SCALE_OPTIONS, FONT_SCALE_STORAGE_KEY, applyFontScale, normalizeFontScale, readFontScale, saveFontScale, ONBOARDING_STEPS, ONBOARDING_STORAGE_KEY, clampOnboardingStep, isOnboardingDone, markOnboardingDone, resetOnboarding, IGNORED_UPDATE_KEY, RELEASES_PAGE_URL, clearIgnoredUpdateVersion, describeUpdateResult, formatReleaseDate, formatReleaseNotes, hasInstallerAsset, ignoreUpdateVersion, isUpdateIgnored, normalizeVersionLabel, readIgnoredUpdateVersion, resolveDownloadUrl, VOCAB_IMPORT_LIMIT, articleCandidateToEntry, buildPastedVocabPreview, buildVocabPreview, describeVocabFormat, describeVocabPreview, extractArticleVocab, hasVocabTag, normalizeVocabWord, splitDelimitedRows, vocabDraft, vocabKeyFromFront, DEFAULT_VOCAB_DAILY_GOAL, MAX_VOCAB_DAILY_GOAL, MIN_VOCAB_DAILY_GOAL, VOCAB_DAILY_GOAL_STORAGE_KEY, VOCAB_TAG, buildVocabCloze, buildVocabQueue, checkSpelling, clampVocabDailyGoal, computeVocabToday, filterVocabCards, vocabHasVocabTag, isSpellingCorrect, isVocabCard, maskVocabWord, maskWordInSentence, normalizeSpellingAnswer, parseVocabCard, parseVocabEntry, readVocabDailyGoal, saveVocabDailyGoal, serializeVocabEntry, spellingHint, validateVocabEntry, vocabDocLink, vocabTags, DICT_CACHE_KEY, WORD_ENCOUNTERS_STORAGE_KEY, WRITING_LEVELS, buildWritingCorrectionPrompt, extractCorrectionPhrases, findLocalVocabCard, getHighFreqWords, getWordEncounter, isSingleEnglishWord, looksEnglishText, lookupWord, lookupWordWithAiContext, offlineEntryToLookupResult, parseAiWordJson, parseDictionaryApiJson, recordWordEncounter, splitArticleSentences, tokenizeArticleParagraphs, translateWithAi, wordMatchesVocab, PDF_READING_MAX_PAGES, parsePageRange, reconstructPdfPageText, shouldFallbackToOcr, DEFAULT_RSS_FEEDS, RSS_FEEDS_STORAGE_KEY, RSS_MAX_ITEMS_PER_FEED, appendCustomRssFeed, loadRssFeeds, mergeRssFeedItems, parseRssOrAtomXml, resetRssFeeds, saveRssFeeds, STARTER_PROFILES, normalizeStarterCourseKey, planStarterCourses } = pureEnv;
+  const { VOCAB_NOW, vocabIso, DAY, vocabCard, vocabFakeStore, assert, readFileSync, existsSync, stripTypeScriptTypes, buildPreviewMarkdown, previewMarkdown, unescapeMarkdownInline, RICH_TEXT_INLINE_TOKENS, checks, check, checkAsync, aiAnswerNoteTitle, distillAiFlashcardAnswer, isLocalModelEndpoint, sanitizePdfText, cleanTextForSpeech, isTtsAvailable, normalizeSpeechLang, pickVoice, resolveSpeechLang, speakText, splitSpeechChunks, stopSpeaking, daysUntilDue, describeDeadline, formatDeadlineDate, localDateKey, sortDeadlines, FOCUS_ACTIVE_TIMER_STORAGE_KEY, FOCUS_SESSION_MAX_RECORDS, FOCUS_SESSIONS_STORAGE_KEY, POMODORO_PRESET_MINUTES, appendFocusSession, buildFocusRecord, buildTodayActionItems, computeFocusSummary, focusElapsedSec, focusRemainingSec, formatFocusClock, formatFocusDuration, idleFocusTimer, isPomodoroComplete, loadFocusActiveTimer, loadFocusSessions, normalizeFocusActiveTimer, saveFocusActiveTimer, saveFocusSessions, dismissReminderForDay, normalizeReminderSettings, normalizeReminderTime, shouldShowReminder, buildMistakeNoteDraft, filterMistakeNotes, mistakeMastery, mistakeReasonOf, mistakeReasonTag, splitMistakeContent, splitMistakeTags, toggleMistakeReason, DEFAULT_WEB_BOOKMARKS, WEB_CATEGORY_META, WEB_HUB_STORAGE_KEY, deleteWebBookmark, filterWebBookmarks, loadWebBookmarks, normalizeWebUrl, parseWebCapturePayload, resetDefaultBookmarks, saveWebBookmarks, upsertWebBookmark, extractReadableMarkdownFromHtml, LAST_AUTO_WEEK_STORAGE_KEY, LATEST_DIGEST_STORAGE_KEY, WEEKLY_AUTO_REFRESH_STORAGE_KEY, buildExamSprintPrompt, buildLearningDigest, buildWeeklyReportPrompt, generateLocalExamSprintPlan, generateLocalWeeklyReport, getLastAutoWeekKey, isWeeklyAutoRefreshEnabled, loadLatestDigest, saveLatestDigest, setLastAutoWeekKey, setWeeklyAutoRefreshEnabled, shouldAutoRefreshWeeklyDigest, weekKeyOf, cleanDraftBody, draftFlashcardFromExcerpt, draftFlashcardFromNote, firstSentence, normalizeThemeMode, resolveThemeMode, installPdfRuntimePolyfills, backHandlerCount, pushBackHandler, resetBackHandlers, runBackHandlers, DEFAULT_PERIODS, PERIOD_PRESETS, applyPeriodPreset, createDefaultTimetableConfig, exportTimetableToIcs, getCurrentSemesterWeek, getNextClassToday, getTodaySlots, hhmmToMinutes, isSlotActiveInWeek, isValidPeriodSequence, minutesToHhmm, normalizeHhmm, normalizePeriods, parseAiTimetableJson, parseHtmlTimetable, parseIcsTimetable, parseWakeUpOrCsvTimetable, computeStudyStats, buildMcpHttpBlocks, countOpenHarnessTasks, describeHarnessCompletion, harnessTaskSignature, parseDocWikilink, KNOWLEDGE_MASTERY_META, buildCourseKnowledgeGraph, buildFeynmanSeedFromNode, extractWikilinks, filterKnowledgeNodes, layoutKnowledgeGraph, FEYNMAN_HISTORY_LIMIT, FEYNMAN_HISTORY_STORAGE_KEY, FEYNMAN_MODE_META, appendFeynmanHistory, buildFeynmanReviewNote, buildFeynmanSystemPrompt, buildFeynmanTopicContext, buildFreeWebFeynmanPrompt, loadFeynmanHistory, normalizeFeynmanHistory, parseFeynmanGapsFromReply, pickCourseWeakTopics, saveFeynmanHistory, argbIntToCssColor, mapContinuousNativeInkToPages, mapScratchNativeInkToPage, parseNativeInkPayload, collectHandwritingPages, isAndroidPenOnlyEnv, isSelectableTextDocument, pdfjsAssetPaths, pdfjsDocumentOptions, isLegacyHarnessCaptureText, LEGACY_HARNESS_CAPTION_PREFIX, NOTE_TEMPLATES, getNoteTemplate, DOUBLE_CONFIRM_WINDOW_MS, nextConfirmState, FONT_SCALE_OPTIONS, FONT_SCALE_STORAGE_KEY, applyFontScale, normalizeFontScale, readFontScale, saveFontScale, ONBOARDING_STEPS, ONBOARDING_STORAGE_KEY, clampOnboardingStep, isOnboardingDone, markOnboardingDone, resetOnboarding, IGNORED_UPDATE_KEY, RELEASES_PAGE_URL, clearIgnoredUpdateVersion, describeUpdateResult, formatReleaseDate, formatReleaseNotes, hasInstallerAsset, ignoreUpdateVersion, isUpdateIgnored, normalizeVersionLabel, readIgnoredUpdateVersion, resolveDownloadUrl, VOCAB_IMPORT_LIMIT, articleCandidateToEntry, buildPastedVocabPreview, buildVocabPreview, describeVocabFormat, describeVocabPreview, extractArticleVocab, hasVocabTag, normalizeVocabWord, splitDelimitedRows, vocabDraft, vocabKeyFromFront, DEFAULT_VOCAB_DAILY_GOAL, MAX_VOCAB_DAILY_GOAL, MIN_VOCAB_DAILY_GOAL, VOCAB_DAILY_GOAL_STORAGE_KEY, VOCAB_TAG, VOCAB_KILLED_TAG, VOCAB_KILL_LINE_OPTIONS, buildVocabCloze, buildVocabQueue, checkSpelling, clampVocabDailyGoal, computeVocabToday, filterVocabCards, groupVocabMeanings, isVocabKilled, isVocabKilledTag, pickVocabKillLine, vocabLetterCount, withVocabKilled, vocabHasVocabTag, isSpellingCorrect, isVocabCard, maskVocabWord, maskWordInSentence, normalizeSpellingAnswer, parseVocabCard, parseVocabEntry, readVocabDailyGoal, saveVocabDailyGoal, serializeVocabEntry, spellingHint, validateVocabEntry, vocabDocLink, vocabPhoneticFromFront, vocabTags, DICT_CACHE_KEY, WORD_ENCOUNTERS_STORAGE_KEY, WRITING_LEVELS, buildWritingCorrectionPrompt, extractCorrectionPhrases, findLocalVocabCard, getHighFreqWords, getWordEncounter, isSingleEnglishWord, looksEnglishText, lookupWord, lookupWordWithAiContext, offlineEntryToLookupResult, parseAiWordJson, parseDictionaryApiJson, recordWordEncounter, splitArticleSentences, tokenizeArticleParagraphs, translateWithAi, wordMatchesVocab, PDF_READING_MAX_PAGES, parsePageRange, reconstructPdfPageText, shouldFallbackToOcr, DEFAULT_RSS_FEEDS, RSS_FEEDS_STORAGE_KEY, RSS_MAX_ITEMS_PER_FEED, appendCustomRssFeed, loadRssFeeds, mergeRssFeedItems, parseRssOrAtomXml, resetRssFeeds, saveRssFeeds, STARTER_PROFILES, normalizeStarterCourseKey, planStarterCourses } = pureEnv;
 // v1.2 单词本：开源词表导入（JSON / CSV / Anki 文本 → 去重预览 → 批量建卡）
 check("v1.2 词表导入：JSON 对象数组 / words 包裹 / 字段别名 / JSONL，缺字段判无效", () => {
   const json = JSON.stringify([
@@ -444,6 +444,33 @@ check("v1.2 解析容忍手改：半角冒号 / 加粗键名 / 无回跳 / 无�
   assert.deepEqual(colon.meanings, ["便条"]);
 });
 
+check("v1.2 单词释义按词性分行：n. / adj. / v. 各自成组，没写词性的老卡片原样单行", () => {
+  // 词表导入格式：每行一个词性；parseVocabEntry 拆平后由 groupVocabMeanings 还原分组
+  const entry = parseVocabCard(
+    vocabCard({
+      backMd: "adj. 军队的；军事的；军人的\nn. 军队；武装力量；军人\n\n> a military helicopter\n> 军用直升机",
+    }),
+  );
+  assert.deepEqual(groupVocabMeanings(entry.meanings), [
+    { pos: "adj.", text: "军队的；军事的；军人的" },
+    { pos: "n.", text: "军队；武装力量；军人" },
+  ]);
+  // 复合词性标签（n/v.）与大小写容错
+  assert.deepEqual(groupVocabMeanings(["n/v. 倡导", "V. 提倡"]), [
+    { pos: "n/v.", text: "倡导" },
+    { pos: "v.", text: "提倡" },
+  ]);
+  // 没有词性前缀的老卡片：全部并入一组、pos 为空，按单行展示
+  assert.deepEqual(groupVocabMeanings(["放弃", "抛弃"]), [{ pos: "", text: "放弃；抛弃" }]);
+  // 不带词性的条目接在带词性的组后面时并入上一组
+  assert.deepEqual(groupVocabMeanings(["n. 约会", "约定", "adj. 适合的"]), [
+    { pos: "n.", text: "约会；约定" },
+    { pos: "adj.", text: "适合的" },
+  ]);
+  assert.deepEqual(groupVocabMeanings([]), []);
+  assert.deepEqual(groupVocabMeanings(null), []);
+});
+
 check("v1.2 单词本卡片读取：非单词本 / 缺单词 返回 null，正常卡片读出词条", () => {
   const card = vocabCard({ backMd: "释义：放弃；抛弃\n音标：/əˈbændən/" });
   assert.deepEqual(parseVocabCard(card), {
@@ -530,7 +557,7 @@ check("v1.2 今日单词队列：只取单词本、到期（含新词）优先�
     vocabCard({ id: "other-course-card", tags: ["cet6"], due: vocabIso(-30 * DAY) }),
     vocabCard({ id: "overdue", due: vocabIso(-9 * DAY), createdAt: vocabIso(-20 * DAY), reps: 3 }),
     vocabCard({ id: "fresh", due: null, createdAt: vocabIso(-1 * DAY) }),
-    vocabCard({ id: "future", due: vocabIso(30 * DAY), createdAt: vocabIso(-3 * DAY) }),
+    vocabCard({ id: "future", due: vocabIso(30 * DAY), reps: 1, createdAt: vocabIso(-3 * DAY) }),
   ];
 
   assert.deepEqual(
@@ -566,7 +593,8 @@ check("v1.2 今日单词统计：计划 = min(目标, 到期 + 今日已复习)�
 
   const stats = computeVocabToday(cards, { now: VOCAB_NOW, dailyGoal: 5 });
   assert.equal(stats.total, 6);
-  assert.equal(stats.due, 2);
+  // 待复习只算到期旧词（due-b）；new-a 是到期新词，单列在 newWords，不重复计入待复习。
+  assert.equal(stats.due, 1);
   assert.equal(stats.newWords, 1);
   assert.equal(stats.reviewedToday, 1);
   assert.equal(stats.dailyGoal, 5);
@@ -675,6 +703,12 @@ check("v1.2 与词表导入互认：词书标签别名与导入器排版（正�
   assert.equal(imported.phonetic, "/ˈsɪlɪkən/");
   assert.deepEqual(imported.meanings, ["硅"]);
   assert.equal(imported.example, "Silicon is a semiconductor.");
+
+  // 开源词书里部分音标带引号（/'ɛmfəsaɪz/）或引号成对（/"..."/），都要识别并去掉引号。
+  assert.equal(vocabPhoneticFromFront("emphasize\n/'ɛmfəsaɪz/"), "/ɛmfəsaɪz/");
+  assert.equal(vocabPhoneticFromFront('emphasize\n/"ɛmfəsaɪz/"'), "/ɛmfəsaɪz/");
+  assert.equal(vocabPhoneticFromFront("emphasize"), "");
+  assert.equal(vocabPhoneticFromFront("emphasize\nnot a phonetic"), "");
 });
 
 check("v1.2 单词本搜索过滤：支持单词 / 释义 / 例句 / 标签多词匹配，空串返回全量", () => {
@@ -1024,6 +1058,156 @@ check("v1.6 课表网页导入：上午/下午/晚上分组列 + 跨行课程格
   assert.ok(linear && linear.teacher === "蔡林沁" && linear.location === "仙桃数据谷C304");
   // 课程名不应混入教师 / 地点 / 括号残片
   assert.ok(res.slots.every((s) => !/[｛｝\[\]【】]|何晓亮|付蔚|仙桃/.test(s.courseName)));
+});
+
+check("v2.4 太简单斩杀：斩杀标签幂等增删、队列/统计/新词排除、斩杀线按字母数筛选", () => {
+  // 标签工具：加 / 去「斩杀」都不破坏原有词书标签，且只保留一个
+  assert.equal(VOCAB_KILLED_TAG, "斩杀");
+  assert.equal(isVocabKilledTag("斩杀"), true);
+  assert.equal(isVocabKilledTag("# 斩杀 "), true);
+  assert.equal(isVocabKilledTag("CET6"), false);
+  assert.deepEqual(withVocabKilled(["vocab", "CET6"], true), ["vocab", "CET6", "斩杀"]);
+  assert.deepEqual(withVocabKilled(["vocab", "斩杀", "CET6", "斩杀"], true), ["vocab", "CET6", "斩杀"]);
+  assert.deepEqual(withVocabKilled(["vocab", "CET6", "斩杀"], false), ["vocab", "CET6"]);
+  assert.deepEqual(withVocabKilled(null, true), ["斩杀"]);
+  assert.equal(isVocabKilled({ tags: ["vocab", "斩杀"] }), true);
+  assert.equal(isVocabKilled({ tags: ["vocab"] }), false);
+
+  // 斩杀后的词：不进背诵队列、不算待复习 / 新词 / 到期
+  const cards = [
+    vocabCard({ id: "a", frontMd: "a\n/eɪ/", due: null, reps: 0 }),
+    vocabCard({ id: "an", frontMd: "an\n/æn/", due: null, reps: 0 }),
+    vocabCard({ id: "apple", frontMd: "apple\n/ˈæpl/", due: vocabIso(-2 * DAY), reps: 2, createdAt: vocabIso(-5 * DAY) }),
+    vocabCard({ id: "killed-old", frontMd: "the\n/ðə/", due: vocabIso(-5 * DAY), reps: 3, createdAt: vocabIso(-9 * DAY), tags: ["vocab", "斩杀"] }),
+    vocabCard({ id: "other", tags: ["cet6"], due: null }),
+  ];
+  // 斩杀后的 killed-old / 非单词本 other 都不在队列里
+  const queueIds = buildVocabQueue(cards, { now: VOCAB_NOW, limit: 10 }).map((c) => c.id);
+  assert.deepEqual(queueIds.sort(), ["a", "an", "apple"]);
+  const stats = computeVocabToday(cards, { now: VOCAB_NOW, dailyGoal: 10 });
+  assert.equal(stats.total, 3);
+  assert.equal(stats.due, 1);
+  assert.equal(stats.newWords, 2);
+  assert.deepEqual(stats.queue.map((c) => c.id).sort(), ["a", "an", "apple"]);
+
+  // 斩杀线：按字母数（只数字母），带连字符/撇号的词也算；已斩杀的不重复命中，非英文词不参与
+  assert.equal(VOCAB_KILL_LINE_OPTIONS.join(","), "2,3,4");
+  assert.equal(vocabLetterCount("a"), 1);
+  assert.equal(vocabLetterCount("may's"), 4);
+  assert.equal(vocabLetterCount("TV-show"), 6);
+  assert.equal(vocabLetterCount(""), 0);
+  assert.deepEqual(pickVocabKillLine(cards, 2).map((c) => c.id).sort(), ["a", "an"]);
+  assert.deepEqual(pickVocabKillLine(cards, 3).map((c) => c.id).sort(), ["a", "an"]);
+  const line3 = [
+    ...cards,
+    vocabCard({ id: "the2", frontMd: "the\n/ðə/" }),
+    vocabCard({ id: "co-op", frontMd: "co-op" }),
+    vocabCard({ id: "junk", frontMd: "a1" }),
+    vocabCard({ id: "phrase", frontMd: "as to" }),
+  ];
+  assert.deepEqual(pickVocabKillLine(line3, 2).map((c) => c.id).sort(), ["a", "an"]);
+  assert.deepEqual(pickVocabKillLine(line3, 3).map((c) => c.id).sort(), ["a", "an", "the2"]);
+  assert.deepEqual(pickVocabKillLine(line3, 4).map((c) => c.id).sort(), ["a", "an", "co-op", "the2"]);
+  assert.equal(pickVocabKillLine(line3, 4).some((c) => c.id === "junk" || c.id === "phrase"), false);
+});
+
+check("v2.4 单词本新词按每日目标逐日解锁，10 分钟到期词优先回流", () => {
+  const newCards = Array.from({ length: 30 }, (_, i) =>
+    vocabCard({
+      id: `new-${i + 1}`,
+      frontMd: `word${i + 1}\n/word/`,
+      due: null,
+      reps: 0,
+      createdAt: vocabIso((-10 + i * 0.01) * DAY),
+    }),
+  );
+  // 10 分钟前点了「模糊」：已计今日已复习 1，但 10 分钟后重新到期，必须排今日队列最前。
+  const fuzzy = vocabCard({
+    id: "fuzzy",
+    frontMd: "favorable\n/favorable/",
+    due: vocabIso(-60 * 1000),
+    reps: 1,
+    state: 1,
+    lastReview: vocabIso(-11 * 60 * 1000),
+    createdAt: vocabIso(-20 * DAY),
+  });
+
+  const stats = computeVocabToday([fuzzy, ...newCards], { now: VOCAB_NOW, dailyGoal: 10 });
+  assert.equal(stats.newWords, 30);
+  assert.equal(stats.due, 1);
+  assert.equal(stats.reviewedToday, 1);
+  assert.equal(stats.todayNew, 8); // 目标 10 - 已复习 1 - 待复习 1
+  assert.equal(stats.queue.length, 9);
+  assert.equal(stats.queue[0].id, "fuzzy");
+  assert.deepEqual(
+    stats.queue.slice(1).map((card) => card.id),
+    ["new-1", "new-2", "new-3", "new-4", "new-5", "new-6", "new-7", "new-8"],
+  );
+  assert.equal(stats.remaining, 9);
+  assert.equal(stats.todayPlan, 10);
+  assert.equal(stats.progress, 10);
+
+  // 未解锁的新词不在今日队列里；仅按日期推进（次日 0 已复习）也只解锁目标数量的新词。
+  const nextDay = computeVocabToday([...newCards], {
+    now: new Date(VOCAB_NOW.getTime() + DAY),
+    dailyGoal: 10,
+  });
+  assert.equal(nextDay.due, 0);
+  assert.equal(nextDay.reviewedToday, 0);
+  assert.equal(nextDay.todayNew, 10);
+  assert.equal(nextDay.queue.length, 10);
+  assert.equal(nextDay.queue[0].id, "new-1");
+  assert.equal(nextDay.queue[9].id, "new-10");
+});
+
+check("v2.4 旧库导入的新词 due=创建时间 仍按新词解锁，10 分钟回流词不会被埋到最后", () => {
+  const importAt = vocabIso(-3 * DAY);
+  // 真实旧库数据：批量导入把 due 写成了创建时间，reps 仍是 0、从没复习过。
+  const imported = Array.from({ length: 30 }, (_, i) =>
+    vocabCard({
+      id: `imported-${String(i + 1).padStart(2, "0")}`,
+      frontMd: `word${i + 1}\n/word/`,
+      due: importAt,
+      reps: 0,
+      state: 0,
+      lastReview: null,
+      createdAt: importAt,
+    }),
+  );
+  // 点过「不认识」的词：due（10 分钟后回流到期）比导入时间晚，但它是待复习旧词，必须排在新词前面。
+  const relearn = vocabCard({
+    id: "relearn",
+    frontMd: "abandon\n/əˈbændən/",
+    due: vocabIso(-60 * 1000),
+    reps: 1,
+    state: 1,
+    lastReview: vocabIso(-11 * 60 * 1000),
+    createdAt: importAt,
+  });
+  const stats = computeVocabToday([...imported, relearn], { now: VOCAB_NOW, dailyGoal: 10 });
+  assert.equal(stats.total, 31);
+  assert.equal(stats.newWords, 30, "从没复习过的导入词必须算新词，而不是待复习");
+  assert.equal(stats.due, 1, "只有真正评过分的到期词才算待复习");
+  assert.equal(stats.reviewedToday, 1);
+  assert.equal(stats.todayNew, 8); // 目标 10 - 已复习 1 - 待复习 1
+  assert.equal(stats.queue.length, 9);
+  assert.equal(stats.queue[0].id, "relearn", "10 分钟回流到期词必须排今日队列最前，不能排到队尾");
+  assert.deepEqual(
+    stats.queue.slice(1).map((card) => card.id),
+    ["imported-01", "imported-02", "imported-03", "imported-04", "imported-05", "imported-06", "imported-07", "imported-08"],
+  );
+
+  // 次日：未复习的导入词继续按每日目标只解锁 10 个，而不是整本 30 个一次性全塞进今日队列。
+  const nextDay = computeVocabToday(imported, {
+    now: new Date(VOCAB_NOW.getTime() + DAY),
+    dailyGoal: 10,
+  });
+  assert.equal(nextDay.due, 0);
+  assert.equal(nextDay.newWords, 30);
+  assert.equal(nextDay.todayNew, 10);
+  assert.equal(nextDay.queue.length, 10);
+  assert.equal(nextDay.queue[0].id, "imported-01");
+  assert.equal(nextDay.queue[9].id, "imported-10");
 });
 
 // ---------------------------------------------------------------------------

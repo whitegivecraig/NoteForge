@@ -9,6 +9,8 @@
 
 export type RssCategory = "news" | "learning" | "tech";
 
+import { reportUserStateWrite } from "./userStateBus.ts";
+
 export interface RssFeedSource {
   id: string;
   name: string;
@@ -25,6 +27,7 @@ export interface RssArticleItem {
   summary: string;
   publishedAt: string;
   feedName: string;
+  coverUrl?: string;
 }
 
 export const RSS_FEEDS_STORAGE_KEY = "noteforge:rss-feeds:v1";
@@ -45,7 +48,7 @@ export const DEFAULT_RSS_FEEDS: RssFeedSource[] = [
   {
     id: "aeon-essays",
     name: "Aeon 深度长文",
-    url: "https://aeon.co/feed.rss",
+    url: "https://aeon.co/essays.rss",
     category: "learning",
     directInCn: true,
     enabled: true,
@@ -56,15 +59,6 @@ export const DEFAULT_RSS_FEEDS: RssFeedSource[] = [
     name: "GitHub Blog 技术博客",
     url: "https://github.blog/feed/",
     category: "tech",
-    directInCn: true,
-    enabled: true,
-    builtIn: true,
-  },
-  {
-    id: "phys-org",
-    name: "Phys.org 科技前沿",
-    url: "https://phys.org/rss-feed/",
-    category: "news",
     directInCn: true,
     enabled: true,
     builtIn: true,
@@ -86,6 +80,7 @@ const RETIRED_BUILTIN_RSS_IDS = new Set([
   "guardian-world",
   "voa-learning-english",
   "bbc-world",
+  "phys-org",
 ]);
 
 export interface RssKeyValueStore {
@@ -195,7 +190,10 @@ export function saveRssFeeds(feeds: RssFeedSource[], store?: RssKeyValueStore | 
   const kv = store ?? browserStore();
   if (!kv) return false;
   try {
-    kv.setItem(RSS_FEEDS_STORAGE_KEY, JSON.stringify(normalizeRssFeeds(feeds)));
+    const serialized = JSON.stringify(normalizeRssFeeds(feeds));
+    if (kv.getItem(RSS_FEEDS_STORAGE_KEY) === serialized) return true;
+    kv.setItem(RSS_FEEDS_STORAGE_KEY, serialized);
+    if (store === undefined || kv === browserStore()) reportUserStateWrite("rss-feeds");
     return true;
   } catch {
     return false;
@@ -373,6 +371,36 @@ function publishedTimestamp(item: RssArticleItem): number {
   return Number.isFinite(ts) ? ts : 0;
 }
 
+function extractRssCoverUrl(block: string, baseLink: string): string | undefined {
+  const mediaMatch =
+    /<media:(?:content|thumbnail)\b[^>]*\burl\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(block);
+  const enclosureMatch =
+    /<enclosure\b[^>]*\btype\s*=\s*["']image\/[^"']+["'][^>]*\burl\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(
+      block,
+    ) ??
+    /<enclosure\b[^>]*\burl\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*\btype\s*=\s*["']image\/[^"']+["']/i.exec(
+      block,
+    );
+  const rawHtml = unwrapCdata(pickTagBlock(block, ["content:encoded", "description", "summary", "content"]));
+  const imgMatch = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(decodeXmlEntities(rawHtml));
+  const candidate =
+    mediaMatch?.[1] ??
+    mediaMatch?.[2] ??
+    enclosureMatch?.[1] ??
+    enclosureMatch?.[2] ??
+    imgMatch?.[1] ??
+    imgMatch?.[2] ??
+    "";
+  if (!candidate.trim()) return undefined;
+  try {
+    const resolved = new URL(decodeXmlEntities(candidate).trim(), baseLink || undefined);
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return undefined;
+    return resolved.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 function parseFeedBlock(block: string, isAtom: boolean, feedName: string): RssArticleItem | null {
   const title = cleanText(pickTagBlock(block, ["title"]));
   if (!title) return null;
@@ -380,6 +408,7 @@ function parseFeedBlock(block: string, isAtom: boolean, feedName: string): RssAr
   let link = sanitizeHttpLink(rawLink);
   if (!link && isAtom) link = sanitizeHttpLink(pickTagBlock(block, ["link"]));
   if (!link) return null;
+  const coverUrl = extractRssCoverUrl(block, link);
   const summaryRaw = pickTagBlock(block, [
     "description",
     "summary",
@@ -397,6 +426,7 @@ function parseFeedBlock(block: string, isAtom: boolean, feedName: string): RssAr
     summary,
     publishedAt: normalizePublishedAt(dateRaw),
     feedName,
+    ...(coverUrl ? { coverUrl } : {}),
   };
 }
 

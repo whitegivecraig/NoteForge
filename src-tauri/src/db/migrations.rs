@@ -72,8 +72,38 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 12,
-        name: "0012_harness_reliability",
-        sql: include_str!("../../migrations/0012_harness_reliability.sql"),
+        name: "0012_sync_reading_library",
+        sql: include_str!("../../migrations/0012_sync_reading_library.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "0013_harness_soft_delete",
+        sql: include_str!("../../migrations/0013_harness_soft_delete.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "0014_sync_v2_hardening",
+        sql: include_str!("../../migrations/0014_sync_v2_hardening.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "0015_sync_conflict_dismissed",
+        sql: include_str!("../../migrations/0015_sync_conflict_dismissed.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "0016_sync_study_goals",
+        sql: include_str!("../../migrations/0016_sync_study_goals.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "0017_sync_user_state",
+        sql: include_str!("../../migrations/0017_sync_user_state.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "0018_harness_reliability",
+        sql: include_str!("../../migrations/0018_harness_reliability.sql"),
     },
 ];
 

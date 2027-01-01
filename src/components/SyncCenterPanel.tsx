@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
@@ -143,37 +143,176 @@ function ConflictContentDiff({ localText, remoteText }: { localText: string; rem
         <span className="px-1.5 py-0.5">远端改动行（高亮）</span>
       </div>
       <div className="max-h-56 overflow-y-auto">
-        {rows.map((row, index) => (
-          <div
-            key={index}
-            className="grid grid-cols-2 border-t border-ink-900/[0.05] text-meta leading-relaxed first:border-t-0"
-          >
+        {rows.map((row, index) => {
+          const inlineOps =
+            row.kind === "change" ? computeCharDiff(row.local, row.remote) : null;
+          const localChanged = row.kind === "local" || row.kind === "change";
+          const remoteChanged = row.kind === "remote" || row.kind === "change";
+          const localOps: CharDiffOp[] | null = inlineOps ?? (localChanged && row.local ? [{ kind: "local", text: row.local }] : null);
+          const remoteOps: CharDiffOp[] | null = inlineOps ?? (remoteChanged && row.remote ? [{ kind: "remote", text: row.remote }] : null);
+          const hasLocal = localOps?.some((op) => op.kind === "same" || op.kind === "local") ?? false;
+          const hasRemote = remoteOps?.some((op) => op.kind === "same" || op.kind === "remote") ?? false;
+          return (
             <div
-              className={`min-w-0 whitespace-pre-wrap break-words px-1.5 py-0.5 ${
-                row.kind === "local" || row.kind === "change"
-                  ? "bg-amber-400/25 font-medium text-ink-900"
-                  : row.kind === "remote"
-                    ? "bg-ink-900/[0.025] text-ink-300"
-                    : "text-ink-600"
-              }`}
+              key={index}
+              className="grid grid-cols-2 border-t border-ink-900/[0.05] text-meta leading-relaxed first:border-t-0"
             >
-              {row.local || "\u00a0"}
+              <div
+                className={`min-w-0 whitespace-pre-wrap break-words px-1.5 py-0.5 ${
+                  localChanged
+                    ? "bg-amber-400/25 font-medium text-ink-900"
+                    : row.kind === "remote"
+                      ? "bg-ink-900/[0.025] text-ink-300"
+                      : "text-ink-600"
+                }`}
+              >
+                {hasLocal && localOps ? (
+                  <DiffSide ops={localOps} side="local" />
+                ) : localChanged ? (
+                  <ChangeMark text={"\n"} side="local" />
+                ) : (
+                  row.local || "\u00a0"
+                )}
+              </div>
+              <div
+                className={`min-w-0 whitespace-pre-wrap break-words px-1.5 py-0.5 ${
+                  remoteChanged
+                    ? "bg-ocean-500/15 font-medium text-ocean-900"
+                    : row.kind === "local"
+                      ? "bg-ink-900/[0.025] text-ink-300"
+                      : "text-ink-600"
+                }`}
+              >
+                {hasRemote && remoteOps ? (
+                  <DiffSide ops={remoteOps} side="remote" />
+                ) : remoteChanged ? (
+                  <ChangeMark text={"\n"} side="remote" />
+                ) : (
+                  row.remote || "\u00a0"
+                )}
+              </div>
             </div>
-            <div
-              className={`min-w-0 whitespace-pre-wrap break-words px-1.5 py-0.5 ${
-                row.kind === "remote" || row.kind === "change"
-                  ? "bg-ocean-500/15 font-medium text-ocean-900"
-                  : row.kind === "local"
-                    ? "bg-ink-900/[0.025] text-ink-300"
-                    : "text-ink-600"
-              }`}
-            >
-              {row.remote || "\u00a0"}
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
+  );
+}
+
+type CharDiffOp = { kind: "same" | "local" | "remote"; text: string };
+
+const CHAR_DIFF_CELL_LIMIT = 200_000;
+
+/** 按字符求最长公共子序列，标出本机/远端各自多出或改动的字符片段。超出规模时返回 null 由调用方降级为整行/原文展示。 */
+function computeCharDiff(localText: string, remoteText: string): CharDiffOp[] | null {
+  const a = Array.from(localText);
+  const b = Array.from(remoteText);
+  const n = a.length;
+  const m = b.length;
+  if ((n + 1) * (m + 1) > CHAR_DIFF_CELL_LIMIT) return null;
+  const width = m + 1;
+  const lcs = new Uint16Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      lcs[i * width + j] =
+        a[i] === b[j]
+          ? lcs[(i + 1) * width + (j + 1)] + 1
+          : Math.max(lcs[(i + 1) * width + j], lcs[i * width + (j + 1)]);
+    }
+  }
+  const ops: CharDiffOp[] = [];
+  const push = (kind: CharDiffOp["kind"], ch: string) => {
+    const last = ops[ops.length - 1];
+    if (last && last.kind === kind) last.text += ch;
+    else ops.push({ kind, text: ch });
+  };
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) {
+      push("same", a[i]);
+      i += 1;
+      j += 1;
+    } else if (i < n && (j === m || lcs[(i + 1) * width + j] >= lcs[i * width + (j + 1)])) {
+      push("local", a[i]);
+      i += 1;
+    } else {
+      push("remote", b[j]);
+      j += 1;
+    }
+  }
+  return ops;
+}
+
+/** 渲染差异片段：改动字符高亮，并把空格 / 换行 / 制表符画成可见符号，避免「看起来一样」的空白差异。 */
+function ChangeMark({ text, side }: { text: string; side: "local" | "remote" }) {
+  const tone =
+    side === "local"
+      ? "bg-amber-400/45 text-ink-900 rounded-[2px]"
+      : "bg-ocean-500/30 text-ocean-900 rounded-[2px]";
+  const nodes: ReactNode[] = [];
+  let buf = "";
+  let seq = 0;
+  const flush = () => {
+    if (!buf) return;
+    nodes.push(
+      <mark key={seq++} className={tone}>
+        {buf}
+      </mark>,
+    );
+    buf = "";
+  };
+  for (const ch of Array.from(text)) {
+    if (ch === " ") {
+      flush();
+      nodes.push(
+        <mark key={seq++} className={tone} title="空格">
+          ␠
+        </mark>,
+      );
+    } else if (ch === "\t") {
+      flush();
+      nodes.push(
+        <mark key={seq++} className={tone} title="制表符">
+          ⇥
+        </mark>,
+      );
+    } else if (ch === "\r") {
+      flush();
+      nodes.push(
+        <mark key={seq++} className={tone} title="回车符 CR">
+          ␍
+        </mark>,
+      );
+    } else if (ch === "\n") {
+      flush();
+      nodes.push(
+        <span key={seq++}>
+          <mark className={tone} title="换行">
+            ↵
+          </mark>
+          <br />
+        </span>,
+      );
+    } else {
+      buf += ch;
+    }
+  }
+  flush();
+  return <>{nodes}</>;
+}
+
+function DiffSide({ ops, side }: { ops: CharDiffOp[]; side: "local" | "remote" }) {
+  return (
+    <>
+      {ops.map((op, index) =>
+        op.kind === "same" ? (
+          <span key={index}>{op.text}</span>
+        ) : op.kind === side ? (
+          <ChangeMark key={index} text={op.text} side={side} />
+        ) : null,
+      )}
+    </>
   );
 }
 
@@ -194,11 +333,20 @@ const ENTITY_LABEL: Record<string, string> = {
   flashcard: "闪卡",
 };
 
+/**
+ * 冲突中心首屏最多渲染的卡片数。待处理冲突可能积压到成千上万条，
+ * 每条又带本机/远端快照与逐行对照，整表渲染会让设置弹窗打开和关闭都卡好几秒；
+ * 这里分批渲染，其余通过「再显示」按需展开。
+ */
+const CONFLICT_BATCH_SIZE = 20;
+
 export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
   const [status, setStatus] = useState<SyncStatusView | null>(null);
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
+  const [conflictLimit, setConflictLimit] = useState(CONFLICT_BATCH_SIZE);
   const [loading, setLoading] = useState(true);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [dismissingAll, setDismissingAll] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
   const [integrity, setIntegrity] = useState<IntegrityReport | null>(null);
@@ -210,6 +358,7 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
       const [s, c] = await Promise.all([api.getSyncStatus(), api.listSyncConflicts()]);
       setStatus(s);
       setConflicts(c);
+      setConflictLimit(CONFLICT_BATCH_SIZE);
     } catch (e) {
       setNotice({ ok: false, text: `读取同步状态失败：${errorMessage(e)}` });
     } finally {
@@ -262,6 +411,38 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
       setNotice({ ok: false, text: `处理冲突失败：${errorMessage(e)}` });
     } finally {
       setResolvingId(null);
+    }
+  };
+
+  const handleDismiss = async (conflict: SyncConflict) => {
+    if (resolvingId) return;
+    setResolvingId(conflict.id);
+    setNotice(null);
+    try {
+      const res = await api.dismissSyncConflict(conflict.id);
+      setNotice({ ok: true, text: res.message });
+      await load();
+      await onChanged?.();
+    } catch (e) {
+      setNotice({ ok: false, text: `忽略冲突失败：${errorMessage(e)}` });
+    } finally {
+      setResolvingId(null);
+    }
+  };
+
+  const handleDismissAll = async () => {
+    if (dismissingAll || resolvingId) return;
+    setDismissingAll(true);
+    setNotice(null);
+    try {
+      const count = await api.dismissAllSyncConflicts();
+      setNotice({ ok: true, text: `已忽略 ${count} 条冲突，当前内容保持不变` });
+      await load();
+      await onChanged?.();
+    } catch (e) {
+      setNotice({ ok: false, text: `批量忽略失败：${errorMessage(e)}` });
+    } finally {
+      setDismissingAll(false);
     }
   };
 
@@ -349,7 +530,9 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
             <div className="text-meta font-semibold uppercase tracking-wide text-ink-400">待同步变更</div>
             <div className="mt-0.5 text-label font-bold text-ink-800">
               {status.pendingChanges}
-              <span className="ml-1 text-meta font-normal text-ink-400">/ 共 {status.latestSeq} 条日志</span>
+              <span className="ml-1 text-meta font-normal text-ink-400">
+                / 共 {status.changesTotal ?? status.latestSeq} 条日志
+              </span>
             </div>
           </div>
           <div className="rounded-xl border border-ink-900/[0.07] bg-paper-50/60 px-3 py-2">
@@ -400,12 +583,28 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
               {conflicts.length} 个待处理
             </span>
           )}
+          {conflicts.length > 0 && (
+            <>
+              <span className="flex-1" />
+              <button
+                type="button"
+                data-testid="sync-conflict-dismiss-all"
+                disabled={dismissingAll || resolvingId !== null}
+                title="关闭全部冲突记录，不改动任何本机或远端内容"
+                onClick={() => void handleDismissAll()}
+                className="rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-500 hover:bg-ink-900/[0.04] disabled:opacity-50"
+              >
+                {dismissingAll ? "处理中…" : "全部忽略（保留当前）"}
+              </button>
+            </>
+          )}
         </div>
         {conflicts.length === 0 ? (
           <p className="mt-1 text-meta text-ink-400">没有待处理的冲突。多端同时修改同一篇内容时，这里会保留双方版本供你决定。</p>
         ) : (
+          <>
           <ul className="mt-2 space-y-2">
-            {conflicts.map((conflict) => {
+            {conflicts.slice(0, conflictLimit).map((conflict) => {
               const busy = resolvingId === conflict.id;
               const fields = conflict.fields.length > 0 ? conflict.fields.join("、") : "内容";
               return (
@@ -436,6 +635,15 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
                       >
                         采用远端
                       </button>
+                      <button
+                        type="button"
+                        disabled={busy || dismissingAll}
+                        title="保留当前内容，仅关闭这条冲突记录"
+                        onClick={() => void handleDismiss(conflict)}
+                        className="rounded-lg border border-ink-900/15 bg-paper-50 px-2 py-1 text-meta font-semibold text-ink-500 hover:bg-ink-900/[0.04] disabled:opacity-50"
+                      >
+                        忽略
+                      </button>
                       {conflict.entityType === "note" && (
                         <button
                           type="button"
@@ -457,8 +665,13 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
                     {(conflict.fields.length > 0 ? conflict.fields : ["contentMd"]).map((field, index) => {
                       const localValue = conflict.localSnapshot?.[field];
                       const remoteValue = conflict.remoteSnapshot?.[field];
-                      const isContentDiff =
-                        field === "contentMd" && typeof localValue === "string" && typeof remoteValue === "string";
+                      const localText = typeof localValue === "string" ? localValue : null;
+                      const remoteText = typeof remoteValue === "string" ? remoteValue : null;
+                      const isContentDiff = field === "contentMd" && localText !== null && remoteText !== null;
+                      const charOps =
+                        !isContentDiff && localText !== null && remoteText !== null
+                          ? computeCharDiff(localText, remoteText)
+                          : null;
                       return (
                         <div
                           key={field}
@@ -470,7 +683,22 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
                             {FIELD_LABEL[field] ?? field}
                           </span>
                           {isContentDiff ? (
-                            <ConflictContentDiff localText={localValue} remoteText={remoteValue} />
+                            <ConflictContentDiff localText={localText ?? ""} remoteText={remoteText ?? ""} />
+                          ) : charOps ? (
+                            <>
+                              <div
+                                data-nf-char-diff
+                                className="min-w-0 whitespace-pre-wrap break-words text-ink-800"
+                              >
+                                {localText ? <DiffSide ops={charOps} side="local" /> : "（空）"}
+                              </div>
+                              <div
+                                data-nf-char-diff
+                                className="min-w-0 whitespace-pre-wrap break-words rounded bg-ocean-500/[0.07] px-1.5 py-0.5 text-ocean-900"
+                              >
+                                {remoteText ? <DiffSide ops={charOps} side="remote" /> : "（空）"}
+                              </div>
+                            </>
                           ) : (
                             <>
                               <div className="min-w-0 whitespace-pre-wrap break-words text-ink-800">
@@ -485,13 +713,33 @@ export function SyncCenterPanel({ onChanged }: SyncCenterPanelProps) {
                       );
                     })}
                     <p className="border-t border-ink-900/[0.06] px-2.5 py-1.5 text-meta text-ink-400">
-                      以上为双方内容不同的字段；正文按行对照并高亮改动行，点上方按钮选择保留整份本机或远端版本。
+                      以上为双方内容不同的字段；改动处按字符高亮，空格显示为 ␠、换行显示为 ↵、制表符显示为 ⇥；
+                      点上方按钮选择保留整份本机或远端版本。
                     </p>
                   </div>
                 </li>
               );
             })}
           </ul>
+          {conflicts.length > conflictLimit && (
+            <div
+              data-testid="sync-conflict-more"
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-900/[0.08] bg-paper-50/60 px-3 py-2 text-meta text-ink-500"
+            >
+              <span>
+                已显示 {conflictLimit} / {conflicts.length} 个待处理冲突，其余按需展开
+              </span>
+              <button
+                type="button"
+                data-testid="sync-conflict-show-more"
+                onClick={() => setConflictLimit((limit) => limit + CONFLICT_BATCH_SIZE)}
+                className="rounded-lg border border-ink-900/15 bg-paper-50 px-2.5 py-1 font-semibold text-ink-700 transition hover:bg-ink-900/[0.04]"
+              >
+                再显示 {Math.min(CONFLICT_BATCH_SIZE, conflicts.length - conflictLimit)} 个
+              </button>
+            </div>
+          )}
+          </>
         )}
       </div>
 

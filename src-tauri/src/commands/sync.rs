@@ -2353,6 +2353,23 @@ pub fn resolve_sync_conflict(
 }
 
 #[tauri::command]
+pub fn dismiss_sync_conflict(
+    state: State<'_, AppState>,
+    conflict_id: String,
+) -> AppResult<ResolveConflictResult> {
+    state
+        .db
+        .with_conn(|conn| sync_v2::dismiss_conflict(conn, &conflict_id))
+}
+
+#[tauri::command]
+pub fn dismiss_all_sync_conflicts(state: State<'_, AppState>) -> AppResult<usize> {
+    state
+        .db
+        .with_conn(|conn| sync_v2::dismiss_all_conflicts(conn))
+}
+
+#[tauri::command]
 pub fn get_sync_status(state: State<'_, AppState>) -> AppResult<SyncStatusView> {
     state.db.with_conn(|conn| sync_v2::sync_status(conn))
 }

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type {
   BackupEntry,
+  BackupResult,
   BackupVerifyReport,
   Course,
   PruneReport,
@@ -36,7 +37,7 @@ interface SettingsModalProps {
   testRunning: boolean;
   onRunSelfTest: () => Promise<void>;
   onClose: () => void;
-  onBackupDatabase: () => Promise<void>;
+  onBackupDatabase: () => Promise<BackupResult | null>;
   onListBackups: () => Promise<BackupEntry[]>;
   onRestoreBackup: (fileName: string) => Promise<void>;
   onVerifyBackup?: (fileName: string) => Promise<BackupVerifyReport>;
@@ -223,6 +224,7 @@ export function SettingsModal({
                 restoring={false}
                 exporting={exporting}
                 syncing={syncing}
+                platform={platform}
               />
               <DataTransferPanel
                 courses={courses}

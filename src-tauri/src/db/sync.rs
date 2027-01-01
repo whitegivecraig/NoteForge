@@ -6,14 +6,50 @@ use crate::db::migrations;
 use crate::db::repo::{in_savepoint, now_iso};
 use crate::error::AppResult;
 use crate::models::{
-    SyncAiProviderRow, SyncAnnotationRow, SyncBundle, SyncCardReviewLogRow, SyncCourseRow,
-    SyncDeadlineRow, SyncDocumentRow, SyncExcerptRow, SyncFlashcardRow, SyncHarnessTaskRow,
-    SyncMergeReport, SyncNoteRow,
+    SyncAiConversationRow, SyncAiMessageRow, SyncAiProviderRow, SyncAnnotationRow, SyncBundle,
+    SyncCardReviewLogRow, SyncCourseRow, SyncDeadlineRow, SyncDocumentRow, SyncExcerptRow,
+    SyncFlashcardRow, SyncHarnessTaskRow, SyncKvRow, SyncMergeReport, SyncNoteRevisionRow,
+    SyncNoteRow, SyncReadingArticleRow, SyncReadingTranslationRow, SyncStudyGoalRow,
 };
 use crate::secrets;
 
+/// 逐行收集导出结果：单行读取/转换失败（典型是文本列里混进了非法 UTF-8 字节，
+/// 或列类型与预期不符）只跳过这一行并记一条警告，而不是让整个同步包导出报错——
+/// 否则一行坏数据就会把局域网 Hub 的 GET /noteforge/sync-bundle.json 打成 500，
+/// 卡住所有设备（手机/平板）的同步。
+fn collect_export_rows<T, F>(
+    rows: rusqlite::MappedRows<'_, F>,
+    table: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<T>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    let mut first_error = String::new();
+    for row in rows {
+        match row {
+            Ok(value) => out.push(value),
+            Err(err) => {
+                if skipped == 0 {
+                    first_error = err.to_string();
+                }
+                skipped += 1;
+            }
+        }
+    }
+    if skipped > 0 {
+        let note = format!("{table}：跳过 {skipped} 行异常数据（{first_error}）");
+        eprintln!("[noteforge-sync] 导出同步包时{note}");
+        warnings.push(note);
+    }
+    out
+}
+
 pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<SyncBundle> {
     let since_filter = since.map(str::trim).filter(|s| !s.is_empty());
+    let mut warnings: Vec<String> = Vec::new();
 
     let mut courses = Vec::new();
     let mut stmt = conn.prepare(
@@ -22,7 +58,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncCourseRow {
             id: r.get(0)?,
             name: r.get(1)?,
@@ -35,9 +71,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             updated_at: r.get(8)?,
             deleted_at: r.get(9)?,
         })
-    })? {
-        courses.push(row?);
-    }
+    })?;
+    courses.extend(collect_export_rows(rows, "courses", &mut warnings));
 
     let mut notes = Vec::new();
     let mut stmt = conn.prepare(
@@ -47,7 +82,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncNoteRow {
             id: r.get(0)?,
             course_id: r.get(1)?,
@@ -62,9 +97,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             updated_at: r.get(10)?,
             deleted_at: r.get(11)?,
         })
-    })? {
-        notes.push(row?);
-    }
+    })?;
+    notes.extend(collect_export_rows(rows, "notes", &mut warnings));
 
     let mut flashcards = Vec::new();
     let mut stmt = conn.prepare(
@@ -75,7 +109,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncFlashcardRow {
             id: r.get(0)?,
             course_id: r.get(1)?,
@@ -98,9 +132,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             updated_at: r.get(18)?,
             deleted_at: r.get(19)?,
         })
-    })? {
-        flashcards.push(row?);
-    }
+    })?;
+    flashcards.extend(collect_export_rows(rows, "flashcards", &mut warnings));
 
     let mut card_review_logs = Vec::new();
     let mut stmt = conn.prepare(
@@ -110,7 +143,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncCardReviewLogRow {
             id: r.get(0)?,
             card_id: r.get(1)?,
@@ -128,9 +161,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             updated_at: r.get(13)?,
             deleted_at: r.get(14)?,
         })
-    })? {
-        card_review_logs.push(row?);
-    }
+    })?;
+    card_review_logs.extend(collect_export_rows(rows, "card_review_logs", &mut warnings));
 
     let mut documents = Vec::new();
     let mut stmt = conn.prepare(
@@ -139,7 +171,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         let file_path: String = r.get(3)?;
         let p = Path::new(&file_path);
         let in_library = p
@@ -165,9 +197,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             updated_at: r.get(8)?,
             deleted_at: r.get(9)?,
         })
-    })? {
-        documents.push(row?);
-    }
+    })?;
+    documents.extend(collect_export_rows(rows, "documents", &mut warnings));
 
     let mut excerpts = Vec::new();
     let mut stmt = conn.prepare(
@@ -176,7 +207,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncExcerptRow {
             id: r.get(0)?,
             document_id: r.get(1)?,
@@ -191,9 +222,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             updated_at: r.get(8)?,
             deleted_at: r.get(9)?,
         })
-    })? {
-        excerpts.push(row?);
-    }
+    })?;
+    excerpts.extend(collect_export_rows(rows, "excerpts", &mut warnings));
 
     let mut annotations = Vec::new();
     let mut stmt = conn.prepare(
@@ -202,7 +232,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncAnnotationRow {
             id: r.get(0)?,
             document_id: r.get(1)?,
@@ -215,23 +245,28 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             updated_at: r.get(8)?,
             deleted_at: r.get(9)?,
         })
-    })? {
-        annotations.push(row?);
-    }
+    })?;
+    annotations.extend(collect_export_rows(rows, "annotations", &mut warnings));
 
     // Fill missing capture file names / SHA-256 hashes so receivers can pull
-    // the task screenshot PNGs from the capture relay channel.
-    crate::db::harness::ensure_capture_metadata(conn)?;
+    // the task screenshot PNGs from the capture relay channel. 补全失败（例如某行
+    // 截图路径含非法编码）只记警告，不阻断导出。
+    if let Err(err) = crate::db::harness::ensure_capture_metadata(conn) {
+        let note = format!("harness_tasks：截图元数据补全失败，已跳过（{err}）");
+        eprintln!("[noteforge-sync] 导出同步包时{note}");
+        warnings.push(note);
+    }
     let mut harness_tasks = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT id, course_id, title, question_md, source_doc_id, source_page,
                 capture_path, capture_file_name, capture_sha256, payload_json, result_json,
-                status, error, note_id, claimed_by, lease_expires_at, target_worker, created_at, updated_at, completed_at
+                status, error, note_id, claimed_by, lease_expires_at, target_worker, created_at, updated_at, completed_at,
+                deleted_at
            FROM harness_tasks
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncHarnessTaskRow {
             id: r.get(0)?,
             course_id: r.get(1)?,
@@ -253,10 +288,10 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             created_at: r.get(17)?,
             updated_at: r.get(18)?,
             completed_at: r.get(19)?,
+            deleted_at: r.get(20)?,
         })
-    })? {
-        harness_tasks.push(row?);
-    }
+    })?;
+    harness_tasks.extend(collect_export_rows(rows, "harness_tasks", &mut warnings));
 
     let mut deadlines = Vec::new();
     let mut stmt = conn.prepare(
@@ -265,7 +300,7 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    for row in stmt.query_map(params![since_filter], |r| {
+    let rows = stmt.query_map(params![since_filter], |r| {
         Ok(SyncDeadlineRow {
             id: r.get(0)?,
             course_id: r.get(1)?,
@@ -275,9 +310,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
         })
-    })? {
-        deadlines.push(row?);
-    }
+    })?;
+    deadlines.extend(collect_export_rows(rows, "deadlines", &mut warnings));
 
     let db_path = connection_db_path(conn);
     let mut ai_providers = Vec::new();
@@ -288,8 +322,8 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
           WHERE (?1 IS NULL OR updated_at >= ?1)
           ORDER BY updated_at ASC",
     )?;
-    let provider_rows: Vec<SyncAiProviderRow> = stmt
-        .query_map(params![since_filter], |r| {
+    let provider_rows: Vec<SyncAiProviderRow> = collect_export_rows(
+        stmt.query_map(params![since_filter], |r| {
             Ok(SyncAiProviderRow {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -303,8 +337,10 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
                 updated_at: r.get(8)?,
                 deleted_at: r.get(9)?,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        })?,
+        "ai_providers",
+        &mut warnings,
+    );
     for mut row in provider_rows {
         // API keys live in the per-device encrypted secret store; attach the
         // plaintext only for the wire so the peer can store it in its own store.
@@ -314,6 +350,155 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
             }
         }
         ai_providers.push(row);
+    }
+
+    let mut reading_articles = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, title, content, source, cover_url, source_doc_id, source_page,
+                    created_at, updated_at, deleted_at
+               FROM reading_articles
+              ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncReadingArticleRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                content: r.get(2)?,
+                source: r.get(3)?,
+                cover_url: r.get(4)?,
+                source_doc_id: r.get(5)?,
+                source_page: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+                deleted_at: r.get(9)?,
+            })
+        })?;
+        reading_articles.extend(collect_export_rows(rows, "reading_articles", &mut warnings));
+    }
+
+    let mut reading_translations = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, article_id, text, created_at, updated_at, deleted_at
+               FROM reading_translations
+              ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncReadingTranslationRow {
+                id: r.get(0)?,
+                article_id: r.get(1)?,
+                text: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+                deleted_at: r.get(5)?,
+            })
+        })?;
+        reading_translations.extend(collect_export_rows(rows, "reading_translations", &mut warnings));
+    }
+
+    let mut study_goals = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, value, updated_at
+               FROM study_goals
+              ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncStudyGoalRow {
+                id: r.get(0)?,
+                value: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        })?;
+        study_goals.extend(collect_export_rows(rows, "study_goals", &mut warnings));
+    }
+
+    let mut kv_states = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, value, updated_at
+               FROM sync_kv
+              ORDER BY updated_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncKvRow {
+                id: r.get(0)?,
+                value: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        })?;
+        kv_states.extend(collect_export_rows(rows, "sync_kv", &mut warnings));
+    }
+
+    let mut ai_conversations = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, course_id, note_id, document_id, provider_id, title,
+                    created_at, updated_at, deleted_at
+               FROM ai_conversations
+              ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncAiConversationRow {
+                id: r.get(0)?,
+                course_id: r.get(1)?,
+                note_id: r.get(2)?,
+                document_id: r.get(3)?,
+                provider_id: r.get(4)?,
+                title: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+                deleted_at: r.get(8)?,
+            })
+        })?;
+        ai_conversations.extend(collect_export_rows(rows, "ai_conversations", &mut warnings));
+    }
+
+    let mut ai_messages = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, role, content_md, attachments_json,
+                    created_at, updated_at, deleted_at
+               FROM ai_messages
+              ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncAiMessageRow {
+                id: r.get(0)?,
+                conversation_id: r.get(1)?,
+                role: r.get(2)?,
+                content_md: r.get(3)?,
+                attachments_json: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+                deleted_at: r.get(7)?,
+            })
+        })?;
+        ai_messages.extend(collect_export_rows(rows, "ai_messages", &mut warnings));
+    }
+
+    let mut note_revisions = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, note_id, course_id, title, content_md, note_type, tags_json, source, created_at
+               FROM note_revisions
+              ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncNoteRevisionRow {
+                id: r.get(0)?,
+                note_id: r.get(1)?,
+                course_id: r.get(2)?,
+                title: r.get(3)?,
+                content_md: r.get(4)?,
+                note_type: r.get(5)?,
+                tags_json: r.get(6)?,
+                source: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        note_revisions.extend(collect_export_rows(rows, "note_revisions", &mut warnings));
     }
 
     Ok(SyncBundle {
@@ -330,6 +515,14 @@ pub fn export_sync_bundle(conn: &Connection, since: Option<&str>) -> AppResult<S
         harness_tasks,
         deadlines,
         ai_providers,
+        reading_articles,
+        reading_translations,
+        study_goals,
+        kv_states,
+        ai_conversations,
+        ai_messages,
+        note_revisions,
+        export_warnings: warnings,
     })
 }
 
@@ -747,13 +940,13 @@ pub fn import_sync_bundle_with_library(
                         "INSERT INTO harness_tasks (
                             id, course_id, title, question_md, source_doc_id, source_page,
                             capture_path, capture_file_name, capture_sha256, payload_json, result_json,
-                            status, error, note_id, claimed_by, lease_expires_at, target_worker, created_at, updated_at, completed_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                            status, error, note_id, claimed_by, lease_expires_at, target_worker, created_at, updated_at, completed_at, deleted_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                         params![
                             t.id, course_id, t.title, t.question_md, t.source_doc_id, t.source_page,
                             t.capture_path, t.capture_file_name, t.capture_sha256, t.payload_json, t.result_json,
                             t.status, t.error, t.note_id, t.claimed_by, t.lease_expires_at, t.target_worker,
-                            t.created_at, t.updated_at, t.completed_at
+                            t.created_at, t.updated_at, t.completed_at, t.deleted_at
                         ],
                     )?;
                     report.harness_tasks_inserted += 1;
@@ -765,13 +958,14 @@ pub fn import_sync_bundle_with_library(
                                 source_page = ?6, capture_path = ?7, capture_file_name = ?8,
                                 capture_sha256 = ?9, payload_json = ?10, result_json = ?11,
                                 status = ?12, error = ?13, note_id = ?14, claimed_by = ?15,
-                                lease_expires_at = ?16, target_worker = ?17, updated_at = ?18, completed_at = ?19
+                                lease_expires_at = ?16, target_worker = ?17, updated_at = ?18, completed_at = ?19,
+                                deleted_at = ?20
                           WHERE id = ?1",
                         params![
                             t.id, course_id, t.title, t.question_md, t.source_doc_id, t.source_page,
                             t.capture_path, t.capture_file_name, t.capture_sha256, t.payload_json, t.result_json,
                             t.status, t.error, t.note_id, t.claimed_by, t.lease_expires_at, t.target_worker,
-                            t.updated_at, t.completed_at
+                            t.updated_at, t.completed_at, t.deleted_at
                         ],
                     )?;
                     report.harness_tasks_updated += 1;
@@ -893,6 +1087,390 @@ pub fn import_sync_bundle_with_library(
             if let Some(key) = incoming_key {
                 secret_actions.push((p.id.clone(), Some(key)));
             }
+        }
+
+        // 英文精读文章：LWW on updatedAt（毫秒整数）。新端首次同步即可拿到文章，
+        // 且译文 key 里带文章 id，文章先落库后译文才能对应展示。
+        for a in &bundle.reading_articles {
+            let local_ts: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM reading_articles WHERE id = ?1",
+                    params![a.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO reading_articles
+                            (id, title, content, source, cover_url, source_doc_id, source_page,
+                             created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            a.id,
+                            a.title,
+                            a.content,
+                            a.source,
+                            a.cover_url,
+                            a.source_doc_id,
+                            a.source_page,
+                            a.created_at,
+                            a.updated_at,
+                            a.deleted_at,
+                        ],
+                    )?;
+                }
+                Some(ts) if a.updated_at > ts => {
+                    tx.execute(
+                        "UPDATE reading_articles
+                            SET title = ?2, content = ?3, source = ?4, cover_url = ?5,
+                                source_doc_id = ?6, source_page = ?7, updated_at = ?8, deleted_at = ?9
+                          WHERE id = ?1",
+                        params![
+                            a.id,
+                            a.title,
+                            a.content,
+                            a.source,
+                            a.cover_url,
+                            a.source_doc_id,
+                            a.source_page,
+                            a.updated_at,
+                            a.deleted_at,
+                        ],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 英文精读译文缓存：每条译文对应「文章 + 段落 + 原文哈希」，LWW on updatedAt。
+        for t in &bundle.reading_translations {
+            if t.text.trim().is_empty() {
+                continue;
+            }
+            let local_ts: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM reading_translations WHERE id = ?1",
+                    params![t.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO reading_translations
+                            (id, article_id, text, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            t.id,
+                            t.article_id,
+                            t.text,
+                            t.created_at,
+                            t.updated_at,
+                            t.deleted_at,
+                        ],
+                    )?;
+                }
+                Some(ts) if t.updated_at > ts => {
+                    tx.execute(
+                        "UPDATE reading_translations
+                            SET article_id = ?2, text = ?3, updated_at = ?4, deleted_at = ?5
+                          WHERE id = ?1",
+                        params![t.id, t.article_id, t.text, t.updated_at, t.deleted_at],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 学习每日目标：LWW on updatedAt（毫秒整数），电脑/平板/手机共用同一份目标。
+        for g in &bundle.study_goals {
+            let local_ts: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM study_goals WHERE id = ?1",
+                    params![g.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let value = g.value.clamp(5, 200);
+            let updated_at = g.updated_at.max(0);
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO study_goals (id, value, updated_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![g.id, value, updated_at],
+                    )?;
+                }
+                Some(ts) if updated_at > ts => {
+                    tx.execute(
+                        "UPDATE study_goals
+                            SET value = ?2, updated_at = ?3
+                          WHERE id = ?1",
+                        params![g.id, value, updated_at],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 通用用户状态 KV：LWW on updatedAt（毫秒整数）。
+        for kv in &bundle.kv_states {
+            let id = kv.id.trim();
+            if id.is_empty() || id.len() > 200 {
+                continue;
+            }
+            let local: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT updated_at, value FROM sync_kv WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let updated_at = kv.updated_at.max(0);
+            match local {
+                None => {
+                    tx.execute(
+                        "INSERT INTO sync_kv (id, value, updated_at) VALUES (?1, ?2, ?3)",
+                        params![id, kv.value, updated_at],
+                    )?;
+                }
+                Some((ts, local_value))
+                    if updated_at > ts || (updated_at == ts && kv.value != local_value) =>
+                {
+                    tx.execute(
+                        "UPDATE sync_kv SET value = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, kv.value, updated_at],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        // AI 对话：含 deleted_at 墓碑，按 updated_at 字符串 LWW。
+        for c in &bundle.ai_conversations {
+            if c.id.trim().is_empty() {
+                continue;
+            }
+            let course_id = match c.course_id.as_deref() {
+                Some(cid) if !cid.is_empty() && row_exists(tx, "courses", cid)? => Some(cid),
+                _ => None,
+            };
+            let note_id = match c.note_id.as_deref() {
+                Some(nid) if !nid.is_empty() && row_exists(tx, "notes", nid)? => Some(nid),
+                _ => None,
+            };
+            let document_id = match c.document_id.as_deref() {
+                Some(did) if !did.is_empty() && row_exists(tx, "documents", did)? => Some(did),
+                _ => None,
+            };
+            let provider_id = match c.provider_id.as_deref() {
+                Some(pid) if !pid.is_empty() && row_exists(tx, "ai_providers", pid)? => Some(pid),
+                _ => None,
+            };
+            let title = if c.title.trim().is_empty() {
+                "新学习对话"
+            } else {
+                c.title.as_str()
+            };
+            let now = now_iso();
+            let created_at = if c.created_at.trim().is_empty() {
+                now.as_str()
+            } else {
+                c.created_at.as_str()
+            };
+            let updated_at = if c.updated_at.trim().is_empty() {
+                now.as_str()
+            } else {
+                c.updated_at.as_str()
+            };
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM ai_conversations WHERE id = ?1",
+                    params![c.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO ai_conversations
+                            (id, course_id, note_id, document_id, provider_id, title,
+                             created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            c.id,
+                            course_id,
+                            note_id,
+                            document_id,
+                            provider_id,
+                            title,
+                            created_at,
+                            updated_at,
+                            c.deleted_at,
+                        ],
+                    )?;
+                }
+                Some(ts) if updated_at > ts.as_str() => {
+                    tx.execute(
+                        "UPDATE ai_conversations
+                            SET course_id = ?2, note_id = ?3, document_id = ?4, provider_id = ?5,
+                                title = ?6, updated_at = ?7, deleted_at = ?8
+                          WHERE id = ?1",
+                        params![
+                            c.id,
+                            course_id,
+                            note_id,
+                            document_id,
+                            provider_id,
+                            title,
+                            updated_at,
+                            c.deleted_at,
+                        ],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        // AI 消息：依赖已导入的会话，按 updated_at 字符串 LWW。
+        for m in &bundle.ai_messages {
+            if m.id.trim().is_empty() || !row_exists(tx, "ai_conversations", &m.conversation_id)? {
+                continue;
+            }
+            let role = match m.role.as_str() {
+                "system" | "user" | "assistant" | "tool" => m.role.as_str(),
+                _ => "user",
+            };
+            let attachments_json = if m.attachments_json.trim().is_empty()
+                || tx
+                    .query_row(
+                        "SELECT json_valid(?1)",
+                        params![m.attachments_json],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 1
+            {
+                "[]"
+            } else {
+                m.attachments_json.as_str()
+            };
+            let now = now_iso();
+            let created_at = if m.created_at.trim().is_empty() {
+                now.as_str()
+            } else {
+                m.created_at.as_str()
+            };
+            let updated_at = if m.updated_at.trim().is_empty() {
+                now.as_str()
+            } else {
+                m.updated_at.as_str()
+            };
+            let local_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM ai_messages WHERE id = ?1",
+                    params![m.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local_ts {
+                None => {
+                    tx.execute(
+                        "INSERT INTO ai_messages
+                            (id, conversation_id, role, content_md, attachments_json,
+                             created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            m.id,
+                            m.conversation_id,
+                            role,
+                            m.content_md,
+                            attachments_json,
+                            created_at,
+                            updated_at,
+                            m.deleted_at,
+                        ],
+                    )?;
+                }
+                Some(ts) if updated_at > ts.as_str() => {
+                    tx.execute(
+                        "UPDATE ai_messages
+                            SET role = ?2, content_md = ?3, attachments_json = ?4,
+                                updated_at = ?5, deleted_at = ?6
+                          WHERE id = ?1",
+                        params![
+                            m.id,
+                            role,
+                            m.content_md,
+                            attachments_json,
+                            updated_at,
+                            m.deleted_at,
+                        ],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 笔记历史版本：只增不改，依赖笔记已存在；重复 id 跳过。
+        for rev in &bundle.note_revisions {
+            if rev.id.trim().is_empty() || !row_exists(tx, "notes", &rev.note_id)? {
+                continue;
+            }
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM note_revisions WHERE id = ?1",
+                    params![rev.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            let note_type = match rev.note_type.as_str() {
+                "note" | "outline" | "mistake" | "summary" | "handwriting" => rev.note_type.as_str(),
+                _ => "note",
+            };
+            let source = match rev.source.as_str() {
+                "create" | "update" | "restore" => rev.source.as_str(),
+                _ => "update",
+            };
+            let tags_json = if rev.tags_json.trim().is_empty()
+                || tx
+                    .query_row(
+                        "SELECT json_valid(?1)",
+                        params![rev.tags_json],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 1
+            {
+                "[]"
+            } else {
+                rev.tags_json.as_str()
+            };
+            let created_at = if rev.created_at.trim().is_empty() {
+                now_iso()
+            } else {
+                rev.created_at.clone()
+            };
+            tx.execute(
+                "INSERT INTO note_revisions
+                    (id, note_id, course_id, title, content_md, note_type, tags_json, source, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    rev.id,
+                    rev.note_id,
+                    rev.course_id,
+                    rev.title,
+                    rev.content_md,
+                    note_type,
+                    tags_json,
+                    source,
+                    created_at,
+                ],
+            )?;
         }
 
         report.changed_rows = tx.total_changes().saturating_sub(rows_before) as usize;

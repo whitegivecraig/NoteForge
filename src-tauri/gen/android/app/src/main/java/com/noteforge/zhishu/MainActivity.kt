@@ -1,14 +1,17 @@
 package com.noteforge.zhishu
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.print.PrintAttributes
@@ -20,6 +23,7 @@ import android.util.Base64
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -30,6 +34,8 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.DatagramPacket
@@ -39,14 +45,24 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import kotlin.math.max
 
 class MainActivity : TauriActivity() {
   private var bridgeWebView: WebView? = null
   private val syncBusy = AtomicBoolean(false)
   private val discoverBusy = AtomicBoolean(false)
+  /** Android 17 本地网络权限：等待系统授权框结果期间暂存的后续动作与拒绝回调。 */
+  private var pendingLocalNetAction: (() -> Unit)? = null
+  private var pendingLocalNetDenied: (() -> Unit)? = null
   /** v2.3.0 拍题：系统相机输出到 cacheDir 的临时文件（Activity 回传前暂存）。 */
   private var pendingQuestionCameraFile: File? = null
   private var ttsEngine: TextToSpeech? = null
@@ -100,6 +116,21 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun discoverLan(port: Int) {
       val targetPort = if (port > 0) port else 8765
+      runWithLocalNetworkPermission(
+        action = { discoverLanNow(targetPort) },
+        onDenied = {
+          notifyJsDiscovered(
+            JSONObject().apply {
+              put("ok", false)
+              put("servers", JSONArray())
+              put("error", "未获得本地网络权限：请到 系统设置 → 应用 → NoteForge → 权限 中开启「附近设备 / 本地网络」后再搜索")
+            },
+          )
+        },
+      )
+    }
+
+    private fun discoverLanNow(targetPort: Int) {
       if (!discoverBusy.compareAndSet(false, true)) return
       Thread {
         val servers = JSONArray()
@@ -217,19 +248,239 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    /**
+     * 正常从书架 / 搜索打开带 PDF 的原生手写页：只恢复上次保存的缩放与滚动位置，
+     * 不写一次性强制落页契约（否则从书架重开已看过的 PDF 会被重置到传入页码，通常是第 1 页）。
+     */
     @JavascriptInterface
     fun openInkWithPdf(docId: String, title: String, pageNumber: Int, pdfPath: String) {
       runOnUiThread {
+        val safePage = max(1, pageNumber)
+        // 清理可能残留的强制落页键（例如上次强制跳页启动失败），避免影响本次正常恢复。
+        getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC)
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM)
+          .remove(NativeInkActivity.KEY_PENDING_TOOL)
+          .remove(NativeInkActivity.KEY_PENDING_COLOR)
+          .remove(NativeInkActivity.KEY_PENDING_WIDTH)
+          .apply()
+        launchNativeInk(docId, title, safePage, pdfPath)
+      }
+    }
+
+    /**
+     * 从 WebView 划词页切回原生手写（或按页码显式跳转）：写入一次性强制页码契约，
+     * 由 InkCanvasView.restoreViewportState() 消费并清除，确保精准落到同一页。
+     * key 名称 / 类型与 InkCanvasView 的读取端共用同一组常量，逐字一致。
+     */
+    @JavascriptInterface
+    fun openInkWithPdfAtPage(docId: String, title: String, pageNumber: Int, pdfPath: String) {
+      runOnUiThread {
+        val safePage = max(1, pageNumber)
+        getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .putString(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC, docId)
+          .putInt(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM, safePage)
+          .apply()
+        launchNativeInk(docId, title, safePage, pdfPath)
+      }
+    }
+
+    /**
+     * v2.4.x：APK 划词 WebView 左侧笔栏（与原生手写页同一套 UI）点笔 / 荧 / 擦 / 线宽 / 颜色后回跳：
+     * 写入一次性强制落页契约 + 工具预置（tool / color 传空串、width ≤ 0 表示该项保持原生页当前选择），
+     * 由 NativeInkActivity 在 onCreate / onNewIntent / onResume 消费并删除。
+     */
+    @JavascriptInterface
+    fun openInkWithPdfAtPagePreset(
+      docId: String,
+      title: String,
+      pageNumber: Int,
+      pdfPath: String,
+      tool: String,
+      color: String,
+      width: Float,
+    ) {
+      runOnUiThread {
+        val safePage = max(1, pageNumber)
+        val editor = getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .putString(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC, docId)
+          .putInt(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM, safePage)
+        if (tool.isNotBlank()) editor.putString(NativeInkActivity.KEY_PENDING_TOOL, tool)
+        if (color.isNotBlank()) editor.putString(NativeInkActivity.KEY_PENDING_COLOR, color)
+        if (width > 0f) editor.putFloat(NativeInkActivity.KEY_PENDING_WIDTH, width)
+        editor.apply()
+        launchNativeInk(docId, title, safePage, pdfPath)
+      }
+    }
+
+    private fun launchNativeInk(docId: String, title: String, safePage: Int, pdfPath: String) {
+      try {
         val intent = Intent(this@MainActivity, NativeInkActivity::class.java).apply {
+          // 优先把已保活的 NativeInkActivity 提至前台，经 onNewIntent 复用 PdfRenderer 与缓存位图，0 重建秒切。
+          addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
           putExtra(NativeInkActivity.EXTRA_DOC_ID, docId)
           putExtra(NativeInkActivity.EXTRA_TITLE, title)
-          putExtra(NativeInkActivity.EXTRA_PAGE, pageNumber)
+          putExtra(NativeInkActivity.EXTRA_PAGE, safePage)
           if (pdfPath.isNotBlank()) {
             putExtra(NativeInkActivity.EXTRA_PDF_PATH, pdfPath)
           }
         }
         startActivity(intent)
+        // 取消系统默认的转场动画：从划词页切回原生手写时无跳闪切换。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        } else {
+          @Suppress("DEPRECATION")
+          overridePendingTransition(0, 0)
+        }
+      } catch (_: Exception) {
+        // 启动失败时清掉刚写入的强制页码，避免残留契约污染之后从书架的正常打开。
+        getSharedPreferences(InkCanvasView.PREFS_INK, MODE_PRIVATE)
+          .edit()
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_DOC)
+          .remove(InkCanvasView.KEY_PENDING_FORCE_PAGE_NUM)
+          .remove(NativeInkActivity.KEY_PENDING_TOOL)
+          .remove(NativeInkActivity.KEY_PENDING_COLOR)
+          .remove(NativeInkActivity.KEY_PENDING_WIDTH)
+          .apply()
       }
+    }
+
+    /** 前端消费「划词」回传载荷后确认清除，native 侧据此停止重试派发。 */
+    @JavascriptInterface
+    fun ackSelectReader() {
+      getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+        .edit()
+        .remove(NativeInkActivity.KEY_PENDING_SELECT_READER)
+        .apply()
+    }
+
+    /**
+     * v2.4.x 笔盒：划词 WebView 左侧笔栏的「笔盒」面板与原生 Kotlin 手写页共用同一份数据，
+     * 统一存在 noteforge_ink_prefs（pen_box_v1）。读取返回 JSON 数组；保存校验失败返回 false。
+     */
+    @JavascriptInterface
+    fun getInkPenBox(): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      return InkPenBox.toJson(InkPenBox.load(prefs))
+    }
+
+    @JavascriptInterface
+    fun saveInkPenBox(json: String): Boolean {
+      val parsed = InkPenBox.parse(json) ?: return false
+      if (parsed.isEmpty() || parsed.size > InkPenBox.MAX_PENS) return false
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      InkPenBox.save(prefs, parsed)
+      return true
+    }
+
+    @JavascriptInterface
+    fun getInkPenBoxUpdatedAt(): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      return InkPenBox.updatedAt(prefs).toString()
+    }
+
+    @JavascriptInterface
+    fun saveInkPenBoxAt(json: String, updatedAt: String): Boolean {
+      val parsed = InkPenBox.parse(json) ?: return false
+      if (parsed.isEmpty() || parsed.size > InkPenBox.MAX_PENS) return false
+      val ts = updatedAt.trim().toLongOrNull()?.takeIf { it > 0L } ?: System.currentTimeMillis()
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      InkPenBox.saveAt(prefs, parsed, ts)
+      return true
+    }
+
+    /** 文档书签：列出原生 SharedPreferences 里存过书签的文档 id 列表。 */
+    @JavascriptInterface
+    fun getNativeBookmarkDocs(): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      val arr = JSONArray()
+      val prefix = "native_bookmarks_"
+      for (key in prefs.all.keys) {
+        if (key.startsWith(prefix) && !key.endsWith("_updated_at")) {
+          arr.put(key.removePrefix(prefix))
+        }
+      }
+      return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun getNativeBookmarks(docId: String): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      return prefs.getString("native_bookmarks_$docId", "[]") ?: "[]"
+    }
+
+    @JavascriptInterface
+    fun getNativeBookmarksUpdatedAt(docId: String): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      return prefs.getLong("native_bookmarks_${docId}_updated_at", 0L).toString()
+    }
+
+    @JavascriptInterface
+    fun saveNativeBookmarksAt(docId: String, pagesJson: String, updatedAt: String): Boolean {
+      if (docId.isBlank()) return false
+      val input = try {
+        JSONArray(pagesJson)
+      } catch (_: Exception) {
+        return false
+      }
+      val out = JSONArray()
+      val seen = sortedSetOf<Int>()
+      for (i in 0 until input.length()) {
+        val page = input.optInt(i, 0)
+        if (page > 0) seen.add(page)
+      }
+      for (page in seen) out.put(page)
+      val ts = updatedAt.trim().toLongOrNull()?.takeIf { it > 0L } ?: System.currentTimeMillis()
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      prefs.edit()
+        .putString("native_bookmarks_$docId", out.toString())
+        .putLong("native_bookmarks_${docId}_updated_at", ts)
+        .apply()
+      return true
+    }
+
+    /** 原生手写页阅读页码：列出存过页码的文档 id 列表。 */
+    @JavascriptInterface
+    fun getNativeReaderPageDocs(): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      val arr = JSONArray()
+      val prefix = "native_reader_page_"
+      for (key in prefs.all.keys) {
+        if (key.startsWith(prefix) && !key.endsWith("_updated_at")) {
+          arr.put(key.removePrefix(prefix))
+        }
+      }
+      return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun getNativeReaderPage(docId: String): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      return prefs.getString("native_reader_page_$docId", "1") ?: "1"
+    }
+
+    @JavascriptInterface
+    fun getNativeReaderPageUpdatedAt(docId: String): String {
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      return prefs.getLong("native_reader_page_${docId}_updated_at", 0L).toString()
+    }
+
+    @JavascriptInterface
+    fun saveNativeReaderPageAt(docId: String, page: String, updatedAt: String): Boolean {
+      if (docId.isBlank()) return false
+      val pageNum = page.trim().toIntOrNull() ?: return false
+      if (pageNum < 1) return false
+      val ts = updatedAt.trim().toLongOrNull()?.takeIf { it > 0L } ?: System.currentTimeMillis()
+      val prefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+      prefs.edit()
+        .putString("native_reader_page_$docId", pageNum.toString())
+        .putLong("native_reader_page_${docId}_updated_at", ts)
+        .apply()
+      return true
     }
 
     private fun authHeader(username: String, password: String): String {
@@ -266,6 +517,20 @@ class MainActivity : TauriActivity() {
      */
     @JavascriptInterface
     fun syncNativeAll(baseUrl: String, localBundleJson: String, username: String, password: String, syncAttachments: Boolean) {
+      runWithLocalNetworkPermission(
+        action = { syncNativeAllNow(baseUrl, localBundleJson, username, password, syncAttachments) },
+        onDenied = {
+          notifyJsInkSynced(
+            JSONObject().apply {
+              put("ok", false)
+              put("error", "未获得本地网络权限：Android 17 起局域网同步需要允许「附近设备 / 本地网络」权限，请到 系统设置 → 应用 → NoteForge → 权限 中开启后重试")
+            },
+          )
+        },
+      )
+    }
+
+    private fun syncNativeAllNow(baseUrl: String, localBundleJson: String, username: String, password: String, syncAttachments: Boolean) {
       val cleanBase = baseUrl.trim().trimEnd('/')
       val auth = authHeader(username, password)
       if (!syncBusy.compareAndSet(false, true)) {
@@ -1027,6 +1292,225 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    /**
+     * Issue #2：Android 端完整备份导入 / 导出（SAF）。
+     * 应用私有 backups 目录普通用户不可见：这里用系统文件选择器把 Download 等位置的
+     * noteforge-backup-* 文件夹读入私有 backups 目录（之后复用 Rust 现有 list / verify /
+     * restore 流程），全程原生流式拷贝，不经过 WebView IPC。
+     */
+    @JavascriptInterface
+    fun pickBackupFolder(requestId: String) {
+      runOnUiThread {
+        try {
+          val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+          launchActivityForResult(intent) { result ->
+            if (result?.resultCode != Activity.RESULT_OK) {
+              notifyJsBackupPicked(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("cancelled", true)
+                },
+              )
+              return@launchActivityForResult
+            }
+            val treeUri = result.data?.data
+            if (treeUri == null) {
+              notifyJsBackupPicked(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("error", "未选择文件夹")
+                },
+              )
+              return@launchActivityForResult
+            }
+            Thread {
+              try {
+                val fileName = importBackupFromTree(treeUri)
+                notifyJsBackupPicked(
+                  requestId,
+                  JSONObject().apply {
+                    put("ok", true)
+                    put("fileName", fileName)
+                  },
+                )
+              } catch (err: Exception) {
+                notifyJsBackupPicked(
+                  requestId,
+                  JSONObject().apply {
+                    put("ok", false)
+                    put("error", err.message ?: "读取备份文件夹失败")
+                  },
+                )
+              }
+            }.start()
+          }
+        } catch (err: Exception) {
+          notifyJsBackupPicked(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "无法打开文件夹选择器")
+            },
+          )
+        }
+      }
+    }
+
+    /** 选择 .zip 完整备份压缩包，解压导入到私有 backups 目录。 */
+    @JavascriptInterface
+    fun pickBackupArchive(requestId: String) {
+      runOnUiThread {
+        try {
+          val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(
+              Intent.EXTRA_MIME_TYPES,
+              arrayOf(
+                "application/zip",
+                "application/x-zip-compressed",
+                "application/octet-stream",
+              ),
+            )
+          }
+          launchActivityForResult(intent) { result ->
+            if (result?.resultCode != Activity.RESULT_OK) {
+              notifyJsBackupPicked(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("cancelled", true)
+                },
+              )
+              return@launchActivityForResult
+            }
+            val uri = result.data?.data
+            if (uri == null) {
+              notifyJsBackupPicked(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("error", "未选择压缩包")
+                },
+              )
+              return@launchActivityForResult
+            }
+            Thread {
+              try {
+                val displayName = queryDisplayName(uri)
+                val fileName = importBackupZipToBackups(uri, displayName)
+                notifyJsBackupPicked(
+                  requestId,
+                  JSONObject().apply {
+                    put("ok", true)
+                    put("fileName", fileName)
+                  },
+                )
+              } catch (err: Exception) {
+                notifyJsBackupPicked(
+                  requestId,
+                  JSONObject().apply {
+                    put("ok", false)
+                    put("error", err.message ?: "解压备份压缩包失败")
+                  },
+                )
+              }
+            }.start()
+          }
+        } catch (err: Exception) {
+          notifyJsBackupPicked(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "无法打开文件选择器")
+            },
+          )
+        }
+      }
+    }
+
+    /** 把私有 backups 目录里的指定备份打包为 .zip，经系统保存对话框导出到用户选择的位置。 */
+    @JavascriptInterface
+    fun exportBackupArchive(requestId: String, fileName: String) {
+      runOnUiThread {
+        val src: File
+        try {
+          src = resolveBackupSourceForExport(fileName)
+        } catch (err: Exception) {
+          notifyJsFileSaved(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "找不到本地备份")
+            },
+          )
+          return@runOnUiThread
+        }
+        val clean = fileName.trim()
+        val suggested = if (clean.endsWith(".zip", ignoreCase = true)) clean else "$clean.zip"
+        try {
+          val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, suggested)
+          }
+          launchActivityForResult(intent) { result ->
+            if (result?.resultCode != Activity.RESULT_OK) {
+              notifyJsFileSaved(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("cancelled", true)
+                },
+              )
+              return@launchActivityForResult
+            }
+            val uri = result.data?.data
+            if (uri == null) {
+              notifyJsFileSaved(
+                requestId,
+                JSONObject().apply {
+                  put("ok", false)
+                  put("error", "未获取到目标保存路径")
+                },
+              )
+              return@launchActivityForResult
+            }
+            Thread {
+              try {
+                zipBackupToUri(src, uri)
+                notifyJsFileSaved(
+                  requestId,
+                  JSONObject().apply {
+                    put("ok", true)
+                    put("filename", queryDisplayName(uri))
+                  },
+                )
+              } catch (err: Exception) {
+                notifyJsFileSaved(
+                  requestId,
+                  JSONObject().apply {
+                    put("ok", false)
+                    put("error", err.message ?: "导出备份失败")
+                  },
+                )
+              }
+            }.start()
+          }
+        } catch (err: Exception) {
+          notifyJsFileSaved(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("error", err.message ?: "无法打开保存对话框")
+            },
+          )
+        }
+      }
+    }
+
     /** Native SAF directory tree picker for recursive Markdown folder import. */
     @JavascriptInterface
     fun pickMarkdownFolder(requestId: String) {
@@ -1462,6 +1946,349 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /* ------------------------- Issue #2：Android 完整备份 SAF 导入 / 导出 ------------------------- */
+
+  private data class BackupTreeChild(
+    val docId: String,
+    val name: String,
+    val isDir: Boolean,
+  )
+
+  /** Rust 侧 app_data_dir 在 Android 上等于 Context.getDataDir()（即 filesDir 的父目录）。 */
+  private fun dataRootDir(): File = filesDir.parentFile ?: filesDir
+
+  private fun backupsRootDir(): File = File(dataRootDir(), "backups")
+
+  private fun isSafeBackupName(name: String): Boolean {
+    if (name.isEmpty() || name.length > 160) return false
+    if (!name.startsWith("noteforge-backup-")) return false
+    if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
+    return name.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' }
+  }
+
+  private fun resolveBackupSourceForExport(fileName: String): File {
+    val clean = fileName.trim()
+    if (!isSafeBackupName(clean)) throw IllegalArgumentException("无效的备份名称")
+    val file = File(backupsRootDir(), clean)
+    if (!file.exists()) throw IllegalArgumentException("找不到本地备份：$clean")
+    return file
+  }
+
+  private fun queryBackupTreeChildren(treeUri: Uri, parentDocId: String): List<BackupTreeChild> {
+    val out = ArrayList<BackupTreeChild>()
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+    val projection = arrayOf(
+      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+      DocumentsContract.Document.COLUMN_MIME_TYPE,
+    )
+    contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+      val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+      val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+      val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+      while (cursor.moveToNext()) {
+        val docId = (if (idIdx >= 0) cursor.getString(idIdx) else null) ?: continue
+        val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: continue
+        val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null) ?: ""
+        out.add(BackupTreeChild(docId, name, mime == DocumentsContract.Document.MIME_TYPE_DIR))
+      }
+    }
+    return out
+  }
+
+  private fun queryBackupTreeRootName(treeUri: Uri, rootDocId: String): String? {
+    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+    contentResolver.query(
+      docUri,
+      arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+      null,
+      null,
+      null,
+    )?.use { cursor ->
+      if (cursor.moveToFirst()) {
+        val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        if (idx >= 0) {
+          val name = cursor.getString(idx)
+          if (!name.isNullOrBlank()) return name
+        }
+      }
+    }
+    return null
+  }
+
+  private fun hasBackupBundleMarker(children: List<BackupTreeChild>): Boolean {
+    var hasManifest = false
+    var hasDb = false
+    for (child in children) {
+      if (child.isDir) continue
+      if (child.name == "manifest.json") hasManifest = true
+      if (child.name == "noteforge.db") hasDb = true
+    }
+    return hasManifest && hasDb
+  }
+
+  private fun ensureImportedBundleComplete(stageDir: File) {
+    if (!File(stageDir, "manifest.json").isFile || !File(stageDir, "noteforge.db").isFile) {
+      throw IllegalArgumentException("备份内容不完整：缺少 manifest.json 或 noteforge.db，不是 NoteForge 完整备份包")
+    }
+  }
+
+  private fun defaultImportedBundleName(): String {
+    val stamp = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss-SSS'Z'", Locale.US).format(Date())
+    return "noteforge-backup-imported-$stamp"
+  }
+
+  private fun sanitizeImportedBundleName(raw: String): String {
+    val base = raw.trim().trimEnd('/').substringAfterLast('/').removeSuffix(".zip").removeSuffix(".ZIP")
+    val safe = base.replace(Regex("[^A-Za-z0-9._-]"), "-").trim('.', '-')
+    if (safe.startsWith("noteforge-backup-") && safe.length in 20..150 && !safe.contains("..")) return safe
+    return defaultImportedBundleName()
+  }
+
+  private fun uniqueBackupName(backupsDir: File, base: String): String {
+    if (!File(backupsDir, base).exists()) return base
+    for (i in 1..999) {
+      val candidate = "$base-r$i"
+      if (!File(backupsDir, candidate).exists()) return candidate
+    }
+    return "$base-${UUID.randomUUID().toString().take(8)}"
+  }
+
+  /** 把临时导入目录改名为 `noteforge-backup-*` 正式名称，供 Rust `list_backups` 扫描到。 */
+  private fun finalizeImportedBundle(stageDir: File, rawName: String): String {
+    val backupsDir = backupsRootDir()
+    val name = uniqueBackupName(backupsDir, sanitizeImportedBundleName(rawName))
+    val target = File(backupsDir, name)
+    if (target.exists()) throw IllegalStateException("本地已存在同名备份：$name")
+    if (!stageDir.renameTo(target)) {
+      stageDir.copyRecursively(target, overwrite = false)
+      stageDir.deleteRecursively()
+    }
+    return name
+  }
+
+  /** 扫描选中目录树：选中单个备份文件夹，或选中存放多份备份的 backups 目录（自动取最新一份）。 */
+  private fun importBackupFromTree(treeUri: Uri): String {
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    val rootName = queryBackupTreeRootName(treeUri, rootDocId) ?: ""
+    val rootChildren = queryBackupTreeChildren(treeUri, rootDocId)
+    var bundleNameRaw = rootName
+    var bundleChildren = rootChildren
+    if (!hasBackupBundleMarker(rootChildren)) {
+      val candidate = rootChildren
+        .filter { it.isDir && it.name.startsWith("noteforge-backup-") && !it.name.contains("..") }
+        .sortedByDescending { it.name }
+        .firstOrNull { hasBackupBundleMarker(queryBackupTreeChildren(treeUri, it.docId)) }
+      if (candidate == null) {
+        throw IllegalArgumentException(
+          "所选文件夹不是完整备份：里面没有 manifest.json 与 noteforge.db。请选择 Download/backups 里的 noteforge-backup-… 文件夹。"
+        )
+      }
+      bundleNameRaw = candidate.name
+      bundleChildren = queryBackupTreeChildren(treeUri, candidate.docId)
+    }
+    val backupsDir = backupsRootDir()
+    if (!backupsDir.exists() && !backupsDir.mkdirs()) throw IllegalStateException("无法创建本地备份目录")
+    val stageDir = File(backupsDir, ".importing-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}")
+    if (!stageDir.mkdirs()) throw IllegalStateException("无法创建导入临时目录")
+    try {
+      val stageCanonicalPrefix = stageDir.canonicalPath + File.separator
+      val counter = IntArray(1)
+      copyBackupTreeChildren(treeUri, bundleChildren, stageDir, stageCanonicalPrefix, 0, counter)
+      ensureImportedBundleComplete(stageDir)
+      return finalizeImportedBundle(stageDir, bundleNameRaw)
+    } catch (err: Exception) {
+      stageDir.deleteRecursively()
+      throw err
+    }
+  }
+
+  private fun copyBackupTreeChildren(
+    treeUri: Uri,
+    children: List<BackupTreeChild>,
+    destDir: File,
+    stageCanonicalPrefix: String,
+    depth: Int,
+    counter: IntArray,
+  ) {
+    if (depth > MAX_BACKUP_TREE_DEPTH) throw IllegalArgumentException("备份文件夹层级过深")
+    for (child in children) {
+      val name = child.name
+      if (
+        name.isEmpty() ||
+        name == "." ||
+        name == ".." ||
+        name.contains('/') ||
+        name.contains('\\') ||
+        name.contains('\u0000')
+      ) {
+        throw IllegalArgumentException("备份内含非法文件名：$name")
+      }
+      if (name.startsWith(".")) continue
+      if (depth == 0 && name !in BACKUP_BUNDLE_TOP_LEVEL) continue
+      val dest = File(destDir, name)
+      if (!dest.canonicalPath.startsWith(stageCanonicalPrefix)) {
+        throw IllegalArgumentException("备份内含非法路径：$name")
+      }
+      if (child.isDir) {
+        if (!dest.exists() && !dest.mkdirs()) throw IllegalStateException("无法创建目录：$name")
+        val sub = queryBackupTreeChildren(treeUri, child.docId)
+        copyBackupTreeChildren(treeUri, sub, dest, stageCanonicalPrefix, depth + 1, counter)
+      } else {
+        counter[0] += 1
+        if (counter[0] > MAX_BACKUP_IMPORT_FILES) {
+          throw IllegalArgumentException("备份文件数量过多（超过 $MAX_BACKUP_IMPORT_FILES 个）")
+        }
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId)
+        val input = contentResolver.openInputStream(docUri) ?: throw IllegalStateException("无法读取文件：$name")
+        input.use { ins ->
+          dest.outputStream().buffered(64 * 1024).use { out ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+              val read = ins.read(buffer)
+              if (read <= 0) break
+              out.write(buffer, 0, read)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** 解压 SAF 选中的 .zip 备份包到私有 backups 临时目录；校验根目录后再转正。 */
+  private fun importBackupZipToBackups(uri: Uri, displayName: String): String {
+    val backupsDir = backupsRootDir()
+    if (!backupsDir.exists() && !backupsDir.mkdirs()) throw IllegalStateException("无法创建本地备份目录")
+    val stageDir = File(backupsDir, ".importing-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}")
+    if (!stageDir.mkdirs()) throw IllegalStateException("无法创建导入临时目录")
+    try {
+      val stageCanonicalPrefix = stageDir.canonicalPath + File.separator
+      var wrapperPrefix: String? = null
+      var firstSeen = false
+      var fileCount = 0
+      val input = contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选压缩包")
+      ZipInputStream(BufferedInputStream(input, 64 * 1024)).use { zis ->
+        while (true) {
+          val entry = zis.nextEntry ?: break
+          try {
+            var rawName = entry.name.replace('\\', '/')
+            if (rawName.isEmpty()) continue
+            if (rawName.startsWith("/") || (rawName.length >= 2 && rawName[1] == ':')) {
+              throw IllegalArgumentException("压缩包内含非法路径：${entry.name}")
+            }
+            val rawParts = rawName.split('/')
+            if (rawParts.any { it == ".." }) {
+              throw IllegalArgumentException("压缩包内含非法路径：${entry.name}")
+            }
+            if (rawParts.firstOrNull() == "__MACOSX") continue
+            if (!firstSeen) {
+              val firstSeg = rawParts.firstOrNull().orEmpty()
+              if (firstSeg.isNotEmpty() && firstSeg !in BACKUP_BUNDLE_TOP_LEVEL) {
+                wrapperPrefix = "$firstSeg/"
+              }
+              firstSeen = true
+            }
+            val prefix = wrapperPrefix
+            if (prefix != null) {
+              if (!rawName.startsWith(prefix)) {
+                throw IllegalArgumentException("压缩包结构异常（不是单个备份文件夹）：${entry.name}")
+              }
+              rawName = rawName.removePrefix(prefix)
+            }
+            if (rawName.isEmpty()) continue
+            val parts = rawName.split('/').filter { it.isNotEmpty() }
+            if (parts.isEmpty()) continue
+            if (parts.any { it == "." || it == ".." }) {
+              throw IllegalArgumentException("压缩包内含非法路径：${entry.name}")
+            }
+            if (parts[0] == "__MACOSX") continue
+            if (parts[0] !in BACKUP_BUNDLE_TOP_LEVEL) {
+              throw IllegalArgumentException("压缩包内含未知内容：${entry.name}，不是 NoteForge 完整备份包")
+            }
+            val dest = File(stageDir, parts.joinToString(File.separator))
+            if (!dest.canonicalPath.startsWith(stageCanonicalPrefix)) {
+              throw IllegalArgumentException("压缩包内含非法路径：${entry.name}")
+            }
+            if (entry.isDirectory || rawName.endsWith("/")) {
+              if (!dest.exists() && !dest.mkdirs()) throw IllegalStateException("无法创建目录：$rawName")
+              continue
+            }
+            fileCount += 1
+            if (fileCount > MAX_BACKUP_IMPORT_FILES) {
+              throw IllegalArgumentException("压缩包文件数量过多（超过 $MAX_BACKUP_IMPORT_FILES 个）")
+            }
+            val parent = dest.parentFile
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+              throw IllegalStateException("无法创建目录：$rawName")
+            }
+            dest.outputStream().buffered(64 * 1024).use { out ->
+              val buffer = ByteArray(64 * 1024)
+              while (true) {
+                val read = zis.read(buffer)
+                if (read <= 0) break
+                out.write(buffer, 0, read)
+              }
+            }
+          } finally {
+            zis.closeEntry()
+          }
+        }
+      }
+      ensureImportedBundleComplete(stageDir)
+      return finalizeImportedBundle(stageDir, displayName)
+    } catch (err: Exception) {
+      stageDir.deleteRecursively()
+      throw err
+    }
+  }
+
+  /** 把私有目录里的备份（bundle 文件夹或旧版 .db 文件）流式打包为 .zip 写入 SAF 目标 Uri。 */
+  private fun zipBackupToUri(src: File, uri: Uri) {
+    // 与 saveExportFile 一致使用默认 "w" 模式，兼容各 DocumentsProvider（ACTION_CREATE_DOCUMENT 已确认新建/覆盖）。
+    val out = contentResolver.openOutputStream(uri)
+      ?: throw IllegalStateException("无法打开目标文件写入流")
+    BufferedOutputStream(out, 64 * 1024).use { buffered ->
+      ZipOutputStream(buffered, Charsets.UTF_8).use { zos ->
+        zos.setLevel(Deflater.BEST_SPEED)
+        if (src.isDirectory) {
+          zipBackupDir(src, "", src.canonicalPath + File.separator, zos)
+        } else if (src.isFile) {
+          zipBackupFile(src, src.name, zos)
+        } else {
+          throw IllegalStateException("备份路径不可读")
+        }
+      }
+    }
+  }
+
+  private fun zipBackupDir(dir: File, prefix: String, rootCanonicalPrefix: String, zos: ZipOutputStream) {
+    val children = dir.listFiles()?.sortedBy { it.name } ?: return
+    for (child in children) {
+      if (!child.canonicalPath.startsWith(rootCanonicalPrefix)) continue
+      val rel = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+      if (child.isDirectory) {
+        zipBackupDir(child, rel, rootCanonicalPrefix, zos)
+      } else if (child.isFile) {
+        zipBackupFile(child, rel, zos)
+      }
+    }
+  }
+
+  private fun zipBackupFile(file: File, entryName: String, zos: ZipOutputStream) {
+    val entry = ZipEntry(entryName)
+    entry.time = file.lastModified()
+    zos.putNextEntry(entry)
+    file.inputStream().buffered(64 * 1024).use { input ->
+      val buffer = ByteArray(64 * 1024)
+      while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        zos.write(buffer, 0, read)
+      }
+    }
+    zos.closeEntry()
+  }
+
   private fun ensureTtsAndSpeak(text: String, lang: String, rate: Float) {
     if (ttsEngine == null) {
       pendingTts = Triple(text, lang, rate)
@@ -1537,6 +2364,17 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun notifyJsBackupPicked(requestId: String, payload: JSONObject) {
+    val qId = JSONObject.quote(requestId)
+    val qPayload = JSONObject.quote(payload.toString())
+    runOnUiThread {
+      bridgeWebView?.evaluateJavascript(
+        "window.__onNativeBackupPicked && window.__onNativeBackupPicked($qId, $qPayload);",
+        null,
+      )
+    }
+  }
+
   private fun notifyJsDiscovered(payload: JSONObject) {
     val quoted = JSONObject.quote(payload.toString())
     runOnUiThread {
@@ -1544,6 +2382,58 @@ class MainActivity : TauriActivity() {
         "window.__onLanDiscovered && window.__onLanDiscovered($quoted);",
         null,
       )
+    }
+  }
+
+  /**
+   * Android 17（API 37）起强制本地网络保护：以 SDK 37 为目标的应用默认被系统禁止一切
+   * 局域网 TCP/UDP（「搜索电脑」的 UDP 广播和局域网同步的 HTTP 请求都会被拦截），
+   * 必须先声明并在运行时获得 ACCESS_LOCAL_NETWORK（属于「附近设备」权限组）。
+   */
+  private fun hasLocalNetworkPermission(): Boolean {
+    if (Build.VERSION.SDK_INT < 37) return true
+    return checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+  }
+
+  /** 缺本地网络权限时弹系统授权框，点「允许」后自动续跑刚才被拦下的搜索/同步动作。 */
+  private fun runWithLocalNetworkPermission(action: () -> Unit, onDenied: () -> Unit) {
+    if (hasLocalNetworkPermission()) {
+      action()
+      return
+    }
+    runOnUiThread {
+      if (hasLocalNetworkPermission()) {
+        action()
+        return@runOnUiThread
+      }
+      if (pendingLocalNetAction != null) return@runOnUiThread
+      pendingLocalNetAction = action
+      pendingLocalNetDenied = onDenied
+      requestPermissions(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK), REQUEST_CODE_LOCAL_NETWORK)
+    }
+  }
+
+  private fun showLocalNetworkDeniedHint() {
+    Toast.makeText(
+      this,
+      "需要「本地网络 / 附近设备」权限才能搜索电脑和局域网同步：请到 系统设置 → 应用 → NoteForge → 权限 中允许",
+      Toast.LENGTH_LONG,
+    ).show()
+  }
+
+  override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode != REQUEST_CODE_LOCAL_NETWORK) return
+    val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+    val action = pendingLocalNetAction
+    val denied = pendingLocalNetDenied
+    pendingLocalNetAction = null
+    pendingLocalNetDenied = null
+    if (granted) {
+      action?.invoke()
+    } else {
+      showLocalNetworkDeniedHint()
+      denied?.invoke()
     }
   }
 
@@ -1555,6 +2445,14 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    // 划词请求优先派发：不等待 350ms 延迟与其它清理逻辑，回到主界面立刻切到 WebView 阅读器，
+    // 尽量缩短中间露出的书架帧。载荷由前端消费后调用 ackSelectReader() 确认清除；
+    // 未确认前多档延迟重试兜底 WebView 冷启 / 页面刷新，避免一次性请求丢失。
+    val selectRetryHandler = android.os.Handler(mainLooper)
+    dispatchPendingSelectReader()
+    for (delay in longArrayOf(350L, 900L, 1800L, 3200L)) {
+      selectRetryHandler.postDelayed({ dispatchPendingSelectReader() }, delay)
+    }
     android.os.Handler(mainLooper).postDelayed({
       val prefs = getSharedPreferences("noteforge_harness_bridge", MODE_PRIVATE)
       val raw = prefs.getString("pending_task_json", null)
@@ -1575,19 +2473,8 @@ class MainActivity : TauriActivity() {
           null,
         )
       }
-      // v1.2.0 划词：原生手写页左侧「划词」按钮写下的请求 → 交给前端以划词模式打开 WebView 阅读器。
-      // 页面还没注册处理器（如进程被回收后冷启）时先暂存在 window.__pendingNativeOpenSelect。
-      val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
-      val selectReaderRaw = inkPrefs.getString(NativeInkActivity.KEY_PENDING_SELECT_READER, null)
-      if (!selectReaderRaw.isNullOrBlank()) {
-        inkPrefs.edit().remove(NativeInkActivity.KEY_PENDING_SELECT_READER).apply()
-        val quotedSelect = JSONObject.quote(selectReaderRaw)
-        bridgeWebView?.evaluateJavascript(
-          "(function(r){ if (window.__noteforgeNativeOpenSelect) { window.__noteforgeNativeOpenSelect(r); } else { window.__pendingNativeOpenSelect = r; } })($quotedSelect);",
-          null,
-        )
-      }
       // 单写入口：将在原生手写页里用橡皮擦掉的桌面批注 ID 队列交回前端，统一走 Rust delete_annotation 写库。
+      val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
       val deletedAnnosRaw = inkPrefs.getString("pending_deleted_annotations_json", null)
       if (!deletedAnnosRaw.isNullOrBlank()) {
         inkPrefs.edit().remove("pending_deleted_annotations_json").apply()
@@ -1627,6 +2514,29 @@ class MainActivity : TauriActivity() {
         }
       }
     }, 350)
+  }
+
+  /**
+   * v1.2.0 划词：读取原生手写页左侧「划词」写下的一次性请求并交给 WebView 前端，
+   * 以划词模式打开同一文档、同一页。页面还没注册处理器（如进程被回收后冷启）时
+   * 注入的脚本先暂存在 window.__pendingNativeOpenSelect；只有前端处理器真正消费后
+   * 调用 [ackSelectReader] 才清除载荷，因此注入到未加载完成的页面也不会丢请求。
+   */
+  private fun dispatchPendingSelectReader(): Boolean {
+    val inkPrefs = getSharedPreferences(NativeInkActivity.PREFS_INK, MODE_PRIVATE)
+    val raw = inkPrefs.getString(NativeInkActivity.KEY_PENDING_SELECT_READER, null)
+    if (raw.isNullOrBlank()) return true
+    val webView = bridgeWebView ?: return false
+    val quoted = JSONObject.quote(raw)
+    try {
+      webView.evaluateJavascript(
+        "(function(r){ if (window.__noteforgeNativeOpenSelect) { window.__noteforgeNativeOpenSelect(r); } else { window.__pendingNativeOpenSelect = r; } })($quoted);",
+        null,
+      )
+    } catch (_: Exception) {
+      return false
+    }
+    return true
   }
 
   /**
@@ -1673,6 +2583,7 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.light(paperColor, paperColor),
     )
     super.onCreate(savedInstanceState)
+    instance = this
     maybeRunOcrSelfTest()
 
     val content = findViewById<View>(android.R.id.content)
@@ -1716,6 +2627,50 @@ class MainActivity : TauriActivity() {
     }
     ttsEngine = null
     ttsReady = false
+    if (instance === this) instance = null
     super.onDestroy()
+  }
+
+  /**
+   * 原生手写页框选截图后不再退出阅读页：把刚写入 noteforge_harness_bridge 的载荷立即交给
+   * 后台 WebView 里注册的前端处理器（__noteforgeNativeClipNote / __noteforgeNativeHarnessTask）。
+   * 回调 true 表示前端处理器已接收并会异步写库（此时才清除待处理载荷，避免 onResume 重复派发）；
+   * 回调 false 表示 WebView 或处理器不可用，调用方应保留载荷并 finish() 走 onResume 兜底。
+   */
+  fun dispatchPendingBridgeNow(prefKey: String, globalFn: String, onResult: (Boolean) -> Unit) {
+    val prefs = getSharedPreferences("noteforge_harness_bridge", MODE_PRIVATE)
+    val raw = prefs.getString(prefKey, null)
+    val webView = bridgeWebView
+    if (raw.isNullOrBlank() || webView == null) {
+      onResult(false)
+      return
+    }
+    val quoted = JSONObject.quote(raw)
+    webView.evaluateJavascript(
+      "(function(){ try { if (typeof window.$globalFn === 'function') { window.$globalFn($quoted); return '1'; } return '0'; } catch (e) { return '0'; } })()",
+    ) { result ->
+      val ok = result != null && result.contains("1")
+      if (ok) prefs.edit().remove(prefKey).apply()
+      onResult(ok)
+    }
+  }
+
+  companion object {
+    private const val REQUEST_CODE_LOCAL_NETWORK = 3741
+
+    /** 完整备份包允许出现的顶层条目（与 Rust `db/system.rs` 的备份布局一致）。 */
+    private val BACKUP_BUNDLE_TOP_LEVEL = setOf(
+      "manifest.json",
+      "noteforge.db",
+      "library",
+      "clips",
+      "noteforge_ink",
+    )
+    private const val MAX_BACKUP_IMPORT_FILES = 20000
+    private const val MAX_BACKUP_TREE_DEPTH = 8
+
+    /** 存活的 MainActivity 实例；原生手写页据此在后台派发框选载荷，不退出 PDF。 */
+    @Volatile
+    var instance: MainActivity? = null
   }
 }

@@ -10,6 +10,8 @@
 
 const KEY_PREFIX = "noteforge:last-doc:";
 
+import { reportUserStateWrite } from "./userStateBus.ts";
+
 export function lastReadDocKey(courseId: string): string {
   return `${KEY_PREFIX}${courseId}`;
 }
@@ -20,7 +22,10 @@ export function rememberLastReadDoc(
 ): void {
   if (!courseId || !docId) return;
   try {
-    localStorage.setItem(lastReadDocKey(courseId), docId);
+    const key = lastReadDocKey(courseId);
+    if (localStorage.getItem(key) === docId) return;
+    localStorage.setItem(key, docId);
+    reportUserStateWrite(`last-doc:${courseId}`);
   } catch {
     // localStorage 不可用时只是失去「回到上次教材」的便利，不影响阅读本身
   }

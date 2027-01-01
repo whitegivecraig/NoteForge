@@ -16,6 +16,14 @@ on:
         required: false
         default: ""
         type: string
+      policy:
+        description: "应用内更新推送策略：silent=静默（仅手动检查可见）；notice=启动后 2 秒后台检查命中时弹一次提醒"
+        required: false
+        default: "silent"
+        type: choice
+        options:
+          - silent
+          - notice
 
 concurrency:
   group: release-linux-${{ github.ref }}
@@ -214,6 +222,9 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: NoteForge ${{ needs.prepare.outputs.tag }}
+          # 更新推送策略：HTML 注释标记会被 GitHub 拼在自动生成的更新说明前面，客户端 updater 读取
+          # `<!-- noteforge:policy=silent|notice -->` 决定静默 / 启动提醒（缺省或手动覆盖漏写时按 notice 处理）。
+          body: "<!-- noteforge:policy=${{ inputs.policy || 'silent' }} -->"
           generate_release_notes: true
           make_latest: false
           allowUpdates: true

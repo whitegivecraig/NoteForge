@@ -15,6 +15,7 @@ import {
 import { MOCK_BACKEND } from "./smoke/mockBackend.mjs";
 import { runV12ToV20Smoke } from "./smoke/v12_v20.mjs";
 import { runV23PhoneSmoke } from "./smoke/v23_phone.mjs";
+import { runV24AndroidBackupSmoke } from "./smoke/v24_android_backup.mjs";
 import { runV25ModesSmoke } from "./smoke/v25_modes.mjs";
 
 const results = [];
@@ -178,14 +179,16 @@ async function run() {
         count: items.length,
         web: Boolean(menu?.querySelector('[data-testid="topbar-more-web"]')),
         timetable: Boolean(menu?.querySelector('[data-testid="timetable-open-btn"]')),
+        harness: Boolean(menu?.querySelector('[data-testid="harness-open-btn"]')),
+        harnessBadge: menu?.querySelector('[data-testid="harness-badge"]')?.textContent?.trim() || "",
         theme: Boolean(menu?.querySelector('[data-testid="theme-toggle"]')),
         settings: items.some((b) => b.getAttribute("aria-label") === "设置"),
         text: (menu?.innerText || "").replace(/\\s+/g, " ").trim(),
       };
     })()`);
     check(
-      "v1.3 顶栏更多菜单（home）：收纳 学习 Web / 课表 / 深色浅色模式 / 设置",
-      homeMoreMenu.count === 4 && homeMoreMenu.web
+      "v1.3 顶栏更多菜单（home）：收纳 学习 Web / 课表 / Harness 队列（带徽章，不只在课程内才能管理）/ 深色浅色模式 / 设置",
+      homeMoreMenu.count === 5 && homeMoreMenu.web && homeMoreMenu.harness && homeMoreMenu.harnessBadge === "1"
         && homeMoreMenu.timetable && homeMoreMenu.theme && homeMoreMenu.settings,
       JSON.stringify(homeMoreMenu),
     );
@@ -2621,36 +2624,172 @@ async function run() {
     await cdp.send("Emulation.setUserAgentOverride", {
       userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
     });
-    await evaluate(`(() => { window.__qaState.tinyPdf = true; })()`);
+    await evaluate(`(() => {
+      window.__qaState.tinyPdf = true;
+      // v2.4.0 接缝 B 契约：挂上真实形状的原生桥（openInkWithPdf / openInkWithPdfAtPage / ackSelectReader），
+      // 验证 select 回调不会被误弹回原生手写页，且点「原生手写」严格按「落盘页码 → AtPage → 关阅读器」回跳。
+      window.__qaNativeCalls = [];
+      window.__qaNativeAcks = 0;
+      window.__qaPenBoxJson = "";
+      window.NoteForgeNative = {
+        openInkWithPdf: (...args) => { window.__qaNativeCalls.push(["open", ...args]); },
+        openInkWithPdfAtPage: (...args) => { window.__qaNativeCalls.push(["atPage", ...args]); },
+        openInkWithPdfAtPagePreset: (...args) => { window.__qaNativeCalls.push(["preset", ...args]); },
+        ackSelectReader: () => { window.__qaNativeAcks += 1; },
+        getInkPenBox: () => window.__qaPenBoxJson || "",
+        saveInkPenBox: (json) => { window.__qaPenBoxJson = json; return true; },
+      };
+      try { window.localStorage.removeItem("noteforge:reader-page:d1"); window.localStorage.removeItem("noteforge:pen-box:last:v1"); } catch {}
+    })()`);
     await evaluate(`window.__noteforgeNativeOpenSelect(JSON.stringify({ docId: "d1", page: 1 }))`);
     await waitFor(`Boolean(document.querySelector('[data-testid="reader-back-btn"]'))`, "Android 划词 reader opened from native rail handoff");
     await waitFor(`(document.getElementById("nf-pdf-page-1")?.textContent || "").includes("Page one text")`, "Android 划词 reader loads PDF text layer");
     const androidSelectState = await evaluate(`(() => {
-      const modeGroup = [...document.querySelectorAll('[role="group"]')].find((g) => g.getAttribute("aria-label") === "阅读交互模式");
-      const selectBtn = [...(modeGroup?.querySelectorAll("button") || [])].find((b) => (b.textContent || "").trim() === "划词");
+      const selectRail = document.querySelector('aside[aria-label="划词工具栏"]');
+      const railSelectBtn = selectRail
+        ? [...selectRail.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "划词")
+        : null;
+      const inkBtn = document.querySelector('button[aria-label="原生手写"]');
+      const toggleBtn = document.querySelector('[data-testid="reader-page-bookmark-toggle"]');
       return {
-        hasModeGroup: Boolean(modeGroup),
-        selectActive: Boolean(selectBtn && selectBtn.getAttribute("aria-pressed") === "true"),
+        hasSelectRail: Boolean(selectRail),
+        selectActive: Boolean(railSelectBtn && railSelectBtn.getAttribute("aria-pressed") === "true"),
         hasSelectHint: Boolean(document.querySelector('[data-testid="reader-select-hint"]')),
         hasPenToolbar: Boolean(document.querySelector('aside[aria-label="PDF 手写工具栏"]')),
-        page: document.querySelector('input[aria-label="跳转页码"]')?.value || "",
+        hasNativeInkBtn: Boolean(inkBtn),
+        nativeCallsBeforeClick: (window.__qaNativeCalls || []).length,
+        acksAfterOpen: window.__qaNativeAcks,
+        hasZoomPercent: Boolean(document.querySelector('button[title="重置缩放"], button[title="放大"], button[title="缩小"]')),
+        toggleCollapsed: Boolean(toggleBtn && toggleBtn.getAttribute("aria-expanded") === "false"),
+        pageBeforeExpand: document.querySelector('input[aria-label="跳转页码"]')?.value || "",
+        iconTools: (() => {
+          if (!selectRail) return [];
+          return ["钢笔", "荧光笔", "橡皮擦"].map((name) => {
+            const b = [...selectRail.querySelectorAll("button")].find((x) => (x.title || "") === name);
+            const img = b?.querySelector("img");
+            return {
+              name,
+              found: Boolean(b),
+              label: (b?.textContent || "").trim(),
+              hasIcon: Boolean(img && img.getAttribute("src")),
+            };
+          });
+        })(),
+        hasPenBoxBtn: Boolean(selectRail?.querySelector('[data-testid="pen-box-open"] img')),
       };
     })()`);
-    const backFromSelect = await evaluate(`window.__noteforgeHandleBack()`);
-    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "Android 划词 reader closed after check");
-    await evaluate(`(() => { window.__qaState.tinyPdf = false; })()`);
+    await evaluate(`document.querySelector('[data-testid="reader-page-bookmark-toggle"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('input[aria-label="跳转页码"]'))`, "Android 划词 左下角折叠按钮展开页码与书签");
+    const androidTrayState = await evaluate(`(() => ({
+      expanded: document.querySelector('[data-testid="reader-page-bookmark-toggle"]')?.getAttribute("aria-expanded") || "",
+      page: document.querySelector('input[aria-label="跳转页码"]')?.value || "",
+      hasBookmark: Boolean(document.querySelector('[data-testid="reader-bookmark-toggle"]')),
+    }))()`);
+    await evaluate(`document.querySelector('[data-testid="pen-box-open"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="pen-box-panel"]'))`, "Android 划词 笔盒面板打开");
+    const androidPenBoxBase = await evaluate(`(() => {
+      const panel = document.querySelector('[data-testid="pen-box-panel"]');
+      const items = [...(panel?.querySelectorAll('[data-testid="pen-box-item"]') || [])];
+      return {
+        openExpanded: document.querySelector('[data-testid="pen-box-open"]')?.getAttribute("aria-expanded") || "",
+        count: items.length,
+        names: items.map((el) => (el.textContent || "").trim()),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="pen-box-new"]')?.click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="pen-box-editor"]'))`, "笔盒新建编辑表单打开");
+    await evaluate(`document.querySelector('[data-testid="pen-box-editor"] button[aria-label="颜色 #16a34a"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="pen-box-editor"] button[aria-label="颜色 #16a34a"]')?.getAttribute("aria-pressed") === "true"`, "笔盒编辑选择自定义颜色");
+    await evaluate(`document.querySelector('[data-testid="pen-box-editor"] button[title="线宽 6"]')?.click()`);
+    await waitFor(`document.querySelector('[data-testid="pen-box-editor"] button[title="线宽 6"]')?.getAttribute("aria-pressed") === "true"`, "笔盒编辑选择自定义线宽");
+    await evaluate(`(() => {
+      const ed = document.querySelector('[data-testid="pen-box-editor"]');
+      [...(ed?.querySelectorAll("button") || [])].find((b) => (b.textContent || "").trim() === "保存")?.click();
+    })()`);
+    await waitFor(`document.querySelectorAll('[data-testid="pen-box-item"]').length === 7`, "笔盒新建自定义笔后列表 7 支");
+    const androidPenBoxCustom = await evaluate(`(() => {
+      let saved = [];
+      try { saved = JSON.parse(window.__qaPenBoxJson || "[]"); } catch {}
+      const custom = saved.find((p) => p && p.color === "#16a34a" && Number(p.width) === 6);
+      return { savedCount: saved.length, custom: Boolean(custom && custom.tool === "pen") };
+    })()`);
+    await evaluate(`(() => {
+      const items = [...document.querySelectorAll('[data-testid="pen-box-item"]')];
+      const red = items.find((el) => (el.textContent || "").includes("红笔批改"));
+      red?.querySelector('button[aria-label="使用 红笔批改"]')?.click();
+    })()`);
+    await waitFor(`(window.__qaNativeCalls || []).some((c) => c[0] === "preset")`, "笔盒选笔带预置回跳原生手写页");
+    const androidPenBoxPreset = await evaluate(`(() => {
+      const call = (window.__qaNativeCalls || []).find((c) => c[0] === "preset") || [];
+      return { panelClosed: !document.querySelector('[data-testid="pen-box-panel"]'), call };
+    })()`);
+    await evaluate(`(() => { window.__qaNativeCalls = []; })()`);
+    await evaluate(`document.querySelector('button[aria-label="原生手写"]')?.click()`);
+    await waitFor(`(window.__qaNativeCalls || []).length === 1`, "Android 原生手写 bridge invoked");
+    const androidReturnState = await evaluate(`(() => ({
+      calls: window.__qaNativeCalls || [],
+      acks: window.__qaNativeAcks,
+      savedPage: (() => { try { return window.localStorage.getItem("noteforge:reader-page:d1"); } catch { return null; } })(),
+      readerStayedWarm: Boolean(document.querySelector('[data-testid="reader-back-btn"]')),
+    }))()`);
+    // 点返回按钮退出热驻留的划词阅读器，回到书架继续后续冒烟步骤
+    await evaluate(`document.querySelector('[data-testid="reader-back-btn"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="reader-back-btn"]')`, "Android 划词 reader closed via back button");
+    const backFromSelect = await evaluate(`Boolean(document.querySelector('[data-testid="doc-card-d1"]'))`);
+    await evaluate(`(() => { window.__qaState.tinyPdf = false; delete window.NoteForgeNative; })()`);
     await cdp.send("Emulation.setUserAgentOverride", {
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     });
+    const returnAt = androidReturnState.calls[0] || [];
     check(
-      "v1.2.0 APK 划词：原生手写页左侧「划词」回调 → WebView 阅读器以划词模式打开同一 PDF（划词/手写切换 + 用法提示，非手写工具栏）",
-      androidSelectState.hasModeGroup
+      "v2.4.x APK 划词：原生手写页左侧「划词」回调 → WebView 阅读器以划词模式打开同一 PDF（Kotlin 同款左侧笔栏 + 顶栏不显示缩放百分比、页码/书签收进左下角默认折叠按钮，点开展开页码与书签）",
+      androidSelectState.hasSelectRail
         && androidSelectState.selectActive
         && androidSelectState.hasSelectHint
         && androidSelectState.hasPenToolbar === false
-        && androidSelectState.page === "1"
+        && androidSelectState.hasZoomPercent === false
+        && androidSelectState.toggleCollapsed === true
+        && androidSelectState.pageBeforeExpand === ""
+        && androidTrayState.expanded === "true"
+        && androidTrayState.page === "1"
+        && androidTrayState.hasBookmark === true
         && backFromSelect === true,
-      JSON.stringify({ androidSelectState, backFromSelect }),
+      JSON.stringify({ androidSelectState, androidTrayState, backFromSelect }),
+    );
+    check(
+      "v2.4.x 笔盒：APK 划词与原生手写对齐——左栏钢笔/荧光笔/橡皮擦改为 AI 图标 + 释义文字、新增「笔盒」入口；笔盒 6 支默认笔、可新建自定义（工具/颜色/线宽/名称）、点选带预置回跳原生手写页并写回同一份 JSON",
+      androidSelectState.iconTools.length === 3
+        && androidSelectState.iconTools.every((t) => t.found && t.hasIcon && t.label === t.name)
+        && androidSelectState.hasPenBoxBtn === true
+        && androidPenBoxBase.openExpanded === "true"
+        && androidPenBoxBase.count === 6
+        && androidPenBoxBase.names.some((n) => n.includes("红笔批改"))
+        && androidPenBoxCustom.savedCount === 7
+        && androidPenBoxCustom.custom === true
+        && androidPenBoxPreset.panelClosed === true
+        && androidPenBoxPreset.call[0] === "preset"
+        && androidPenBoxPreset.call[1] === "d1"
+        && androidPenBoxPreset.call[3] === 1
+        && androidPenBoxPreset.call[4] === "/tmp/noteforge/library/linear.pdf"
+        && androidPenBoxPreset.call[5] === "pen"
+        && androidPenBoxPreset.call[6] === "#a8422d"
+        && androidPenBoxPreset.call[7] === 4,
+      JSON.stringify({ iconTools: androidSelectState.iconTools, hasPenBoxBtn: androidSelectState.hasPenBoxBtn, androidPenBoxBase, androidPenBoxCustom, androidPenBoxPreset }),
+    );
+    check(
+      "v2.4.0 APK 划词 ↔ 原生手写无闪屏交接：select 回调不误调 openInkWithPdf / openInkWithPdfAtPage 并 ack 清除待处理请求；点「原生手写」落盘页码并直调 openInkWithPdfAtPage，同时保持划词阅读器热驻留免二次重载",
+      androidSelectState.hasNativeInkBtn
+        && androidSelectState.nativeCallsBeforeClick === 0
+        && androidSelectState.acksAfterOpen === 1
+        && androidReturnState.calls.length === 1
+        && returnAt[0] === "atPage"
+        && returnAt[1] === "d1"
+        && returnAt[3] === 1
+        && returnAt[4] === "/tmp/noteforge/library/linear.pdf"
+        && androidReturnState.savedPage === "1"
+        && androidReturnState.readerStayedWarm === true
+        && backFromSelect === true,
+      JSON.stringify({ androidSelectState, androidReturnState, backFromSelect }),
     );
 
     // v1.2.0 统一笔栏：APK 文本（TXT / Markdown）阅读器与原生手写页使用同一套左侧笔栏
@@ -2725,7 +2864,8 @@ async function run() {
       JSON.stringify({ txtSelectInitial, txtRailState, backFromTxt }),
     );
 
-    // v1.1.5 设置 → 诊断 → 检查更新：只在点击时调用后端；可展开更新说明、打开下载链接、忽略 / 取消忽略版本。
+    // v1.1.5 设置 → 诊断 → 检查更新（v2.3.5 起启动后延迟 2 秒静默检查一次，mock 默认 silent 不弹窗）：
+    // 可展开更新说明、打开下载链接、忽略 / 取消忽略版本，并展示发布方声明的推送策略。
     await evaluate(`(() => {
       const btn = [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "设置" || (b.title || "").startsWith("设置"));
       btn?.click();
@@ -2733,12 +2873,20 @@ async function run() {
     await waitFor(`document.querySelector('[data-testid="settings-tab-diagnostics"]')`, "settings open for update check");
     await evaluate(`document.querySelector('[data-testid="settings-tab-diagnostics"]')?.click()`);
     await waitFor(`document.querySelector('[data-testid="app-update-panel"]')`, "update panel in diagnostics tab");
+    // 启动后延迟 2 秒的静默检查可能刚好还在计时中：等它发生一次后再断言，避免偶发竞态。
+    await waitFor(
+      `window.__qaCalls.filter((c) => c === "check_app_update").length >= 1`,
+      "startup silent update check before manual check",
+      6000,
+    );
+    await sleep(120);
     const updateIdle = await evaluate(`(() => {
       const p = document.querySelector('[data-testid="app-update-panel"]');
       return {
         current: (p?.innerText || "").includes("当前版本 v0.3.0"),
         idle: Boolean(p?.querySelector('[data-testid="update-idle-hint"]')),
-        noAutoCall: !window.__qaCalls.includes("check_app_update"),
+        startupChecked: window.__qaCalls.filter((c) => c === "check_app_update").length === 1,
+        noNotice: !document.querySelector('[data-testid="update-notice-modal"]'),
         noTopTab: ![...document.querySelectorAll('nav[aria-label="主工作区切换"] button')].some((b) => (b.textContent || "").includes("更新")),
       };
     })()`);
@@ -2755,6 +2903,7 @@ async function run() {
         notesInitiallyOpen: initiallyOpen,
         downloadText: (download?.textContent || "").trim(),
         url: p?.querySelector('[data-testid="update-download-url"]')?.textContent || "",
+        policyLine: p?.querySelector('[data-testid="update-policy-line"]')?.textContent || "",
       };
     })()`);
     await sleep(150);
@@ -2769,9 +2918,10 @@ async function run() {
     await sleep(150);
     const updateUnignored = await evaluate(`({ stored: localStorage.getItem("noteforge:ignored-update-version"), back: Boolean(document.querySelector('[data-testid="update-available"]')) })`);
     check(
-      "v1.1.5 设置 → 诊断「检查更新」：点击才联网检查、更新说明可展开、前往下载调用系统浏览器、可忽略 / 取消忽略版本（不新增主 Tab）",
-      updateIdle.current && updateIdle.idle && updateIdle.noAutoCall && updateIdle.noTopTab
+      "v1.1.5 设置 → 诊断「检查更新」：启动静默检查 silent 新版本不弹窗、手动检查可展开说明、前往下载调用系统浏览器、可忽略 / 取消忽略版本（不新增主 Tab）",
+      updateIdle.current && updateIdle.idle && updateIdle.startupChecked && updateIdle.noNotice && updateIdle.noTopTab
         && updateCard.hasNotesToggle && updateCard.downloadText.includes("前往下载") && updateCard.url.endsWith(".msi")
+        && updateCard.policyLine.includes("silent（静默")
         && updateNotesShown && updateOpened.length === 1 && updateOpened[0].endsWith(".msi")
         && updateIgnored.stored === "1.1.5" && updateIgnored.shown
         && updateUnignored.stored === null && updateUnignored.back,
@@ -2804,6 +2954,15 @@ async function run() {
       check,
     });
 
+    await runV24AndroidBackupSmoke({
+      cdp,
+      url,
+      sleep,
+      evaluate,
+      waitFor,
+      check,
+    });
+
     await runV25ModesSmoke({
       cdp,
       url,
@@ -2813,6 +2972,75 @@ async function run() {
       check,
       enterCourseAll,
     });
+
+    // v2.3.5 更新推送策略（silent / notice，同 Starlore）：
+    // notice 策略的新版本 → 启动后 2 秒后台检查命中，自动弹一次「发现新版本」提醒；
+    // 「前往下载」打开系统浏览器并记住该版本（noteforge:seen-update-version），下次启动不再重复弹。
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: VIEWPORT.width,
+      height: VIEWPORT.height,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    await evaluate(`(() => {
+      localStorage.setItem("noteforge:qa-update-policy", "notice");
+      localStorage.removeItem("noteforge:seen-update-version");
+      localStorage.removeItem("noteforge:ignored-update-version");
+    })()`);
+    await cdp.send("Page.navigate", { url });
+    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "home ready for notice update");
+    await waitFor(
+      `document.querySelector('[data-testid="update-notice-modal"]')`,
+      "update notice modal for notice policy",
+      9000,
+    );
+    const updateNotice = await evaluate(`(() => {
+      const modal = document.querySelector('[data-testid="update-notice-modal"]');
+      const text = (modal?.innerText || "").replace(/\\s+/g, " ");
+      const download = modal?.querySelector('[data-testid="update-notice-download"]');
+      return {
+        title: text.includes("发现新版本 v1.1.5"),
+        current: text.includes("当前版本 v0.3.0"),
+        notes: (modal?.querySelector('[data-testid="update-notice-notes"]')?.textContent || "").includes("设置 → 诊断 新增「检查更新」"),
+        downloadLabel: (download?.textContent || "").trim(),
+        hasDismiss: Boolean(modal?.querySelector('[data-testid="update-notice-dismiss"]')),
+        hasIgnore: Boolean(modal?.querySelector('[data-testid="update-notice-ignore"]')),
+        calls: window.__qaCalls.filter((c) => c === "check_app_update").length,
+        seenBeforeClose: localStorage.getItem("noteforge:seen-update-version"),
+      };
+    })()`);
+    await evaluate(`document.querySelector('[data-testid="update-notice-download"]')?.click()`);
+    await waitFor(`!document.querySelector('[data-testid="update-notice-modal"]')`, "update notice closed after download");
+    await sleep(200);
+    const noticeAfterDownload = await evaluate(`({
+      seen: localStorage.getItem("noteforge:seen-update-version"),
+      opened: window.__qaState.openedUrls || [],
+      modal: Boolean(document.querySelector('[data-testid="update-notice-modal"]')),
+    })`);
+    // 再启动一次：同一版本已提醒过，启动后台检查依旧执行但不再弹窗。
+    await cdp.send("Page.navigate", { url });
+    await waitFor(`document.querySelector('[data-testid="home-page"]')`, "home ready after seen update version");
+    await waitFor(
+      `window.__qaCalls.filter((c) => c === "check_app_update").length === 1`,
+      "startup auto update check on second launch",
+      9000,
+    );
+    await sleep(350);
+    const noticeSecondLaunch = await evaluate(`({
+      modal: Boolean(document.querySelector('[data-testid="update-notice-modal"]')),
+      calls: window.__qaCalls.filter((c) => c === "check_app_update").length,
+    })`);
+    check(
+      "v2.3.5 更新推送：notice 策略下启动 2 秒后台检查命中新版本自动弹一次提醒（展示更新说明/前往下载/忽略），下载后记住版本、再次启动不重复弹",
+      updateNotice.title && updateNotice.current && updateNotice.notes
+        && updateNotice.downloadLabel.includes("前往下载") && updateNotice.hasDismiss && updateNotice.hasIgnore
+        && updateNotice.calls === 1 && updateNotice.seenBeforeClose === null
+        && noticeAfterDownload.seen === "1.1.5" && noticeAfterDownload.opened.length === 1
+        && noticeAfterDownload.opened[0].endsWith(".msi") && noticeAfterDownload.modal === false
+        && noticeSecondLaunch.calls === 1 && noticeSecondLaunch.modal === false,
+      JSON.stringify({ updateNotice, noticeAfterDownload, noticeSecondLaunch }),
+    );
 
     // Final: no runtime errors accumulated during the whole flow.
     const finalErrors = await evaluate(`window.__qaErrors.slice()`);

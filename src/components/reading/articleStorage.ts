@@ -1,6 +1,13 @@
 export const ARTICLES_KEY = "noteforge:reading_articles:v1";
 export const CURRENT_ARTICLE_KEY = "noteforge:reading_current:v1";
 export const TRANSLATIONS_KEY = "noteforge:reading_translations:v1";
+export const TRANSLATION_VIEW_KEY = "noteforge:reading_translation_view:v1";
+
+/** 每篇文章的译文显示状态：是否「中英双语」+「纯英文」下已展开译文的段落 key。 */
+export interface ArticleTranslationView {
+  bilingual: boolean;
+  revealed: string[];
+}
 
 export interface SavedArticle {
   id: string;
@@ -9,6 +16,8 @@ export interface SavedArticle {
   source: string;
   createdAt: number;
   updatedAt: number;
+  /** 可选封面图 URL（http/https），从网页 og:image / RSS media 或正文首图提取。 */
+  coverUrl?: string;
   /** v2.0 Batch 3：来自课程书架 PDF 时的原文锚点，加入生词本自动写入 [[doc:<id>#<page>]]。 */
   sourceDocId?: string;
   sourcePage?: number;
@@ -70,6 +79,9 @@ export function loadArticles(): SavedArticle[] {
         source: typeof item.source === "string" ? item.source : "导入",
         createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
         updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now(),
+        ...(typeof item.coverUrl === "string" && /^https?:\/\//i.test(item.coverUrl.trim())
+          ? { coverUrl: item.coverUrl.trim() }
+          : {}),
         ...(typeof item.sourceDocId === "string" && item.sourceDocId.trim()
           ? { sourceDocId: item.sourceDocId.trim() }
           : {}),
@@ -92,6 +104,27 @@ export function loadTranslations(): Record<string, string> {
     const out: Record<string, string> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof value === "string" && value.trim()) out[key] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function loadTranslationViews(): Record<string, ArticleTranslationView> {
+  try {
+    const raw = localStorage.getItem(TRANSLATION_VIEW_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, ArticleTranslationView> = {};
+    for (const [articleId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const obj = value as { bilingual?: unknown; revealed?: unknown };
+      const revealed = Array.isArray(obj.revealed)
+        ? obj.revealed.filter((key): key is string => typeof key === "string" && key.length > 0)
+        : [];
+      out[articleId] = { bilingual: obj.bilingual === true, revealed };
     }
     return out;
   } catch {

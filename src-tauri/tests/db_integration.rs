@@ -32,6 +32,10 @@ const EXPECTED_TABLES: &[&str] = &[
     "sync_attachments",
     "sync_peer_bases",
     "deadlines",
+    "reading_articles",
+    "reading_translations",
+    "study_goals",
+    "sync_kv",
 ];
 
 fn course_input(name: &str) -> CreateCourseInput {
@@ -531,6 +535,10 @@ fn flashcard_crud_and_review_roundtrip() {
         )?;
         assert_eq!(card.state, 0);
         assert_eq!(card.reps, 0);
+        assert!(
+            card.due.is_none(),
+            "新建词卡（从数据库回读）due 必须为 NULL，首评后再由 FSRS 排程"
+        );
 
         let due_before = flashcards::list_flashcards(conn, Some(&course.id), true, None)?;
         assert_eq!(due_before.len(), 1);
@@ -541,6 +549,7 @@ fn flashcard_crud_and_review_roundtrip() {
                 id: card.id.clone(),
                 rating: 3,
                 duration_ms: Some(1200),
+                short_interval_minutes: None,
             },
         )?;
         assert_eq!(reviewed.reps, 1);
@@ -560,6 +569,59 @@ fn flashcard_crud_and_review_roundtrip() {
             |r| r.get(0),
         )?;
         assert_eq!(active_logs, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn flashcard_short_interval_relearn_uses_minutes() {
+    use noteforge_lib::db::flashcards;
+    use noteforge_lib::models::{CreateFlashcardInput, ReviewFlashcardInput};
+
+    let db = Database::open_in_memory().expect("open in-memory db");
+    db.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("单词本"))?;
+        let card = flashcards::create_flashcard(
+            conn,
+            &CreateFlashcardInput {
+                course_id: course.id.clone(),
+                note_id: None,
+                excerpt_id: None,
+                front_md: "favorable\n/ˈfeɪvərəbl/".into(),
+                back_md: "释义：有利的".into(),
+                source_type: Some("manual".into()),
+                tags: Some(vec!["vocab".into()]),
+            },
+        )?;
+        // 「模糊 / 困难」(rating 2) 带 10 分钟短时重学步：状态回到学习中，约 10 分钟后到期。
+        let reviewed = flashcards::review_flashcard(
+            conn,
+            &ReviewFlashcardInput {
+                id: card.id.clone(),
+                rating: 2,
+                duration_ms: None,
+                short_interval_minutes: Some(10),
+            },
+        )?;
+        assert_eq!(reviewed.state, 1);
+        assert_eq!(reviewed.reps, 1);
+        assert!(reviewed.stability > 0.0);
+        let stored_scheduled_days: f64 = conn.query_row(
+            "SELECT scheduled_days FROM flashcards WHERE id = ?1",
+            rusqlite::params![card.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_scheduled_days, 0.0);
+        let minutes_to_due: f64 = conn.query_row(
+            "SELECT (julianday(due) - julianday('now')) * 1440.0 FROM flashcards WHERE id = ?1",
+            rusqlite::params![card.id],
+            |row| row.get(0),
+        )?;
+        assert!(
+            (8.5..=10.5).contains(&minutes_to_due),
+            "short relearn due should be ~10 minutes away, got {minutes_to_due}"
+        );
         Ok(())
     })
     .unwrap();
@@ -599,6 +661,7 @@ fn review_days_lists_distinct_active_days_and_drops_undone_logs() {
                 id: card_a.id.clone(),
                 rating: 3,
                 duration_ms: None,
+                short_interval_minutes: None,
             },
         )?;
         flashcards::review_flashcard(
@@ -607,6 +670,7 @@ fn review_days_lists_distinct_active_days_and_drops_undone_logs() {
                 id: card_b.id.clone(),
                 rating: 2,
                 duration_ms: None,
+                short_interval_minutes: None,
             },
         )?;
         let days = flashcards::list_review_days(conn, None)?;
@@ -727,6 +791,359 @@ fn sync_bundle_lww_and_tombstone_roundtrip() {
         .unwrap();
     assert_eq!(merge_stale.notes_updated, 0);
     assert!(merge_stale.skipped_older >= 1);
+}
+
+#[test]
+fn reading_library_articles_and_translations_sync_via_feed() {
+    use noteforge_lib::db::{reading, sync_v2};
+    use noteforge_lib::models::{SyncReadingArticleRow, SyncReadingTranslationRow};
+
+    let device_a = Database::open_in_memory().expect("open device A");
+    let device_b = Database::open_in_memory().expect("open device B");
+
+    device_a
+        .with_conn(|conn| {
+            reading::upsert_articles(
+                conn,
+                &[SyncReadingArticleRow {
+                    id: "article-a1".into(),
+                    title: "Deliberate Practice".into(),
+                    content: "Paragraph one.\n\nParagraph two.".into(),
+                    source: "粘贴".into(),
+                    cover_url: None,
+                    source_doc_id: None,
+                    source_page: None,
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_000_000,
+                    deleted_at: None,
+                }],
+            )?;
+            reading::upsert_translations(
+                conn,
+                &[
+                    SyncReadingTranslationRow {
+                        id: "article-a1:0:abc".into(),
+                        article_id: "article-a1".into(),
+                        text: "第一段译文".into(),
+                        created_at: 1_700_000_000_100,
+                        updated_at: 1_700_000_000_100,
+                        deleted_at: None,
+                    },
+                    SyncReadingTranslationRow {
+                        id: "article-a1:1:def".into(),
+                        article_id: "article-a1".into(),
+                        text: "第二段译文".into(),
+                        created_at: 1_700_000_000_100,
+                        updated_at: 1_700_000_000_100,
+                        deleted_at: None,
+                    },
+                ],
+            )?;
+            // 三行写入都要进 sync-v2 变更流（否则同步 feed 不会带上它们）。
+            let changes: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sync_changes WHERE entity_type IN ('reading_article', 'reading_translation')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(changes, 3, "reading writes must be logged as sync changes");
+            Ok(())
+        })
+        .unwrap();
+
+    // A 的 feed 同步到 B：文章 + 两段译文都到达，译文缓存复用后 B 无需再次调用 AI。
+    let feed = device_a
+        .with_conn(|conn| sync_v2::export_sync_feed(conn))
+        .unwrap();
+    assert_eq!(feed.bundle.reading_articles.len(), 1);
+    assert_eq!(feed.bundle.reading_translations.len(), 2);
+    let report = device_b
+        .with_conn(|conn| sync_v2::import_sync_feed(conn, &feed, None))
+        .unwrap();
+    assert!(report.merge.changed_rows >= 3);
+    device_b
+        .with_conn(|conn| {
+            let lib = reading::list_library(conn)?;
+            assert_eq!(lib.articles.len(), 1);
+            assert_eq!(lib.articles[0].title, "Deliberate Practice");
+            assert_eq!(lib.translations.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+
+    // A 删除文章 → 墓碑随 feed 传播到 B。
+    device_a
+        .with_conn(|conn| reading::delete_article(conn, "article-a1"))
+        .unwrap();
+    let feed2 = device_a
+        .with_conn(|conn| sync_v2::export_sync_feed(conn))
+        .unwrap();
+    device_b
+        .with_conn(|conn| sync_v2::import_sync_feed(conn, &feed2, None))
+        .unwrap();
+    device_b
+        .with_conn(|conn| {
+            let lib = reading::list_library(conn)?;
+            assert_eq!(lib.articles.len(), 1, "tombstone row stays for merge");
+            assert!(lib.articles[0].deleted_at.is_some(), "delete must propagate as tombstone");
+            Ok(())
+        })
+        .unwrap();
+
+    // 旧数据的 LWW：B 上已有较新内容时，旧 bundle 不会覆盖它。
+    let stale_bundle = noteforge_lib::models::SyncBundle {
+        schema_version: 12,
+        exported_at: "2026-01-01T00:00:00.000Z".into(),
+        since: None,
+        courses: vec![],
+        notes: vec![],
+        flashcards: vec![],
+        card_review_logs: vec![],
+        documents: vec![],
+        excerpts: vec![],
+        annotations: vec![],
+        harness_tasks: vec![],
+        deadlines: vec![],
+        ai_providers: vec![],
+        reading_articles: vec![SyncReadingArticleRow {
+            id: "article-a1".into(),
+            title: "Older Title".into(),
+            content: "Old content".into(),
+            source: "粘贴".into(),
+            cover_url: None,
+            source_doc_id: None,
+            source_page: None,
+            created_at: 1_600_000_000_000,
+            updated_at: 1_600_000_000_000,
+            deleted_at: None,
+        }],
+        reading_translations: vec![],
+        study_goals: vec![],
+        kv_states: vec![],
+        ai_conversations: vec![],
+        ai_messages: vec![],
+        note_revisions: vec![],
+        export_warnings: vec![],
+    };
+    device_b
+        .with_conn(|conn| {
+            sync::import_sync_bundle(conn, &stale_bundle)?;
+            let lib = reading::list_library(conn)?;
+            assert_eq!(lib.articles[0].title, "Deliberate Practice");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn study_goals_sync_via_feed_and_bundle_with_lww() {
+    use noteforge_lib::db::{study_goals, sync, sync_v2};
+    use noteforge_lib::models::SyncStudyGoalRow;
+
+    let device_a = Database::open_in_memory().expect("open device A");
+    let device_b = Database::open_in_memory().expect("open device B");
+
+    device_a
+        .with_conn(|conn| {
+            study_goals::upsert_goal(
+                conn,
+                &SyncStudyGoalRow {
+                    id: "vocab_daily_goal".into(),
+                    value: 45,
+                    updated_at: 1_700_000_000_000,
+                },
+            )?;
+            study_goals::upsert_goal(
+                conn,
+                &SyncStudyGoalRow {
+                    id: "flashcard_daily_goal".into(),
+                    value: 60,
+                    updated_at: 1_700_000_000_000,
+                },
+            )?;
+            let changes: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sync_changes WHERE entity_type = 'study_goal'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(changes, 2, "study goal writes must be logged as sync changes");
+            Ok(())
+        })
+        .unwrap();
+
+    let feed = device_a
+        .with_conn(|conn| sync_v2::export_sync_feed(conn))
+        .unwrap();
+    assert_eq!(feed.bundle.study_goals.len(), 2);
+    let report = device_b
+        .with_conn(|conn| sync_v2::import_sync_feed(conn, &feed, None))
+        .unwrap();
+    assert!(report.merge.changed_rows >= 2);
+    device_b
+        .with_conn(|conn| {
+            let goals = study_goals::list_goals(conn)?;
+            let vocab = goals.iter().find(|g| g.id == "vocab_daily_goal").unwrap();
+            let flash = goals.iter().find(|g| g.id == "flashcard_daily_goal").unwrap();
+            assert_eq!(vocab.value, 45);
+            assert_eq!(flash.value, 60);
+            Ok(())
+        })
+        .unwrap();
+
+    // B 调高单词目标后，通过同步包 LWW 回到 A；A 的旧包不会覆盖 B 的新值。
+    device_b
+        .with_conn(|conn| {
+            study_goals::upsert_goal(
+                conn,
+                &SyncStudyGoalRow {
+                    id: "vocab_daily_goal".into(),
+                    value: 80,
+                    updated_at: 1_700_000_000_500,
+                },
+            )?;
+            let bundle = sync::export_sync_bundle(conn, None)?;
+            assert_eq!(bundle.study_goals.len(), 2);
+            Ok(bundle)
+        })
+        .map(|bundle| {
+            device_a
+                .with_conn(|conn| {
+                    sync::import_sync_bundle(conn, &bundle)?;
+                    let goals = study_goals::list_goals(conn)?;
+                    let vocab = goals.iter().find(|g| g.id == "vocab_daily_goal").unwrap();
+                    assert_eq!(vocab.value, 80);
+                    Ok(())
+                })
+                .unwrap();
+            device_b
+                .with_conn(|conn| {
+                    let old_bundle = sync::export_sync_bundle(conn, None)?;
+                    let stale = noteforge_lib::models::SyncBundle {
+                        study_goals: vec![SyncStudyGoalRow {
+                            id: "vocab_daily_goal".into(),
+                            value: 45,
+                            updated_at: 1_700_000_000_000,
+                        }],
+                        ..old_bundle
+                    };
+                    sync::import_sync_bundle(conn, &stale)?;
+                    let goals = study_goals::list_goals(conn)?;
+                    let vocab = goals.iter().find(|g| g.id == "vocab_daily_goal").unwrap();
+                    assert_eq!(vocab.value, 80, "older goal bundle must not overwrite newer value");
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .unwrap();
+}
+
+#[test]
+fn user_state_kv_ai_history_and_note_revisions_sync() {
+    use noteforge_lib::db::{sync_kv, sync, sync_v2};
+    use noteforge_lib::models::SyncKvRow;
+
+    let device_a = Database::open_in_memory().expect("open device A");
+    let device_b = Database::open_in_memory().expect("open device B");
+
+    device_a
+        .with_conn(|conn| {
+            let course = repo::create_course(conn, &course_input("同步测试课程"))?;
+            let note = repo::create_note(conn, &note_input(&course.id, "旧标题", "旧内容"))?;
+            sync_kv::upsert_row(
+                conn,
+                &SyncKvRow {
+                    id: "timetable".into(),
+                    value: "{\"slots\":[]}".into(),
+                    updated_at: 1_700_000_000_000,
+                },
+            )?;
+            sync_kv::upsert_row(
+                conn,
+                &SyncKvRow {
+                    id: "bookmarks:doc-1".into(),
+                    value: "[{\"page\":3,\"createdAt\":\"2026-01-01\"}]".into(),
+                    updated_at: 1_700_000_000_100,
+                },
+            )?;
+            conn.execute(
+                "INSERT INTO ai_conversations
+                    (id, course_id, note_id, provider_id, title, created_at, updated_at)
+                 VALUES ('conv-1', ?1, ?2, NULL, '同步对话', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                rusqlite::params![course.id, note.id],
+            )?;
+            conn.execute(
+                "INSERT INTO ai_messages
+                    (id, conversation_id, role, content_md, attachments_json, created_at, updated_at)
+                 VALUES ('msg-1', 'conv-1', 'user', '你好', '[]', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO note_revisions
+                    (id, note_id, course_id, title, content_md, note_type, tags_json, source, created_at)
+                 VALUES ('rev-1', ?1, ?2, '旧标题', '旧内容', 'note', '[]', 'update', '2026-01-01T00:00:02.000Z')",
+                rusqlite::params![note.id, course.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let feed = device_a
+        .with_conn(|conn| sync_v2::export_sync_feed(conn))
+        .unwrap();
+    device_b
+        .with_conn(|conn| sync_v2::import_sync_feed(conn, &feed, None))
+        .unwrap();
+
+    device_b
+        .with_conn(|conn| {
+            let kv = sync_kv::list_rows(conn)?;
+            assert_eq!(kv.len(), 2);
+            assert_eq!(kv.iter().find(|r| r.id == "timetable").unwrap().value, "{\"slots\":[]}");
+            assert_eq!(
+                kv.iter().find(|r| r.id == "bookmarks:doc-1").unwrap().value,
+                "[{\"page\":3,\"createdAt\":\"2026-01-01\"}]"
+            );
+            let (conv_title, msg_content): (String, String) = conn.query_row(
+                "SELECT c.title, m.content_md FROM ai_conversations c
+                   JOIN ai_messages m ON m.conversation_id = c.id
+                  WHERE c.id = 'conv-1' AND m.id = 'msg-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(conv_title, "同步对话");
+            assert_eq!(msg_content, "你好");
+            let rev_title: String = conn.query_row(
+                "SELECT title FROM note_revisions WHERE id = 'rev-1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(rev_title, "旧标题");
+
+            // 旧 KV 时间戳不得覆盖 B 上较新的值。
+            sync_kv::upsert_row(
+                conn,
+                &SyncKvRow {
+                    id: "timetable".into(),
+                    value: "{\"slots\":[{\"id\":\"new\"}]}".into(),
+                    updated_at: 1_800_000_000_000,
+                },
+            )?;
+            let old_bundle = sync::export_sync_bundle(conn, None)?;
+            let stale = noteforge_lib::models::SyncBundle {
+                kv_states: vec![SyncKvRow {
+                    id: "timetable".into(),
+                    value: "{\"slots\":[]}".into(),
+                    updated_at: 1_700_000_000_000,
+                }],
+                ..old_bundle
+            };
+            sync::import_sync_bundle(conn, &stale)?;
+            assert_eq!(
+                sync_kv::get_value(conn, "timetable")?.as_deref(),
+                Some("{\"slots\":[{\"id\":\"new\"}]}")
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1145,6 +1562,7 @@ fn exam_date_and_sprint_pack_roundtrip() {
                 id: card.id.clone(),
                 rating: 1,
                 duration_ms: None,
+                short_interval_minutes: None,
             },
         )?;
 
@@ -1385,7 +1803,7 @@ fn sync_v2_v4_database_upgrades_to_latest_with_snapshot_and_data() {
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute("DELETE FROM schema_migrations WHERE version >= 5", []).unwrap();
-        conn.execute_batch("DROP TABLE harness_tasks; DELETE FROM sync_changes WHERE entity_type = 'harness_task'; DROP TABLE sync_peer_bases; DROP TABLE deadlines;").unwrap();
+        conn.execute_batch("DROP TABLE harness_tasks; DELETE FROM sync_changes WHERE entity_type = 'harness_task'; DELETE FROM sync_changes WHERE entity_type NOT IN ('course', 'note', 'flashcard', 'document', 'excerpt', 'annotation', 'review_log'); DROP TABLE sync_peer_bases; DROP TABLE deadlines;").unwrap();
         conn.pragma_update(None, "user_version", 4i64).unwrap();
     }
 
@@ -3593,6 +4011,102 @@ fn harness_tasks_relay_via_feed_with_claim_and_completion() {
 }
 
 #[test]
+fn harness_task_delete_tombstone_propagates_via_bundle_without_resurrection() {
+    use noteforge_lib::db::harness;
+    use noteforge_lib::models::CreateHarnessTaskInput;
+
+    // A = 电脑端（整包同步的权威副本），B = 平板。
+    let pc = Database::open_in_memory().expect("open PC");
+    let tablet = Database::open_in_memory().expect("open tablet");
+    let third = Database::open_in_memory().expect("open third device");
+
+    let task_id = pc
+        .with_conn(|conn| {
+            let course = repo::create_course(conn, &course_input("平板删任务课"))?;
+            let task = harness::create_task(
+                conn,
+                &CreateHarnessTaskInput {
+                    course_id: Some(course.id.clone()),
+                    title: "第 7 页证明题".into(),
+                    question_md: "证明题内容".into(),
+                    ..Default::default()
+                },
+            )?;
+            Ok(task.id)
+        })
+        .unwrap();
+
+    // PC bundle -> tablet：任务先到平板上。
+    let bundle_pc = pc
+        .with_conn(|conn| sync::export_sync_bundle(conn, None))
+        .unwrap();
+    tablet
+        .with_conn(|conn| sync::import_sync_bundle(conn, &bundle_pc))
+        .unwrap();
+    assert_eq!(
+        tablet.with_conn(|conn| harness::list_tasks(conn, None)).unwrap().len(),
+        1
+    );
+
+    // 平板删任务：行保留为墓碑（deleted_at 非空），不再出现在队列 / 可领取列表 / 详情里。
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    tablet.with_conn(|conn| harness::delete_task(conn, &task_id)).unwrap();
+    assert!(tablet.with_conn(|conn| harness::list_tasks(conn, None)).unwrap().is_empty());
+    assert!(tablet.with_conn(harness::claimable_tasks).unwrap().is_empty());
+    assert!(tablet.with_conn(|conn| harness::get_task(conn, &task_id, false)).is_err());
+
+    // 墓碑必须随整包导出，且是 camelCase 的 deletedAt。
+    let bundle_tablet = tablet
+        .with_conn(|conn| sync::export_sync_bundle(conn, None))
+        .unwrap();
+    let tombstone = bundle_tablet
+        .harness_tasks
+        .iter()
+        .find(|t| t.id == task_id)
+        .expect("deleted harness task must stay in the bundle as a tombstone");
+    assert!(tombstone.deleted_at.is_some(), "tombstone must carry deletedAt");
+    let json = serde_json::to_value(&bundle_tablet).unwrap();
+    assert!(json["harnessTasks"][0]["deletedAt"].is_string());
+
+    // 平板整包 -> PC：PC 采用更新的墓碑，队列 / 可领取列表同步清空。
+    pc.with_conn(|conn| sync::import_sync_bundle(conn, &bundle_tablet))
+        .unwrap();
+    assert!(
+        pc.with_conn(|conn| harness::list_tasks(conn, None)).unwrap().is_empty(),
+        "PC queue must drop the task deleted on the tablet"
+    );
+    assert!(pc.with_conn(harness::claimable_tasks).unwrap().is_empty());
+    assert!(pc.with_conn(|conn| harness::get_task(conn, &task_id, false)).is_err());
+
+    // PC 整包再发回平板：不能复活（这正是修复前“过一会儿又从 PC 同步回来”的路径）。
+    let bundle_pc_after = pc
+        .with_conn(|conn| sync::export_sync_bundle(conn, None))
+        .unwrap();
+    tablet
+        .with_conn(|conn| sync::import_sync_bundle(conn, &bundle_pc_after))
+        .unwrap();
+    assert!(tablet.with_conn(|conn| harness::list_tasks(conn, None)).unwrap().is_empty());
+    assert!(tablet.with_conn(harness::claimable_tasks).unwrap().is_empty());
+
+    // sync-v2 变更流同样以行内墓碑传播，第三台设备冷启动收到后也不会进队列。
+    let feed_pc = pc.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    third
+        .with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_pc, None))
+        .unwrap();
+    assert!(third.with_conn(|conn| harness::list_tasks(conn, None)).unwrap().is_empty());
+    let deleted_on_third: Option<String> = third
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT deleted_at FROM harness_tasks WHERE id = ?1",
+                rusqlite::params![task_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(deleted_on_third.is_some(), "third device must receive the tombstone row");
+}
+
+#[test]
 fn deadlines_sync_via_bundle_and_feed_with_lww_and_old_bundle_compat() {
     let a = Database::open_in_memory().expect("open A");
     let b = Database::open_in_memory().expect("open B");
@@ -4291,4 +4805,773 @@ fn lan_hub_enabled_preference_defaults_off_and_persists() {
     assert!(noteforge_lib::lan_sync::hub_enabled(&db), "explicit start is remembered");
     noteforge_lib::lan_sync::set_hub_enabled(&db, false);
     assert!(!noteforge_lib::lan_sync::hub_enabled(&db), "stopping clears the remembered flag");
+}
+
+/// 2026-12-31 事故回归：库里某行文本列混进非法 UTF-8（例如 sqlite3 命令行按 GBK 写入中文）时，
+/// `export_sync_bundle` 不能整包报错——否则局域网 Hub 的 GET /noteforge/sync-bundle.json 直接 500，
+/// 所有设备（手机/平板）的自动同步全部卡死。要求：跳过坏行、照常导出其余行，并带出警告。
+#[test]
+fn sync_bundle_export_skips_invalid_utf8_rows_and_reports_warnings() {
+    let device = Database::open_in_memory().expect("open db");
+    device
+        .with_conn(|conn| {
+            let course = repo::create_course(conn, &course_input("编码容错"))?;
+            repo::create_note(conn, &note_input(&course.id, "好笔记", "正常正文"))?;
+            let bad_note = repo::create_note(conn, &note_input(&course.id, "待损坏", "正常正文"))?;
+            // GBK 编码的「测试」两字节，塞进 TEXT 列 → 非法 UTF-8。
+            conn.execute(
+                "UPDATE notes SET title = CAST(X'B2E2CAD4' AS TEXT) WHERE id = ?1",
+                rusqlite::params![bad_note.id],
+            )?;
+            conn.execute(
+                "INSERT INTO harness_tasks (id, course_id, title, question_md, payload_json, status, created_at, updated_at)
+                 VALUES ('good-task', ?1, '正常任务', '题目', '[]', 'pending', '2026-12-31T09:00:00.000Z', '2026-12-31T09:00:00.000Z')",
+                rusqlite::params![course.id],
+            )?;
+            conn.execute(
+                "INSERT INTO harness_tasks (id, course_id, title, question_md, payload_json, status, created_at, updated_at)
+                 VALUES ('bad-task', ?1, CAST(X'A1BECDAC' AS TEXT), '题目', '[]', 'pending', '2026-12-31T09:00:01.000Z', '2026-12-31T09:00:01.000Z')",
+                rusqlite::params![course.id],
+            )?;
+
+            let bundle = sync::export_sync_bundle(conn, None)
+                .expect("一行坏数据不能把整个同步包导出打成错误");
+
+            let note_ids: Vec<&str> = bundle.notes.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(note_ids.len(), 1, "坏笔记应被跳过，好笔记照常导出");
+            assert_eq!(bundle.notes[0].title, "好笔记");
+
+            let task_ids: Vec<&str> = bundle.harness_tasks.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(task_ids, vec!["good-task"], "坏任务应被跳过，好任务照常导出");
+            assert_eq!(bundle.harness_tasks[0].title, "正常任务");
+
+            assert_eq!(bundle.export_warnings.len(), 2, "notes 与 harness_tasks 各一条警告");
+            assert!(
+                bundle.export_warnings.iter().any(|w| w.contains("harness_tasks") && w.contains("跳过 1 行")),
+                "警告应指出表名与跳过行数：{:?}",
+                bundle.export_warnings
+            );
+            assert!(
+                bundle.export_warnings.iter().any(|w| w.contains("notes") && w.contains("跳过 1 行")),
+                "警告应指出表名与跳过行数：{:?}",
+                bundle.export_warnings
+            );
+
+            // 警告随同步包发出（camelCase），对端/前端可据此提示用户。
+            let json = serde_json::to_value(&bundle).expect("bundle serializes");
+            assert!(json.get("exportWarnings").and_then(|v| v.as_array()).is_some());
+            assert_eq!(json["notes"].as_array().map(|a| a.len()), Some(1));
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// 干净数据库导出的同步包不带 exportWarnings 字段（老版本对端完全无感知，线格式保持兼容）。
+#[test]
+fn sync_bundle_export_omits_export_warnings_when_clean() {
+    let device = Database::open_in_memory().expect("open db");
+    device
+        .with_conn(|conn| {
+            let course = repo::create_course(conn, &course_input("干净库"))?;
+            repo::create_note(conn, &note_input(&course.id, "笔记", "正文"))?;
+            let bundle = sync::export_sync_bundle(conn, None)?;
+            assert!(bundle.export_warnings.is_empty());
+            let json = serde_json::to_string(&bundle).expect("serialize");
+            assert!(!json.contains("exportWarnings"), "正常同步包不应出现 exportWarnings 字段");
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// 端到端复现：DB 里有非法 UTF-8 行时，局域网 Hub 的 GET /noteforge/sync-bundle.json 仍须 200 并返回其余数据。
+#[test]
+fn lan_hub_get_bundle_returns_200_even_with_invalid_utf8_row() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use noteforge_lib::lan_sync;
+
+    let root = std::env::temp_dir().join(format!("nf-lan-badutf8-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("library")).unwrap();
+    let db = Arc::new(Database::open(&root.join("noteforge.db")).unwrap());
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO harness_tasks (id, title, question_md, payload_json, status, created_at, updated_at)
+             VALUES ('good-task', '正常任务', '题目', '[]', 'pending', '2026-12-31T09:00:00.000Z', '2026-12-31T09:00:00.000Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO harness_tasks (id, title, question_md, payload_json, status, created_at, updated_at)
+             VALUES ('bad-task', CAST(X'A1BE' AS TEXT), '题目', '[]', 'pending', '2026-12-31T09:00:01.000Z', '2026-12-31T09:00:01.000Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = lan_sync::spawn_server(
+        listener,
+        Arc::clone(&db),
+        root.clone(),
+        Arc::new(|_report| {}),
+        "482915".to_string(),
+    );
+
+    let mut stream = TcpStream::connect(addr).expect("connect hub");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let req = format!(
+        "GET /noteforge/sync-bundle.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-NoteForge-Pairing: {}\r\n\r\n",
+        server.pairing_code
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response header separator");
+    let head = String::from_utf8_lossy(&response[..split]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("HTTP status");
+    let body = &response[split + 4..];
+    assert_eq!(
+        status,
+        200,
+        "Hub 不应因单行坏编码返回 500：{}",
+        String::from_utf8_lossy(body)
+    );
+    let json: serde_json::Value = serde_json::from_slice(body).expect("bundle json");
+    let tasks = json["harnessTasks"].as_array().expect("harnessTasks array");
+    let ids: Vec<&str> = tasks.iter().filter_map(|t| t["id"].as_str()).collect();
+    assert_eq!(ids, vec!["good-task"], "坏行被跳过，好行照常下发");
+    let warnings = json["exportWarnings"].as_array().expect("exportWarnings should be present");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap_or("").contains("harness_tasks"));
+
+    drop(stream);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+// ---------------------------------------------------------------------------
+// Sync v2 hardening regressions (Phase 1)
+// ---------------------------------------------------------------------------
+
+fn hardening_card(conn: &rusqlite::Connection, course_id: &str, front: &str, back: &str) -> AppResult<String> {
+    let card = flashcards::create_flashcard(
+        conn,
+        &CreateFlashcardInput {
+            course_id: course_id.to_string(),
+            note_id: None,
+            excerpt_id: None,
+            front_md: front.to_string(),
+            back_md: back.to_string(),
+            source_type: Some("qa".into()),
+            tags: Some(vec!["测试".into()]),
+        },
+    )?;
+    Ok(card.id)
+}
+
+fn hardening_update_card(
+    conn: &rusqlite::Connection,
+    id: &str,
+    front: &str,
+    back: &str,
+) -> AppResult<()> {
+    use noteforge_lib::models::UpdateFlashcardInput;
+    flashcards::update_flashcard(
+        conn,
+        &UpdateFlashcardInput {
+            id: id.to_string(),
+            front_md: front.to_string(),
+            back_md: back.to_string(),
+            tags: Some(vec!["测试".into()]),
+        },
+    )?;
+    Ok(())
+}
+
+fn latest_change_for(conn: &rusqlite::Connection, entity_type: &str, entity_id: &str) -> AppResult<(String, i64, String)> {
+    conn.query_row(
+        "SELECT hlc, seq, op FROM sync_changes
+          WHERE entity_type = ?1 AND entity_id = ?2
+          ORDER BY seq DESC LIMIT 1",
+        rusqlite::params![entity_type, entity_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .map_err(Into::into)
+}
+
+#[test]
+fn sync_v2_hardening_self_echo_without_base_keeps_local_and_records_base() {
+    let a = Database::open_in_memory().expect("open A");
+    let b = Database::open_in_memory().expect("open B");
+    let (mut course_id, mut card_id) = (String::new(), String::new());
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("回声课程"))?;
+        course_id = course.id.clone();
+        card_id = hardening_card(conn, &course.id, "front-v1", "back-v1")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let feed_a = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let v1_hlc = feed_a
+        .changes
+        .iter()
+        .find(|c| c.entity_type == "flashcard" && c.entity_id == card_id)
+        .expect("v1 change")
+        .hlc
+        .clone();
+    let a_device = feed_a.device_id.clone();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a, None)).unwrap();
+
+    // A edits its card to v2; B still holds v1 and relays A's old change back.
+    a.with_conn(|conn| hardening_update_card(conn, &card_id, "front-v2", "back-v2")).unwrap();
+    let (local_hlc_before, _, _) = a.with_conn(|conn| latest_change_for(conn, "flashcard", &card_id)).unwrap();
+    let changes_before: i64 = a
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM sync_changes", [], |r| r.get::<_, i64>(0))?))
+        .unwrap();
+
+    let feed_b = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let report = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b, None)).unwrap();
+    assert_eq!(report.conflicts_detected, 0, "self echo must never be a conflict");
+    assert_eq!(report.auto_merged_fields, 0);
+
+    a.with_conn(|conn| {
+        let back: String = conn.query_row(
+            "SELECT back_md FROM flashcards WHERE id = ?1",
+            rusqlite::params![card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(back, "back-v2", "historical self echo must not roll local back");
+        let (hlc_after, _, _) = latest_change_for(conn, "flashcard", &card_id)?;
+        assert_eq!(hlc_after, local_hlc_before, "echo must not emit a new local change");
+        let changes_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sync_changes", [], |r| r.get::<_, i64>(0))?;
+        assert_eq!(changes_after, changes_before, "echo must not insert relay rows");
+        let base_json: String = conn.query_row(
+            "SELECT snapshot_json FROM sync_peer_bases
+              WHERE peer_device_id = ?1 AND entity_type = 'flashcard' AND entity_id = ?2",
+            rusqlite::params![feed_b.device_id, card_id],
+            |r| r.get(0),
+        )?;
+        let base: serde_json::Value = serde_json::from_str(&base_json).unwrap();
+        assert_eq!(base["backMd"], "back-v1", "base must record what the peer actually holds");
+        let base_hlc: String = conn.query_row(
+            "SELECT base_hlc FROM sync_peer_bases
+              WHERE peer_device_id = ?1 AND entity_type = 'flashcard' AND entity_id = ?2",
+            rusqlite::params![feed_b.device_id, card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(base_hlc, v1_hlc);
+        let _ = (&a_device, &course_id);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_v2_hardening_self_echo_with_base_keeps_local() {
+    let a = Database::open_in_memory().expect("open A");
+    let b = Database::open_in_memory().expect("open B");
+    let (mut course_id, mut card_id) = (String::new(), String::new());
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("回声课程二"))?;
+        course_id = course.id.clone();
+        card_id = hardening_card(conn, &course.id, "front-v1", "back-v1")?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_a = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let v1_hlc = feed_a
+        .changes
+        .iter()
+        .find(|c| c.entity_type == "flashcard" && c.entity_id == card_id)
+        .unwrap()
+        .hlc
+        .clone();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a, None)).unwrap();
+    let feed_b = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let r1 = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b, None)).unwrap();
+    assert_eq!(r1.conflicts_detected, 0);
+
+    // Replay B's feed as if the cursor was lost after a local edit: this time a
+    // base already exists, and the old echo must still be ignored.
+    a.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sync_peer_cursors SET last_seq = 0 WHERE peer_device_id = ?1",
+            rusqlite::params![feed_b.device_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    a.with_conn(|conn| hardening_update_card(conn, &card_id, "front-v2", "back-v2")).unwrap();
+    let changes_before: i64 = a
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM sync_changes", [], |r| r.get::<_, i64>(0))?))
+        .unwrap();
+    let r2 = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b, None)).unwrap();
+    assert_eq!(r2.conflicts_detected, 0);
+    a.with_conn(|conn| {
+        let back: String = conn.query_row(
+            "SELECT back_md FROM flashcards WHERE id = ?1",
+            rusqlite::params![card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(back, "back-v2");
+        let base_hlc: String = conn.query_row(
+            "SELECT base_hlc FROM sync_peer_bases
+              WHERE peer_device_id = ?1 AND entity_type = 'flashcard' AND entity_id = ?2",
+            rusqlite::params![feed_b.device_id, card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(base_hlc, v1_hlc, "older echo must not regress base_hlc");
+        let changes_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sync_changes", [], |r| r.get::<_, i64>(0))?;
+        assert_eq!(changes_after, changes_before);
+        let _ = &course_id;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_v2_hardening_equal_updated_at_clock_skew_uses_hlc_and_honest_relay() {
+    let a = Database::open_in_memory().expect("open A");
+    let b = Database::open_in_memory().expect("open B");
+    let (mut course_id, mut card_id) = (String::new(), String::new());
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("时钟课程"))?;
+        course_id = course.id.clone();
+        card_id = hardening_card(conn, &course.id, "front-v1", "back-v1")?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_a = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let a_device = feed_a.device_id.clone();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a, None)).unwrap();
+
+    a.with_conn(|conn| hardening_update_card(conn, &card_id, "front-v2", "back-v2")).unwrap();
+    let (a_hlc, _, _) = a.with_conn(|conn| latest_change_for(conn, "flashcard", &card_id)).unwrap();
+    let a_updated_at: String = a
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT updated_at FROM flashcards WHERE id = ?1",
+                rusqlite::params![card_id],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    // Make B's row look equally fresh by wall clock (old LWW with `>` rejects).
+    b.with_conn(|conn| {
+        sync_v2::set_suppress(conn, true)?;
+        conn.execute(
+            "UPDATE flashcards SET updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![card_id, a_updated_at],
+        )?;
+        sync_v2::set_suppress(conn, false)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let feed_a2 = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let rb = b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a2, None)).unwrap();
+    assert_eq!(rb.conflicts_detected, 0);
+    b.with_conn(|conn| {
+        let (back, updated_at): (String, String) = conn.query_row(
+            "SELECT back_md, updated_at FROM flashcards WHERE id = ?1",
+            rusqlite::params![card_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(back, "back-v2", "HLC newer remote must win even when updated_at ties");
+        assert!(updated_at > a_updated_at, "adopted remote row must bump updated_at for old peers");
+        let (hlc, _, op) = latest_change_for(conn, "flashcard", &card_id)?;
+        assert_eq!(hlc, a_hlc, "B must relay A's original HLC verbatim");
+        assert_eq!(op, "upsert");
+        let dev: String = conn.query_row(
+            "SELECT device_id FROM sync_changes WHERE entity_type='flashcard' AND entity_id=?1 ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(dev, a_device);
+        Ok(())
+    })
+    .unwrap();
+
+    // A re-imports B's relay: same HLC + same content is confirmed as echo, no
+    // new local change and no conflict.
+    let feed_b2 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let changes_before: i64 = a
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM sync_changes", [], |r| r.get::<_, i64>(0))?))
+        .unwrap();
+    let ra = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b2, None)).unwrap();
+    assert_eq!(ra.conflicts_detected, 0);
+    a.with_conn(|conn| {
+        let back: String = conn.query_row(
+            "SELECT back_md FROM flashcards WHERE id = ?1",
+            rusqlite::params![card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(back, "back-v2");
+        let changes_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sync_changes", [], |r| r.get::<_, i64>(0))?;
+        assert_eq!(changes_after, changes_before, "confirmed echo must not create changes");
+        let _ = &course_id;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_v2_hardening_three_way_merge_then_peer_offline_edits_do_not_rollback() {
+    use std::time::Duration;
+    let a = Database::open_in_memory().expect("open A");
+    let b = Database::open_in_memory().expect("open B");
+    let mut note_id = String::new();
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("三方合并课程"))?;
+        let n = repo::create_note(conn, &note_input(&course.id, "T0", "C0"))?;
+        note_id = n.id.clone();
+        Ok(())
+    })
+    .unwrap();
+    // Shared baseline both ways.
+    let feed_a = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a, None)).unwrap();
+    let feed_b0 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b0, None)).unwrap();
+
+    // A changes title, B changes content. A merges both fields into (T1, C1).
+    a.with_conn(|conn| {
+        repo::update_note(conn, &UpdateNoteInput { id: note_id.clone(), title: Some("T1".into()), content_md: Some("C0".into()), note_type: None, tags: None })?;
+        Ok(())
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(12));
+    b.with_conn(|conn| {
+        repo::update_note(conn, &UpdateNoteInput { id: note_id.clone(), title: Some("T0".into()), content_md: Some("C1".into()), note_type: None, tags: None })?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_b1 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let b1_hlc = feed_b1
+        .changes
+        .iter()
+        .find(|c| c.entity_type == "note" && c.entity_id == note_id)
+        .unwrap()
+        .hlc
+        .clone();
+    let r1 = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b1, None)).unwrap();
+    assert_eq!(r1.conflicts_detected, 0);
+    a.with_conn(|conn| {
+        let n = repo::get_note(conn, &note_id)?;
+        assert_eq!((n.title.as_str(), n.content_md.as_str()), ("T1", "C1"));
+        let base_json: String = conn.query_row(
+            "SELECT snapshot_json FROM sync_peer_bases
+              WHERE peer_device_id = ?1 AND entity_type = 'note' AND entity_id = ?2",
+            rusqlite::params![feed_b1.device_id, note_id],
+            |r| r.get(0),
+        )?;
+        let base_json: serde_json::Value = serde_json::from_str(&base_json).unwrap();
+        assert_eq!(base_json["title"], "T0");
+        assert_eq!(base_json["contentMd"], "C1", "base must be B's remote snapshot, not A's merged state");
+        let base_hlc: String = conn.query_row(
+            "SELECT base_hlc FROM sync_peer_bases
+              WHERE peer_device_id = ?1 AND entity_type = 'note' AND entity_id = ?2",
+            rusqlite::params![feed_b1.device_id, note_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(base_hlc, b1_hlc);
+        Ok(())
+    })
+    .unwrap();
+
+    // B was offline during A's merge: it still holds (T0, C1) and edits C1 -> C2.
+    std::thread::sleep(Duration::from_millis(12));
+    b.with_conn(|conn| {
+        repo::update_note(conn, &UpdateNoteInput { id: note_id.clone(), title: Some("T0".into()), content_md: Some("C2".into()), note_type: None, tags: None })?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_b2 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let r2 = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b2, None)).unwrap();
+    assert_eq!(r2.conflicts_detected, 0, "B only touched content since the shared remote state");
+    a.with_conn(|conn| {
+        let n = repo::get_note(conn, &note_id)?;
+        assert_eq!(n.title, "T1", "A's title edit must not be silently rolled back");
+        assert_eq!(n.content_md, "C2");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_v2_hardening_real_concurrent_same_field_is_one_conflict() {
+    use std::time::Duration;
+    let a = Database::open_in_memory().expect("open A");
+    let b = Database::open_in_memory().expect("open B");
+    let mut note_id = String::new();
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("真冲突课程"))?;
+        let n = repo::create_note(conn, &note_input(&course.id, "真冲突", "原始正文"))?;
+        note_id = n.id.clone();
+        Ok(())
+    })
+    .unwrap();
+    let feed_a = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a, None)).unwrap();
+    let feed_b0 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b0, None)).unwrap();
+
+    a.with_conn(|conn| {
+        repo::update_note(conn, &UpdateNoteInput { id: note_id.clone(), title: None, content_md: Some("A 真改".into()), note_type: None, tags: None })?;
+        Ok(())
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(15));
+    b.with_conn(|conn| {
+        repo::update_note(conn, &UpdateNoteInput { id: note_id.clone(), title: None, content_md: Some("B 真改".into()), note_type: None, tags: None })?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_b1 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let ra = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b1, None)).unwrap();
+    assert_eq!(ra.conflicts_detected, 1, "real concurrent edits on the same field still conflict");
+    a.with_conn(|conn| {
+        let conflicts = sync_v2::list_conflicts(conn)?;
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].entity_id, note_id);
+        assert!(conflicts[0].fields.iter().any(|f| f == "contentMd"));
+        sync_v2::resolve_conflict(conn, &conflicts[0].id, "local")?;
+        assert_eq!(repo::get_note(conn, &note_id)?.content_md, "A 真改");
+        assert!(sync_v2::list_conflicts(conn)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_v2_hardening_purge_converges_with_zero_seq_growth() {
+    let a = Database::open_in_memory().expect("open A");
+    let b = Database::open_in_memory().expect("open B");
+    let mut card_id = String::new();
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("清理课程"))?;
+        card_id = hardening_card(conn, &course.id, "front", "back")?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_a0 = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a0, None)).unwrap();
+
+    a.with_conn(|conn| {
+        flashcards::delete_flashcard(conn, &card_id)?;
+        recycle::purge_item(conn, "flashcard", &card_id)?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_a1 = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let rb = b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a1, None)).unwrap();
+    assert!(rb.purged >= 1);
+    let b_seq_after = b
+        .with_conn(|conn| Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_changes", [], |r| r.get::<_, i64>(0))?))
+        .unwrap();
+    let a_seq_after = a
+        .with_conn(|conn| Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_changes", [], |r| r.get::<_, i64>(0))?))
+        .unwrap();
+    for _ in 0..3 {
+        let fb = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+        let ra = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &fb, None)).unwrap();
+        assert_eq!(ra.conflicts_detected, 0);
+        let fa = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+        let rb2 = b.with_conn(|conn| sync_v2::import_sync_feed(conn, &fa, None)).unwrap();
+        assert_eq!(rb2.conflicts_detected, 0);
+    }
+    let b_seq_final = b
+        .with_conn(|conn| Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_changes", [], |r| r.get::<_, i64>(0))?))
+        .unwrap();
+    let a_seq_final = a
+        .with_conn(|conn| Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_changes", [], |r| r.get::<_, i64>(0))?))
+        .unwrap();
+    assert_eq!(b_seq_final, b_seq_after, "purge ping-pong must stop growing B's seq");
+    assert_eq!(a_seq_final, a_seq_after, "purge echo must not append to A's seq");
+    a.with_conn(|conn| {
+        assert_eq!(latest_change_for(conn, "flashcard", &card_id)?.2, "purge");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM flashcards WHERE id = ?1",
+            rusqlite::params![card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    })
+    .unwrap();
+    b.with_conn(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM flashcards WHERE id = ?1",
+            rusqlite::params![card_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_v2_hardening_stale_conflict_resolution_and_dismiss() {
+    use std::time::Duration;
+    let a = Database::open_in_memory().expect("open A");
+    let b = Database::open_in_memory().expect("open B");
+    let (mut course_id, mut card1) = (String::new(), String::new());
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("过期冲突课程"))?;
+        course_id = course.id.clone();
+        card1 = hardening_card(conn, &course.id, "front-v1", "back-v1")?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_a = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a, None)).unwrap();
+    let feed_b0 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b0, None)).unwrap();
+
+    a.with_conn(|conn| hardening_update_card(conn, &card1, "front-A", "back-A")).unwrap();
+    std::thread::sleep(Duration::from_millis(15));
+    b.with_conn(|conn| hardening_update_card(conn, &card1, "front-B", "back-B")).unwrap();
+    let feed_b1 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let r = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b1, None)).unwrap();
+    assert_eq!(r.conflicts_detected, 1);
+    a.with_conn(|conn| hardening_update_card(conn, &card1, "front-v3", "back-v3")).unwrap();
+    a.with_conn(|conn| {
+        let conflicts = sync_v2::list_conflicts(conn)?;
+        assert_eq!(conflicts.len(), 1);
+        let res = sync_v2::resolve_conflict(conn, &conflicts[0].id, "local")?;
+        assert!(res.message.contains("已被更新"), "stale resolution must be refused: {}", res.message);
+        let back: String = conn.query_row(
+            "SELECT back_md FROM flashcards WHERE id = ?1",
+            rusqlite::params![card1],
+            |r| r.get(0),
+        )?;
+        assert_eq!(back, "back-v3", "stale snapshot must never overwrite newer content");
+        assert!(sync_v2::list_conflicts(conn)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+
+    // Two more conflicts: dismiss one individually, the other via batch dismiss-all.
+    let (mut card2, mut card3) = (String::new(), String::new());
+    a.with_conn(|conn| {
+        card2 = hardening_card(conn, &course_id, "f2-v1", "b2-v1")?;
+        card3 = hardening_card(conn, &course_id, "f3-v1", "b3-v1")?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_a2 = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    b.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_a2, None)).unwrap();
+    let feed_b2 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b2, None)).unwrap();
+    a.with_conn(|conn| {
+        hardening_update_card(conn, &card2, "f2-A", "b2-A")?;
+        hardening_update_card(conn, &card3, "f3-A", "b3-A")?;
+        Ok(())
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(15));
+    b.with_conn(|conn| {
+        hardening_update_card(conn, &card2, "f2-B", "b2-B")?;
+        hardening_update_card(conn, &card3, "f3-B", "b3-B")?;
+        Ok(())
+    })
+    .unwrap();
+    let feed_b3 = b.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let r3 = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &feed_b3, None)).unwrap();
+    assert_eq!(r3.conflicts_detected, 2);
+    a.with_conn(|conn| {
+        let conflicts = sync_v2::list_conflicts(conn)?;
+        assert_eq!(conflicts.len(), 2);
+        let c2 = conflicts.iter().find(|c| c.entity_id == card2).expect("card2 conflict");
+        let c3 = conflicts.iter().find(|c| c.entity_id == card3).expect("card3 conflict");
+        let before2: String = conn.query_row("SELECT back_md FROM flashcards WHERE id = ?1", rusqlite::params![card2], |r| r.get(0))?;
+        let res = sync_v2::dismiss_conflict(conn, &c2.id)?;
+        assert_eq!(res.status, "dismissed");
+        let closed = sync_v2::dismiss_all_conflicts(conn)?;
+        assert_eq!(closed, 1);
+        assert!(sync_v2::list_conflicts(conn)?.is_empty());
+        let after2: String = conn.query_row("SELECT back_md FROM flashcards WHERE id = ?1", rusqlite::params![card2], |r| r.get(0))?;
+        assert_eq!(after2, before2, "dismiss must keep current content untouched");
+        let _ = c3;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_v2_hardening_same_hlc_content_mismatch_is_healed_not_applied() {
+    use std::time::Duration;
+    let a = Database::open_in_memory().expect("open A");
+    let mut course_id = String::new();
+    let mut note_id = String::new();
+    let mut created_updated_at = String::new();
+    a.with_conn(|conn| {
+        let course = repo::create_course(conn, &course_input("同 HLC 课程"))?;
+        course_id = course.id.clone();
+        let n = repo::create_note(conn, &note_input(&course.id, "正确标题", "正确内容"))?;
+        note_id = n.id.clone();
+        created_updated_at = n.updated_at.clone();
+        Ok(())
+    })
+    .unwrap();
+    let feed_a = a.with_conn(|conn| sync_v2::export_sync_feed(conn)).unwrap();
+    let old_hlc = feed_a
+        .changes
+        .iter()
+        .find(|c| c.entity_type == "note" && c.entity_id == note_id)
+        .expect("note change")
+        .hlc
+        .clone();
+
+    // An old/buggy peer echoes the same HLC but with stale content.
+    let mut forged = feed_a.clone();
+    forged.device_id = "old-peer-device".into();
+    forged.latest_seq += 100;
+    for n in &mut forged.bundle.notes {
+        if n.id == note_id {
+            n.title = "旧标题".into();
+            n.content_md = "旧内容".into();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    let report = a.with_conn(|conn| sync_v2::import_sync_feed(conn, &forged, None)).unwrap();
+    assert_eq!(report.conflicts_detected, 0);
+    a.with_conn(|conn| {
+        let (title, content, updated_at): (String, String, String) = conn.query_row(
+            "SELECT title, content_md, updated_at FROM notes WHERE id = ?1",
+            rusqlite::params![note_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(title, "正确标题");
+        assert_eq!(content, "正确内容", "same-HLC mismatch must not overwrite local content");
+        assert!(updated_at > created_updated_at, "heal must refresh updated_at for old peers");
+        let (new_hlc, _, _) = latest_change_for(conn, "note", &note_id)?;
+        assert!(new_hlc > old_hlc, "heal must issue a fresh local HLC");
+        let base_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sync_peer_bases
+              WHERE peer_device_id = 'old-peer-device' AND entity_type = 'note' AND entity_id = ?1",
+            rusqlite::params![note_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(base_count, 0, "same-HLC mismatch must not advance base");
+        let _ = &course_id;
+        Ok(())
+    })
+    .unwrap();
 }

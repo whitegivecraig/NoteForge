@@ -1,3 +1,5 @@
+import { reportUserStateWrite } from "./userStateBus.ts";
+
 export type WebSiteCategory = "course" | "drive" | "academic" | "ai" | "custom";
 
 export interface WebSiteBookmark {
@@ -290,7 +292,11 @@ export function saveWebBookmarks(list: WebSiteBookmark[]): WebSiteBookmark[] {
   const storage = webStorage();
   if (storage) {
     try {
-      storage.setItem(WEB_HUB_STORAGE_KEY, JSON.stringify(clean));
+      const serialized = JSON.stringify(clean);
+      if (storage.getItem(WEB_HUB_STORAGE_KEY) !== serialized) {
+        storage.setItem(WEB_HUB_STORAGE_KEY, serialized);
+        if (storage === webStorage()) reportUserStateWrite("web-hub");
+      }
     } catch {
       // localStorage 不可用或已满时仍返回整理后的列表，内存态继续可用。
     }

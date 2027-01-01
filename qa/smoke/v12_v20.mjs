@@ -67,7 +67,7 @@ export async function runV12ToV20Smoke({
       headerTitle: (document.querySelector('[data-testid="vocab-center"] h2')?.textContent || "").trim(),
     })`);
     check(
-      "v1.5 三层导航 · vocab 纯单词本：← 返回首页 + 单词本标题，子页签背单词/英文精读，隐藏课程 Tab 与侧栏",
+      "v1.5 三层导航 · vocab 单词本中心：← 返回首页 + 单词本中心标题，子页签背单词/英文精读，隐藏课程 Tab 与侧栏",
       vocabChrome.backHome && !vocabChrome.hasNav && !vocabChrome.sidebarToggle
         && vocabChrome.tabs.join("|") === "背单词|英文精读"
         && vocabChrome.trackSwitchHidden && vocabChrome.headerTitle === "单词本中心",
@@ -247,6 +247,60 @@ export async function runV12ToV20Smoke({
         && bookmarkFloat.maxHeight !== "none"
         && readerAliveAfterEsc,
       JSON.stringify({ readerTopBefore, findFloat, bookmarkFloat, readerAliveAfterEsc }),
+    );
+
+    // v2.4.0 阅读器收口：左侧笔栏改为绝对定位悬浮后，切「划词 ↔ 手写」不挤压阅读区（reader-scroll 宽度不变），
+    // 悬浮笔栏不遮挡 PDF 页面、页面不超出滚动区、无横向溢出。
+    const railWidthMetrics = await evaluate(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const modeGroup = [...document.querySelectorAll('[role="group"]')].find((g) => g.getAttribute('aria-label') === '阅读交互模式');
+      const btn = (label) => [...(modeGroup?.querySelectorAll('button') || [])].find((b) => (b.getAttribute('aria-label') || b.textContent || '').trim() === label || (b.textContent || '').trim() === label);
+      const snap = () => {
+        const s = document.querySelector('[data-testid="reader-scroll"]');
+        const p = document.getElementById('nf-pdf-page-1');
+        const sr = s.getBoundingClientRect();
+        const pr = p.getBoundingClientRect();
+        const rail = document.querySelector('aside[aria-label="PDF 手写工具栏"]');
+        const rr = rail ? rail.getBoundingClientRect() : null;
+        return {
+          width: Math.round(s.clientWidth),
+          overflowX: Math.round(s.scrollWidth - s.clientWidth),
+          rail: Boolean(rail),
+          railRight: rr ? Math.round(rr.right) : 0,
+          pageLeft: Math.round(pr.left),
+          pageRight: Math.round(pr.right),
+          pageInside: pr.left >= sr.left - 0.5 && pr.right <= sr.right + 0.5,
+          pageWidth: Math.round(pr.width),
+        };
+      };
+      btn('划词')?.click();
+      await sleep(260);
+      const selectSnap = snap();
+      btn('手写')?.click();
+      for (let i = 0; i < 30 && !document.querySelector('aside[aria-label="PDF 手写工具栏"]'); i += 1) await sleep(100);
+      await sleep(420);
+      const inkSnap = snap();
+      btn('划词')?.click();
+      await sleep(260);
+      const backSnap = snap();
+      return { hasGroup: Boolean(modeGroup), selectSnap, inkSnap, backSnap };
+    })()`);
+    check(
+      "v2.4.0 阅读器笔栏悬浮：切「划词 ↔ 手写」reader-scroll 宽度不变，悬浮笔栏不遮挡页面且无横向溢出",
+      railWidthMetrics.hasGroup
+        && railWidthMetrics.selectSnap.rail === false
+        && railWidthMetrics.inkSnap.rail === true
+        && railWidthMetrics.backSnap.rail === false
+        && railWidthMetrics.selectSnap.width === railWidthMetrics.inkSnap.width
+        && railWidthMetrics.selectSnap.width === railWidthMetrics.backSnap.width
+        && railWidthMetrics.inkSnap.railRight <= railWidthMetrics.inkSnap.pageLeft
+        && railWidthMetrics.selectSnap.pageInside
+        && railWidthMetrics.inkSnap.pageInside
+        && railWidthMetrics.backSnap.pageInside
+        && railWidthMetrics.selectSnap.overflowX <= 1
+        && railWidthMetrics.inkSnap.overflowX <= 1
+        && railWidthMetrics.backSnap.overflowX <= 1,
+      JSON.stringify(railWidthMetrics),
     );
 
     // 书内协同侧栏：笔记 | AI 助教 | 闪卡
@@ -566,6 +620,8 @@ export async function runV12ToV20Smoke({
     await waitFor(`(document.querySelector('[data-testid="harness-instruction"]')?.value || "").includes("近义词")`, "harness synonym preset filled");
     const harnessVocabCheck = await evaluate(`({
       checkedCount: [...document.querySelectorAll('[data-testid="harness-card-checkbox"]')].filter((el) => el.checked).length,
+      renderedCheckboxes: document.querySelectorAll('[data-testid="harness-card-checkbox"]').length,
+      loadMoreText: document.querySelector('[data-testid="harness-card-load-more"]')?.textContent || "",
       instruction: document.querySelector('[data-testid="harness-instruction"]')?.value || "",
     })`);
     await evaluate(`(() => {
@@ -574,9 +630,12 @@ export async function runV12ToV20Smoke({
     })()`);
     await waitFor(`!document.querySelector('[data-testid="harness-pick-weak-vocab"]')`, "harness closed after vocab check");
     check(
-      "v1.2.0 文章提词入库 + Harness 按学习记录选易忘词做近义词/相近词例句对比",
+      "v1.2.0 文章提词入库 + Harness 按学习记录选易忘词做近义词/相近词例句对比（万词列表分批渲染不卡顿）",
       articleExtractCount >= 4
         && harnessVocabCheck.checkedCount >= 2
+        && harnessVocabCheck.renderedCheckboxes > 0
+        && harnessVocabCheck.renderedCheckboxes <= 50
+        && harnessVocabCheck.loadMoreText.includes("加载更多（剩余")
         && harnessVocabCheck.instruction.includes("近义词")
         && harnessVocabCheck.instruction.includes("例句"),
       JSON.stringify({ articleExtractCount, harnessVocabCheck }),
@@ -881,7 +940,7 @@ export async function runV12ToV20Smoke({
     await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
     await evaluate(`(() => { window.__qaState.tinyPdf = false; })()`);
 
-    // 每日外刊 RSS：预置 5 源、刷新列表、点文章清洗正文进入精读
+    // 每日外刊 RSS：预置 4 源（v2.4.0 退役 phys-org）、刷新列表、点文章清洗正文进入精读
     await evaluate(`document.querySelector('[data-testid="article-add-toggle"]')?.click()`);
     await waitFor(`document.querySelector('[data-testid="article-add-modal"]')`, "add modal reopened for rss");
     await evaluate(`document.querySelector('[data-testid="article-add-tab-rss"]')?.click()`);
@@ -919,10 +978,10 @@ export async function runV12ToV20Smoke({
       return { source: latest.source || "", title: latest.title || "", hasCleanedText: text.includes("deliberate practice") && text.includes("Focus on weakness") && !text.includes("# Deliberate") && !text.includes("原文链接") };
     })()`);
     check(
-      "v2.0 Batch 3 每日外刊 RSS：预置 5 个公开免费源、查看国内直连标记与自定义入口，刷新最新文章并点击清洗正文进入英文精读",
-      rssPanelUi.sources >= 5 && rssPanelUi.scienceDailyChecked && rssPanelUi.directInCnTag
+      "v2.0 Batch 3 每日外刊 RSS：预置 4 个公开免费源、查看国内直连标记与自定义入口，刷新最新文章并点击清洗正文进入英文精读",
+      rssPanelUi.sources >= 4 && rssPanelUi.scienceDailyChecked && rssPanelUi.directInCnTag
         && rssPanelUi.hasCustomInputs && rssPanelUi.hasReset && rssPanelUi.hasRefresh
-        && rssListUi.count >= 5 && rssListUi.feedFetched && rssListUi.firstText.includes("QA Daily Reading")
+        && rssListUi.count >= 4 && rssListUi.feedFetched && rssListUi.firstText.includes("QA Daily Reading")
         && rssOpened.source.includes("每日外刊：") && rssOpened.hasCleanedText,
       JSON.stringify({ rssPanelUi, rssListUi, rssOpened }),
     );
@@ -2864,6 +2923,11 @@ export async function runV12ToV20Smoke({
         { id: "fc-b2-1", courseId: "c1", noteId: null, excerptId: null, frontMd: "eigenvalue", backMd: "释义：特征值\\n音标：/ˈaɪɡənˌvæljuː/\\n例句：Every square matrix has at least one complex eigenvalue.", sourceType: "manual", tags: ["vocab", "math"], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: now, updatedAt: now },
         { id: "fc-b2-2", courseId: "c1", noteId: null, excerptId: null, frontMd: "orthogonal", backMd: "释义：正交的\\n例句：Two vectors are orthogonal if their dot product is zero.", sourceType: "manual", tags: ["vocab"], state: 0, due: null, stability: 0, difficulty: 0, reps: 0, lapses: 0, lastReview: null, createdAt: now, updatedAt: now }
       );
+      // v2.4 P2-1 回归用：3 天后才到期的词——在词库（词单速览）里，但不在今日练习队列
+      window.__qaState.flashcards.push({
+        id: "fc-b2-future", courseId: "c1", noteId: null, excerptId: null, frontMd: "ubiquitous", backMd: "释义：无处不在的\\n例句：Smartphones are ubiquitous in daily life.",
+        sourceType: "manual", tags: ["vocab"], state: 2, due: new Date(Date.now() + 3 * 86400000).toISOString(), stability: 5, difficulty: 4, reps: 2, lapses: 0, lastReview: now, createdAt: now, updatedAt: now,
+      });
     })()`);
     await evaluate(`document.querySelector('[data-testid="home-start-vocab"]')?.click()`);
     await waitFor(`Boolean(document.querySelector('[data-testid="vocab-center"]')) && Boolean(document.querySelector('[data-testid="wordbook-workbench"]'))`, "vocab workbench open at 1238x826");
@@ -2900,6 +2964,47 @@ export async function runV12ToV20Smoke({
         && wordbookLg.docOverflow <= 1,
       JSON.stringify(wordbookLg),
     );
+
+    // 2b) v2.4 P2-1 回归：词单速览点到不在今日队列的词（3 天后才到期）不再死胡同
+    await evaluate(`(() => {
+      const pressed = [...document.querySelectorAll('button[aria-pressed="true"]')].find((b) => (b.textContent || "").includes("仅看到期"));
+      pressed?.click();
+    })()`);
+    await sleep(150);
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-testid="wordbook-side"] [data-testid="vocab-search-input"]');
+      if (!input) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(input, "ubiquitous");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="wordbook-quick-item-fc-b2-future"]'))`, "wordbook quick list future item");
+    await evaluate(`document.querySelector('[data-testid="wordbook-quick-item-fc-b2-future"]')?.click()`);
+    await sleep(220);
+    const quickJump = await evaluate(`(() => {
+      const main = document.querySelector('[data-testid="wordbook-main"]');
+      const text = (main?.innerText || "").replace(/\\s+/g, " ");
+      return {
+        word: document.querySelector('[data-testid="wordbook-word"]')?.textContent?.trim() || "",
+        extraHint: Boolean(document.querySelector('[data-testid="wordbook-extra-hint"]')),
+        hasRatings: text.includes("不认识") && text.includes("模糊") && text.includes("认识"),
+        deadEnd: text.includes("不在当前列表里"),
+      };
+    })()`);
+    check(
+      "v2.4.0 修复 P2-1 单词本词单速览跳转：点到不在今日队列的词照常显示词卡与评分按钮并标注「不在今日队列」，不再出现无按钮死胡同",
+      quickJump.word === "ubiquitous" && quickJump.extraHint && quickJump.hasRatings && !quickJump.deadEnd,
+      JSON.stringify(quickJump),
+    );
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-testid="wordbook-side"] [data-testid="vocab-search-input"]');
+      if (!input) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      window.__qaState.flashcards = window.__qaState.flashcards.filter((c) => c.id !== "fc-b2-future");
+    })()`);
+    await sleep(120);
 
     // 3) 英文精读：左正文 + 右常驻词典侧栏（点词直接在右栏出释义，不再弹遮挡正文的浮层）
     await evaluate(`document.querySelector('[data-testid="vocab-tab-reading"]')?.click()`);

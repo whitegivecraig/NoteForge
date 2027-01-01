@@ -2,6 +2,28 @@
 
 本项目版本号遵循保守递增原则：只修问题/体验打磨升补丁位，新能力落地才升次版本号。版本规划见 `docs/roadmap.md`。
 
+## v2.4.1（2027-01-01）— 错题「暂不选」错因与 PDF 误映射省略号修复（补丁版）
+
+- **「收错题 → 暂不选」不再被写成「错因：概念不清」**：`src/lib/mistake.ts` 新增 `normalizeMistakeReason()`（空白或「暂不选」统一返回空串，其余 `trim`），`buildMistakeNoteDraft()` 空错因时不生成 `错因：…` 标签；`src/hooks/useAndroidNativeBridge.ts` 的 Android 框选截图与学习 Web 网课截图两处收错题、`src/components/DocumentReader.tsx` 的框选截图与划词收错题、`src/components/WebHubPanel.tsx` 的网课截图收错题均改用该函数，删除原来的 `|| MISTAKE_REASONS[0]` 回退；Toast 在无错因时不再拼「（错因：…）」。
+- **PDF 误映射省略号归一化**：`src/lib/pdfText.ts` 的 `CHAR_REPLACEMENTS` 新增 `U+1001BA → …`（保留既有 `U+A3AC → ，`），`sanitizePdfText` 改为先替换已知映射、再丢弃未知 PUA/控制字符（否则 `U+1001BA` 会先被丢弃）；`buildPdfCleanText` 同样在丢弃判断前查映射并落图，摘录/错题/高亮/页内查找不再把省略号丢成方框或截断。
+- **测试**：`qa/pure/v1_core.mjs` 新增 2 条 v2.4.1 断言（PDF 清洗私有区逗号与省略号、错因规范化与无错因草稿不生成标签）；`qa/pure/env.mjs` 导出 `normalizeMistakeReason`。
+- **校验**：`npx tsc -p tsconfig.json --noEmit` 0 错；`npm run qa` pure **182/182**（原 180/180 + 新增 2 条）、smoke **207/207**；`cargo test --offline` **73** 单测 + **68** 集成（1 ignored）；`npm run check:licenses` 通过；`cargo check --offline` 同步刷新 `src-tauri/Cargo.lock` 版本为 2.4.1。
+- **范围说明**：仅修复体验走查中仍适用于当前 `main` 的两处问题（错因兜底、PDF 误映射省略号）；2.5 原生 PDF 划词专属问题（单指翻页、PdfBox 回退行尾丢字、文字层 LRU 驱逐等）不在本补丁范围；本轮未重新打三端安装包。
+
+## v2.4.0（2027-01-01）— 体验收口：精读同步、同步加固、词书打磨与阅读器三项收口（次版本）
+
+- **英文精读跨端同步（schema v12）**：新增 `reading_articles` / `reading_translations` 落库并接入 `sync-v2` 与 `SyncBundle`，电脑端 AI 译文缓存可同步到手机 / 平板复用；补齐 RSS 与网页剪藏封面。
+- **同步引擎加固（schema v13–v15）**：Harness 任务软删墓碑防止同步复活已删任务；`sync_peer_bases.base_hlc` 单调推进；冲突中心支持「忽略 / 全部忽略（保留当前）」。
+- **单词本、知识地图与词书体验**：单词本与学科闪卡统计口径分离、词性分行释义、掌握度与词频分档；内置 CET4 / CET6 / 考研本地词书数据与导入；知识地图过滤空教材；课程 / 阅读器自动同步提示静默降噪。
+- **阅读器收口**：`PdfPageItem` 视口窗口双向回收 + `pdfRenderQueue` 渲染并发限制 + `min(dpr, 2)` 高清渲染 + `React.memo`；`DocumentReader` 手写笔栏悬浮覆盖与 `ResizeObserver` 160ms 防抖，修复切「划词↔手写」及缩窗卡顿；Android `largeHeap` + `InkCanvasView` 局部视口高清切片渲染；原生手写 ↔ 划词取消 Activity 切换动画、强制落页契约与划词页直回原生手写；笔盒面板与自定义笔参数 / 图标。
+- **英文精读 · RSS 预置源精简为 4 个**：移除国内默认不可达的 Phys.org，内置源现为 ScienceDaily / Aeon / GitHub Blog / arXiv CS.AI 4 个；旧内置源 ID `phys-org` 列入 `RETIRED_BUILTIN_RSS_IDS` 自动迁移清理（v2.0.0 条目中「内置 5 个…Phys.org」的表述以本条为准）。
+- **每日目标与用户状态跨端同步（schema v16–v17）**：`0016_sync_study_goals.sql` 新增 `study_goals`（单词本每日词量 / 闪卡每日目标）；`0017_sync_user_state.sql` 新增通用 `sync_kv`（课表、专注记录、高频生词、自定义 RSS 源、学习 Web 书签、笔盒预设、文档书签、阅读进度、上次阅读教材），并把 AI 对话（`ai_conversations` / `ai_messages`）与笔记版本历史（`note_revisions`）纳入变更捕获。前端 `studyGoalSync.ts` / `userStateSync.ts` 接入 sync-v2，合并纯函数独立到 `userStateMerge.ts`（结果与参数顺序无关、幂等）；Android 原生手写页的笔盒 / 书签 / 当前页码经 `MainActivity` 桥接带时间戳与 SharedPreferences 双向对齐。
+- **Android 完整备份 SAF 导入 / 导出**：`androidBackup.ts` + `MainActivity.kt` 通过系统文件选择器实现「从文件夹恢复… / 从压缩包恢复… / 导出完整备份到…」（原生侧流式拷贝 / 打包 `.zip`，不经过 WebView IPC；导入后沿用 `verify_backup` / `restore_backup` 校验与恢复流程）。
+- **体验复验（r2）缺陷修复**：① 单词本「词单速览」点到不在今日队列的词不再死胡同——`WordbookPanel` 全量词卡兜底显示，顶部提示「词单速览 · 不在今日队列」，兜底分支渲染可点的「再来一轮」；② 书签删除不再被同步「复活」——书签按页合并并写删除墓碑 `deletedAt`（重收藏晚于删除则存活，旧版纯 `[]` 按时间戳判显式清空）；③ 高频生词（`word-encounters`）合并输出规范化（`sources` 去重排序、key 排序、超量裁剪），`focus-sessions` 同 id 冲突取确定性结果，两端一次交换即收敛；④ Harness 任务删除二次确认不再 2.6 秒自动取消；⑤ 同步中心「共 N 条日志」改显示 `sync_changes` 实际行数（`SyncStatusView.changes_total`）；⑥ dev 模式 `/favicon.ico` 404：新增 `public/favicon.svg` 并在 `index.html` 声明。
+- **校验**：`npx tsc -p tsconfig.json --noEmit` 0 错；`npm run qa` pure **180/180**（新增 `v24_user_state_merge.mjs` 11 条）、smoke **207/207**（新增 `v24_android_backup.mjs` 与单词本速览回归）；`cargo test --offline` **73** 单测 + **68** 集成（1 ignored）；`npm run check:licenses` 通过；`v2.4.0` tag 的 CI（frontend-qa + rust-tests）与 Release Windows / Linux / Android 三条发布流水线全绿。
+- **产物**（均由 `v2.4.0` tag 的 GitHub Actions 从公开源码构建，SHA-256 见 Release 附件 `SHA256SUMS*.txt`）：Windows `NoteForge_2.4.0_x64-setup.exe`（6.8 MB，`e244ea21403fe92dd8a2c61802c4657eff3a36fc268462519c1037d2a592992f`）、`NoteForge_2.4.0_x64_en-US.msi`（8.5 MB，`235433ea66ef92f1fdb6d33aec375847b0006f80112722d3c6fda96da9ebf5ac`）、`noteforge-mcp.exe`（2.7 MB，`ad8864acae6def8609fab6b7636d80327678812d17707cb12c4102caf38a939e`）；Linux `NoteForge_2.4.0_amd64.deb`（8.7 MB，`17ba7baa106bff2412d934cea90f85575d05149029e78b6367c6bd02353dafc5`）、`NoteForge_2.4.0_amd64.AppImage`（83.3 MB，`deba16fd13dfae990a49b771c664e9a0b3fc3b779c758b4ff57b734ba0e7a161`）、`noteforge-mcp-2.4.0-linux-x86_64.tar.gz`（1.2 MB，`01f65b9ef5bd66c5febae02e0841a84492a790a4af19f5f1e61bb4c0695b560f`）；Android `NoteForge_2.4.0_android_app-universal-release.apk`（17.1 MB / 17,920,241 字节，`2876d1172f732434e8068fea4bdfaef1fdc279d299b9e2903b2b7b2936e19f48`）。
+- **已知边界**：标量型同步数据（`study_goals` 每日目标、非合并型 `sync_kv`）按更新时间静默 LWW 覆盖、不进冲突中心，列表型数据（专注记录 / 高频生词 / 书签）才有合并逻辑；本轮 r2 修复与 v16/v17 原生桥接以纯函数单测、headless smoke 与 Rust 单测 / 集成测试验证，未做真机双设备复测。
+
 ## v2.3.0（2026-12-31）— 手机版「同源 APK 口袋精简模式」+ 三端统一版本线（次版本）
 
 - **三端统一 2.3.0**：Android 先以 `android-v2.3.0` 单独发布手机版（CI 正式签名 + R8，`NoteForge_2.3.0_android_app-universal-release.apk` **16.8 MB**，SHA-256 `f3dff13dbb204e88da66a8fcd801e35b79c0d1d671bf411dc48afa36c48434f6`）；随后运行 `node scripts/sync-version.mjs --target windows 2.3.0` 把桌面端版本号升到 2.3.0（`package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`），以统一 `v2.3.0` tag 在同一发布页发出 Windows MSI / NSIS / `noteforge-mcp.exe`、Linux `.deb` / `.AppImage` / 无头 MCP tarball 与 Android APK —— 桌面端功能与 v2.2.0 一致（共享同一份主线源码，仅随统一版本线重建）。

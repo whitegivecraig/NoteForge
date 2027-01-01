@@ -10,6 +10,16 @@ Windows 安装包与 Android APK 共享同一仓库 `main` 主干，但**版本�
 - **Android（APK）**：`.github/workflows/release-android.yml`，监听 `android-v*`（`make_latest: false`，不抢桌面端 `/releases/latest`）。
 - **应用内更新**：`src-tauri/src/updater.rs` 拉取 `/releases?per_page=30` 并按平台过滤（Windows 只看 `v*` / `win-v*` + `.msi/.exe`；Android 只看 `android-v*` + `.apk`，过渡期兼认带 `.apk` 的旧 `v*`）。
 
+### 应用内更新推送策略（silent / notice，同 Starlore 约定）
+
+客户端启动 2 秒后会在后台静默调用一次 `check_app_update`（失败静默忽略，不打扰启动；新手引导打开时等引导关闭后再计时），并读取所选 Release 正文里的 HTML 注释标记决定是否主动弹窗：
+
+- `<!-- noteforge:policy=silent -->`：**静默更新**，启动不弹窗，只在「设置 → 诊断 → 检查更新」手动检查时可见；
+- `<!-- noteforge:policy=notice -->`：**提醒更新**，后台检查发现新版本时自动弹一次「发现新版本」提醒；用户点「稍后再说 / 忽略此版本 / 前往下载」或关闭后记住该版本（`localStorage: noteforge:seen-update-version`），同一版本不再自动弹，出现更高版本时重新提醒；已被「忽略此版本」的新版本同样跳过；
+- 正文没有标记、标记值无法识别时按 `notice` 处理（与 Starlore 的 `normalizePolicy` 兜底一致）；标记不会出现在更新说明里（Rust 与前端 `formatReleaseNotes` 都会剔除）；
+- 三条发布 workflow 的 `workflow_dispatch` 都新增 `policy` 选项（`silent` / `notice`，默认 `silent`；tag 推送按 `silent` 写入，`body` 会被 GitHub 拼在自动生成的更新说明前面）；
+- 用 `gh release edit <tag> --notes-file <md>` 覆盖最终中文说明时，记得把对应标记放在正文第一行（GitHub 页面不显示 HTML 注释）；Windows 客户端读 `v*` / `win-*` 页面标记，Android 客户端读 `android-v*`（或过渡期统一 `v*`）页面标记，两端可各自选择 silent / notice。
+
 ### 仅发 Windows 新版
 
 ```bash

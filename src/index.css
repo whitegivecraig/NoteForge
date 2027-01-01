@@ -297,6 +297,12 @@
   position: absolute;
   inset: 0;
   overflow: hidden;
+  /* PDF 滚动性能：每页文字层有数百个绝对定位 span。pdf.js 每渲染新一页都会注册/加载
+     新字体，Chromium 的 font-update 失效会把文档里所有文字层 span 重新样式计算 + 布局
+     （实测 30–180ms/页长任务，是跨页滚动卡顿的主因）。content-visibility: auto 让视口外
+     页码的文字层跳过布局/绘制，字体更新不再重排屏幕外的几千个 span；可见页照常参与布局，
+     划词、选区、查找高亮与复制不受影响。 */
+  content-visibility: auto;
   opacity: 1;
   line-height: 1;
   letter-spacing: normal;
@@ -357,6 +363,8 @@
   position: absolute;
   inset: 0;
   overflow: hidden;
+  /* 同 .textLayer：扫描版 OCR 词框也按页数百个节点，视口外跳过布局 */
+  content-visibility: auto;
   z-index: 2;
   pointer-events: none;
   container-type: size;
@@ -400,7 +408,9 @@
 /* Handwriting mode must fully disable the text layer; descendants otherwise
    override pointer-events/user-select from the container and still steal drags. */
 .textLayer[data-selectable="false"],
-.textLayer[data-selectable="false"] * {
+.textLayer[data-selectable="false"] *,
+[data-pdf-ink-mode="true"] .textLayer,
+[data-pdf-ink-mode="true"] .textLayer * {
   pointer-events: none !important;
   -webkit-user-select: none !important;
   -moz-user-select: none !important;
@@ -617,3 +627,5 @@ html.nf-no-backdrop [class*="backdrop-blur"][class*="bg-paper-"] {
     bottom: calc(env(safe-area-inset-bottom, 0px) + 4.75rem);
   }
 }
+
+[data-pdf-ink-mode="false"] .textLayer { pointer-events: auto; }

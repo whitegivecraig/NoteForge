@@ -231,6 +231,10 @@ pub struct ReviewFlashcardInput {
     pub rating: i64,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// 可选短时重学步（分钟）：>0 时下次到期改为 N 分钟后（单词本「模糊 / 困难」用），
+    /// 稳定度 / 难度仍按本次评分算；缺省为 None，学科闪卡行为不变。
+    #[serde(default)]
+    pub short_interval_minutes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -572,6 +576,9 @@ pub struct SyncHarnessTaskRow {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    /// 软删除墓碑：删除任务只打标记，整包 LWW 合并才能把「已删除」传给另一台设备。
+    #[serde(default)]
+    pub deleted_at: Option<String>,
 }
 
 /// DDL checklist row (homework / quizzes / exam dates). `done` mirrors the
@@ -641,6 +648,142 @@ pub struct SyncBundle {
     /// AI provider configs (endpoint / model / key) synced across devices.
     #[serde(default)]
     pub ai_providers: Vec<SyncAiProviderRow>,
+    /// 英文精读文章（含原文正文），同步到各端后可直接打开，不必重新导入/剪藏。
+    #[serde(default)]
+    pub reading_articles: Vec<SyncReadingArticleRow>,
+    /// 英文精读译文缓存（key = articleId:paragraphIndex:hash），各端复用后不再重复消耗 AI Token。
+    #[serde(default)]
+    pub reading_translations: Vec<SyncReadingTranslationRow>,
+    /// 学习每日目标（单词本每日词量 / 闪卡每日目标），按 updatedAt 毫秒 LWW 同步。
+    #[serde(default)]
+    pub study_goals: Vec<SyncStudyGoalRow>,
+    /// 通用用户状态 KV（课表、专注记录、高频生词、RSS 源、学习 Web 书签、笔盒、文档书签与阅读进度等）。
+    #[serde(default)]
+    pub kv_states: Vec<SyncKvRow>,
+    /// AI 对话会话（含 deleted_at 墓碑，按 updated_at LWW）。
+    #[serde(default)]
+    pub ai_conversations: Vec<SyncAiConversationRow>,
+    /// AI 对话消息（含 deleted_at 墓碑，按 updated_at LWW）。
+    #[serde(default)]
+    pub ai_messages: Vec<SyncAiMessageRow>,
+    /// 笔记历史版本（只增行，按 created_at 保留；删除随笔记/回收站清理）。
+    #[serde(default)]
+    pub note_revisions: Vec<SyncNoteRevisionRow>,
+    /// 导出端容错提示：某行文本列编码异常（非法 UTF-8）等被跳过时记录在此，
+    /// 让对端能给出「电脑端有 N 行异常数据被跳过」的提示。为空时不序列化，旧端忽略该字段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_warnings: Vec<String>,
+}
+
+/// 英文精读文章（同步行）。时间戳为毫秒整数，LWW 比较不受时区影响。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReadingArticleRow {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub source_doc_id: Option<String>,
+    #[serde(default)]
+    pub source_page: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+/// 英文精读译文缓存（同步行）。`id` 即 translationKey(articleId, 段落序号, 段落原文哈希)。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReadingTranslationRow {
+    pub id: String,
+    #[serde(default)]
+    pub article_id: String,
+    pub text: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+/// 学习每日目标（同步行）。`id` 为 vocab_daily_goal / flashcard_daily_goal。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStudyGoalRow {
+    pub id: String,
+    pub value: i64,
+    pub updated_at: i64,
+}
+
+/// 通用用户状态 KV 同步行。`id` 对应各端 localStorage 状态键的逻辑名
+/// （如 timetable / focus-sessions / word-encounters / rss-feeds / web-hub /
+/// pen-box / bookmarks:<docId> / reader-page:<docId> / last-doc:<courseId>）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncKvRow {
+    pub id: String,
+    pub value: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAiConversationRow {
+    pub id: String,
+    #[serde(default)]
+    pub course_id: Option<String>,
+    #[serde(default)]
+    pub note_id: Option<String>,
+    #[serde(default)]
+    pub document_id: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAiMessageRow {
+    pub id: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub content_md: String,
+    #[serde(default = "default_extra_json")]
+    pub attachments_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncNoteRevisionRow {
+    pub id: String,
+    pub note_id: String,
+    pub course_id: String,
+    pub title: String,
+    pub content_md: String,
+    pub note_type: String,
+    #[serde(default = "default_extra_json")]
+    pub tags_json: String,
+    pub source: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingLibraryView {
+    pub articles: Vec<SyncReadingArticleRow>,
+    pub translations: Vec<SyncReadingTranslationRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -815,6 +958,8 @@ pub struct SyncStatusView {
     pub device_id: String,
     pub pending_changes: i64,
     pub latest_seq: i64,
+    /// `sync_changes` 表的实际行数（历史行会被清理，`latest_seq` 是 AUTOINCREMENT 高水位，不是条数）。
+    pub changes_total: i64,
     pub last_feed_seq: i64,
     pub last_sync_at: Option<String>,
     pub open_conflicts: usize,
