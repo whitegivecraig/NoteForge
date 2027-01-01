@@ -16,6 +16,14 @@
 >
 > 上一轮：2026-12-21 09:10（第四轮，报告见 `docs/ux-review-2026-12-21-r4/`，快照 `DocumentReader e76aeeee` / `App e091a485` / `index.css 4aff7660`）。结果：12 条通过、5 条部分通过、1 条未完成；新登记 NF-019 ~ NF-027。
 
+## v2.5.0 Android 公开 Issue 响应（2027-01-01）
+
+- 来源：GitHub Issue #1（Android 17 / API 37 平板端局域网同步超时，缺 `ACCESS_LOCAL_NETWORK`）与 Issue #2（Android 端完整备份无法从系统文件选择器导入 / 导出，备份只落在应用私有 `backups/` 目录）。
+- 代码现状（均已随 v2.4.0 合入 `main`）：
+  - #1：`src-tauri/gen/android/app/src/main/AndroidManifest.xml` 已声明 `ACCESS_LOCAL_NETWORK`；`MainActivity.kt` 的 `hasLocalNetworkPermission()` / `runWithLocalNetworkPermission()` 在 Android 17（API 37）及以上首次「搜索电脑 / 局域网同步」时弹系统授权框，拒绝后给出白话引导，授权后自动续跑被拦下的动作。
+  - #2：`src/lib/androidBackup.ts` + `MainActivity.kt`（SAF `ACTION_OPEN_DOCUMENT_TREE` 等）已提供「从文件夹恢复… / 从压缩包恢复… / 导出完整备份到…」，原生侧流式拷贝 / 打包 `.zip`，导入后沿用 `verify_backup` / `restore_backup` 校验与恢复；自动化见 `qa/smoke/v24_android_backup.mjs`。
+- 状态：代码已落地，**未在 Android 17 真机上复测**（按台账规则不关单）；公开 Issue 待真机复测通过后回复关闭。
+
 ## v2.4.0 体验收口与 r2 复验（2027-01-01）
 
 - 来源：`docs/experience-v2.4-maintree-r2-20270101/report.md`（主树 r2 走查：3 P2 + 3 P3 + 2 观察 + 平板 T1–T3）。台账自 v0.4.9（NF-079）起未再逐条登记 v2.x 项，本轮起按版本段记录。

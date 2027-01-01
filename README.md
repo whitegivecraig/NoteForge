@@ -50,7 +50,7 @@
 1. **读与写在一起**：电脑分屏阅读 PDF / 安卓平板原生压感手写，框选一道错题或知识点，一键带原题锚点存为笔记、收入错题本、生成 FSRS 闪卡。
 2. **刷题与背诵在一起**：内置 **FSRS 间隔重复**、**错题重刷台**（默认遮盖解析重做 → 1–4 评分联动记忆曲线）、**自动聚合课程知识地图**与 **独立单词本 + 外语精读点词即查**（英语 / 日语 / 俄语 / 德语）。
 3. **0 API 费也能用 AI**：支持自带 DeepSeek / OpenRouter / 阿里百炼 / 硅基流动 / 本机 Ollama，也支持 **0 API 费免费网页 AI 双通道**与 **AI 费曼考官**。
-4. **把电脑算力接进学习库**：在平板把难题拍下来发给电脑整理，电脑或云端的 AI 工具自动看原题、写回分步解析、原题回跳链接和 FSRS 闪卡。
+4. **把电脑算力接进学习库**：在平板把难题拍下来发给电脑整理，电脑或云端的 AI 工具自动看原题、写回分步解析、原题回跳链接和 FSRS 闪卡（桌面端可开启队列自动触发器：新任务一到就自动唤起已绑定的工具，无需每次手动发起）。
 
 ---
 
@@ -77,23 +77,23 @@
 
 前往 **[GitHub Releases 最新版本](https://github.com/whitegivecraig/NoteForge/releases/latest)** 按你的设备直接下载（均为 GitHub Actions 公开自动构建，附完整 `SHA256SUMS` 校验）：
 
-| 设备 / 用途 | 推荐下载文件 | 体积参考（v2.1.0） | 说明 |
+| 设备 / 用途 | 推荐下载文件 | 体积参考（v2.4.1） | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows 10/11（推荐）** | `NoteForge_*_x64-setup.exe` | ~6.6 MB | NSIS 安装包（同目录自带整理工具 `noteforge-mcp.exe`） |
-| **Android 平板 / 手机** | `NoteForge_*_android_app-universal-release.apk` | ~16.7 MB | 原生 Kotlin 压感手写 + ML Kit 中文离线识别 |
-| **Linux 桌面端（推荐）** | `NoteForge_*_amd64.deb`（首选，靠发行版自带 WebKit 运行时） | ~8.5 MB | 如精简系统中文变方块，安装 `fonts-noto-cjk` / `fonts-noto-color-emoji` 即可 |
-| **Linux 桌面端（免装环境备用）** | `NoteForge_*_amd64.AppImage` | ~83 MB | 内含完整 WebKitGTK + GTK 运行时（解包约 260 MB），所以体积大；系统没装 WebKit 时用这个 |
+| **Windows 10/11（推荐）** | `NoteForge_*_x64-setup.exe` | ~6.8 MB | NSIS 安装包（同目录自带整理工具 `noteforge-mcp.exe`） |
+| **Android 平板 / 手机** | `NoteForge_*_android_app-universal-release.apk` | ~17.1 MB | 原生 Kotlin 压感手写、原生 PDF 划词 + ML Kit 中文离线识别 |
+| **Linux 桌面端（推荐）** | `NoteForge_*_amd64.deb`（首选，靠发行版自带 WebKit 运行时） | ~8.7 MB | 如精简系统中文变方块，安装 `fonts-noto-cjk` / `fonts-noto-color-emoji` 即可 |
+| **Linux 桌面端（免装环境备用）** | `NoteForge_*_amd64.AppImage` | ~83.3 MB | 内含完整 WebKitGTK + GTK 运行时（解包约 260 MB），所以体积大；系统没装 WebKit 时用这个 |
 | **Linux 云端无头整理服务** | `noteforge-mcp-*-linux-x86_64.tar.gz` | ~1.2 MB | 零 GUI 依赖，可内置 24/7 云端同步 Hub |
 
 > **关于安装提示的坦诚说明**：
 > - **Windows**：个人开源项目暂未购买商业代码签名证书，首次运行可能弹出 SmartScreen「Windows 已保护你的电脑」——点击 **「更多信息」→「仍要运行」** 即可（也可对照 Release 页的 `SHA256SUMS.txt` 或源码自行构建）。
-> - **Android**：直接下载 APK 侧载安装，系统允许「安装未知来源应用」即可；默认不申请通讯录/定位等无关权限。
+> - **Android**：直接下载 APK 侧载安装，系统允许「安装未知来源应用」即可；默认不申请通讯录/定位等无关权限。Android 17（API 37）起首次使用「搜索电脑 / 局域网直连同步」时会弹出系统「本地网络 / 附近设备」权限请求，允许后才能发现电脑并同步。
 
 ### 3 步快速开始（免配 API Key、免建服务器）
 
 1. **10 秒一键开局**：首次打开空库直接选择场景模板（**考研冲刺 / 本科理工 / 语言备考**），自动生成课程框架与示例结构，无需从零折腾。
 2. **拍一道题试试**：手机 / 平板打开拍题，框好题目点「发给电脑整理」；或者在电脑课程「阅读 · 手写」里导入一份 PDF，划词/框选一键存笔记或「收入错题本」。
-3. **跨设备同步（可选）**：在电脑与平板均打开「同步中心」→ 选择 **局域网直连（6 位配对码）** 或配置 **WebDAV**。
+3. **跨设备同步（可选）**：在电脑与平板均打开「同步中心」→ 选择 **局域网直连（6 位配对码，可扫二维码一键配对，连不上可点「一键自检」）** 或配置 **WebDAV**。
 
 ---
 
@@ -103,7 +103,7 @@
 - **首页个人学习驾驶舱**：课表导入（`.ics` / WakeUp / CSV / 网页 / AI 识图）+ 今日时间线 + 临近 DDL + 课程绑定专注番茄钟 + 0 元本地算法「学习周报 & 考前 7 天冲刺排程」。
 - **PDF 阅读、手写与离线识别**：
   - 桌面端支持横竖混排 PDF 适配、分屏三合一侧栏（笔记 / AI 助教 / 闪卡）、Windows 离线文字识别。
-  - Android 端原生 `NativeInkActivity` + `InkCanvasView` 硬件加速无限画布（压感曲线、防误触、侧键校准、长按框选截图直发笔记或电脑整理）+ ML Kit 中文离线识别。
+  - Android 端原生 `NativeInkActivity` + `InkCanvasView` 硬件加速无限画布（压感曲线、防误触、侧键校准、长按框选截图直发笔记或电脑整理）+ 原生 PDF 划词（`PdfTextLayer` 直选 PDF 文字层，高亮 / 摘录 / 收错题 / 问 AI）+ ML Kit 中文离线识别。
 - **笔记、错题本与 FSRS 闪卡**：Markdown + KaTeX 数学公式 + `==挖空==` 背诵 + `[[双向链接]]`；编辑关联笔记/错题时可 **0 费本地同步更新闪卡内容并完整保留 FSRS 复习进度**；支持导出/打印「纯题干卷（带留白）」与「答案解析卷」。
 - **知识地图 & AI 费曼考官**：自动聚合课程薄弱点生成图谱与盲区矩阵；角色反转由你讲给 AI 听，AI 追问找漏洞并一键生成补漏闪卡。
 - **独立单词本 & 外语精读**：支持英语 / 日语 / 俄语 / 德语学习语种；导入 JSON / CSV / Anki 词表（单次最高 20,000 词）、导入开源离线词典（如 ECDICT）、PDF/免费外刊 RSS 直接精读、点击查词、听写标错与写作批改。
@@ -169,13 +169,13 @@ claude mcp add --transport http noteforge http://127.0.0.1:8766/mcp --header "Au
 ### 技术栈与目录结构
 - **前端**：React 19 + TypeScript + Tailwind CSS + Vite + KaTeX + PDF.js
 - **后端**：Rust + Tauri v2 + SQLite (`rusqlite` + FTS5) + `attohttpc` (`rustls`)
-- **移动端原生壳**：Android Kotlin（`NativeInkActivity` / `InkCanvasView` / `StudyWebActivity` + ML Kit OCR）
+- **移动端原生壳**：Android Kotlin（`NativeInkActivity` / `InkCanvasView` / `PdfTextLayer` / `StudyWebActivity` + ML Kit OCR）
 
 ```text
 .
 ├── src/                        # React 19 + TypeScript + Tailwind 前端
 ├── src-tauri/                  # Rust + Tauri v2 后端与 Android Kotlin 原生壳
-│   ├── migrations/             # SQLite Schema 迁移（0001 ~ 0012）
+│   ├── migrations/             # SQLite Schema 迁移（0001 ~ 0018）
 │   ├── src/bin/noteforge-mcp.rs# 独立 MCP 服务入口（支持 --no-default-features 无头构建）
 │   └── gen/android/            # Android Kotlin 原生手写与学习 Web 壳
 ├── deploy/linux/               # Dockerfile / docker-compose / systemd 部署模板
@@ -213,7 +213,8 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features
 - **手写层跨端编辑**：Android 原生画布笔迹（`noteforge_ink/*.json`）与桌面 WebView 手写批注（SQLite `annotations`）现已支持双向同步、互看与互相擦除；平板侧查看桌面手写层以同步回传的渲染图叠加展示。
 - **桌面端离线 OCR 范围**：桌面端本地离线 OCR 目前依赖 Windows WinRT OCR（`Windows.Media.Ocr`）；Android 端已内置 ML Kit 中文离线 OCR；Linux 桌面扫描版 PDF 可配合视觉模型或电脑整理解题。
 - **签名证书**：Windows 安装包与 Android APK 目前未购买商业签名证书（APK 使用仓库构建签名），均提供 GitHub Actions 公开构建记录与 SHA-256 校验文件。
-- **安全策略**：桌面端 `tauri.conf.json` 当前 `csp` 为 `null`（便于兼容本地 KaTeX / PDF Worker / 自定义 WebDAV），后续版本将逐步收紧。
+- **安全策略**：桌面端 `tauri.conf.json` 自 v2.1.1 起已收紧为白名单 CSP（`script-src 'self'` 且不含 `unsafe-eval`、`object-src 'none'`、`base-uri 'self'`，pdf.js 关闭 `isEvalSupported` 走解释器路径）；为兼容本地 KaTeX / PDF Worker 与用户自配的模型接口、WebDAV，`style-src` 仍保留 `'unsafe-inline'`，`connect-src` 放行 `http(s):` / `ws(s):`。
+- **局域网直连传输**：电脑端内置的局域网同步服务走明文 HTTP（同一 Wi-Fi 下可被抓包），仅建议在家庭 / 个人可信网络开启；跨公网请使用 WebDAV 或 HTTPS 反向代理。
 
 更多规划与问题追踪请见 [docs/roadmap.md](docs/roadmap.md)、[docs/known-issues.md](docs/known-issues.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
